@@ -12,7 +12,8 @@ Issue references: `r#n` = `fleetr-project/fleetr-raft#n`, etc. `f#n` = `fleetr-p
 | Runtime primitives PoC (ns, cgroup, overlay, veth) | fleetr-runtime | runtime#1 |
 | Raft core, pre-vote, simulator, safety properties | fleetr-raft | raft#1 |
 | Snapshots, ReadIndex, check-quorum, learner, single-server change | fleetr-raft | raft#2 |
-| Simulator as reusable harness (-> fleetr-sim) | fleetr-raft | raft#3 |
+| Simulation harness | fleetr-sim | sim#1 |
+| Raft tests run on the harness | fleetr-raft | raft#3 |
 | MVCC state machine, time travel by revision, compaction | fleetr-store | store#1 |
 | Time travel by time, retention window | fleetr-store | store#3 |
 | Audit records surviving compaction | fleetr-store | store#4 |
@@ -21,8 +22,8 @@ Issue references: `r#n` = `fleetr-project/fleetr-raft#n`, etc. `f#n` = `fleetr-p
 | CRUD, CAS, watch, audit metadata | fleetr-api | api#2 |
 | HTTPS + mutual TLS | fleetr-api | api#3 |
 | Leader forwarding, linearizable reads | fleetr-api | api#4 |
-| KCL schema generation (-> fleetr-schema) | fleetr-api | api#5 |
-| Built-in CA, rotation (-> fleetr-pki) | fleetr | f#6 |
+| KCL schema generation | fleetr-schema | schema#1 |
+| Built-in CA, rotation | fleetr-pki | pki#1 |
 | Deployment reconcile, lease expiry, dependsOn ordering | fleetr-ctrl | ctrl#1 |
 | Dry-run diff | fleetr-ctrl | ctrl#2 |
 | Scheduler filter/score/CAS bind | fleetr-sched | sched#1 |
@@ -36,10 +37,10 @@ Issue references: `r#n` = `fleetr-project/fleetr-raft#n`, etc. `f#n` = `fleetr-p
 | `fleetr dev` | fleetr | f#8 |
 | End-to-end acceptance script | fleetr | f#5 |
 
-Known gaps inside Phase 1 (the planner should create Issues for them once the above lands): ctl logs streaming through the API; `fleetr-ctl` human-readable table output polish; an Issue to extract sim/schema/pki into their own repos once a human creates them.
+Known gaps inside Phase 1 (the planner should create Issues for them once the above lands): ctl logs streaming through the API; `fleetr-ctl` human-readable table output polish.
 
 ## Phase 2 (planned after f#5 is closed)
-Repos a human must create first, as each area opens: `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics`; networking/DNS/Ingress/proxy/registry/packaging/RBAC repo names are chosen by the planner and announced on the `Runner status` Issue.
+Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` already exist (skeleton only). Networking/DNS/Ingress/proxy/registry/packaging/RBAC repo names are chosen by the planner and announced on the `Runner status` Issue.
 
 | Item | Repo | Issues |
 |---|---|---|
@@ -55,7 +56,7 @@ Repos a human must create first, as each area opens: `fleetr-volume`, `fleetr-lo
 | Node auto-packing and sleep | fleetr-ctrl | - |
 | Scale to zero | - | - |
 | Joint consensus, RBAC, registry client, packaging/templating | - | - |
-| Pod-to-Pod mTLS | - | - |
+| Pod-to-Pod mTLS | fleetr-pki | - |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |

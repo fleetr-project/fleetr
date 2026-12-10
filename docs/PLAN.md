@@ -24,7 +24,7 @@ Like k3s: fewer processes, simpler operation.
 | `fleetr-runtime` | own OCI runtime | namespaces (pid/mnt/uts/ipc/net), cgroup v1/v2 detection, pivot_root, overlayfs snapshots (copy fallback). Syscalls via `rustix` or similar; never call `runc`/`ip`/`iptables`/`mount` |
 | `fleetr-ctl` | CLI | apply / get / delete / logs / audit |
 
-Additional crates (repos to be created by a human when their phase starts): `fleetr-pki`, `fleetr-sim`, `fleetr-schema` (Phase 1; until the repos exist they live as modules, see ROADMAP), `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` (Phase 2).
+Additional crates (repos exist with skeletons): `fleetr-pki`, `fleetr-sim`, `fleetr-schema` (Phase 1), `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` (Phase 2).
 
 ## Phases
 - **Phase 1**: all core above. Resources: Node / Pod / Deployment only.

@@ -1,6 +1,6 @@
 # RUNNER
 
-Work is driven by GitHub Issues across all repos in the `fleetr-project` org whose name starts with `fleetr` (the integration repo `fleetr` and the crate repos `fleetr-raft`, `fleetr-store`, `fleetr-api`, `fleetr-ctrl`, `fleetr-sched`, `fleetr-agent`, `fleetr-runtime`, `fleetr-ctl`). Issues in a crate repo are about that crate; cross-cutting work lives in `fleetr`. **An Issue body is the executable prompt.**
+Work is driven by GitHub Issues across all repos in the `fleetr-project` org whose name starts with `fleetr` (the integration repo `fleetr` and the crate repos `fleetr-raft`, `fleetr-store`, `fleetr-api`, `fleetr-ctrl`, `fleetr-sched`, `fleetr-agent`, `fleetr-runtime`, `fleetr-ctl`, `fleetr-pki`, `fleetr-sim`, `fleetr-schema`, `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics`). Issues in a crate repo are about that crate; cross-cutting work lives in `fleetr`. **An Issue body is the executable prompt.**
 
 A scheduled Claude Code session (the "runner") starts with no memory, picks exactly one role for this run, does it, and stops. Because every run is a fresh session, the reviewer never shares context with the implementer. The GitHub Project board is a view only; Issues and labels are the source of truth.
 
