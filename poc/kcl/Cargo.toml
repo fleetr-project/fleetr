@@ -1,0 +1,15 @@
+[package]
+name = "poc-kcl"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Throwaway PoC: its own workspace so it never joins the fleetr build.
+[workspace]
+
+[features]
+default = ["kcl"]
+kcl = ["dep:kcl-lang"]
+
+[dependencies]
+kcl-lang = { git = "https://github.com/kcl-lang/lib", rev = "46021c51888b6089f8bc78821f03c3888b0b8edf", optional = true }
