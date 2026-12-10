@@ -1,0 +1,17 @@
+[package]
+name = "fleetr"
+version = "0.0.0"
+edition = "2021"
+description = "Integration binary: fleetr server / agent / ctl / dev."
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fleetr-raft = { git = "https://github.com/fleetr-project/fleetr-raft", branch = "main" }
+fleetr-store = { git = "https://github.com/fleetr-project/fleetr-store", branch = "main" }
+fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
+fleetr-ctrl = { git = "https://github.com/fleetr-project/fleetr-ctrl", branch = "main" }
+fleetr-sched = { git = "https://github.com/fleetr-project/fleetr-sched", branch = "main" }
+fleetr-agent = { git = "https://github.com/fleetr-project/fleetr-agent", branch = "main" }
+fleetr-runtime = { git = "https://github.com/fleetr-project/fleetr-runtime", branch = "main" }
+fleetr-ctl = { git = "https://github.com/fleetr-project/fleetr-ctl", branch = "main" }
