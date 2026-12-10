@@ -1,54 +1,54 @@
 # GOAL
 
-## 目的
-耐障害性を持つ Kubernetes 相当の分散コンテナオーケストレータを、ネットワーク・DNS・Ingress・メトリクス等の周辺まで含めて全て Rust で自作する。
-性能チューニングより「アルゴリズムと設計の簡素さ・近代化」を優先する。範囲が大きいため、縦に薄く動く MVP を作り段階的に拡張する。
+## Purpose
+Build a fault-tolerant, Kubernetes-class distributed container orchestrator, including its surrounding ecosystem (networking, DNS, ingress, metrics), entirely in Rust.
+Prefer simple, modern algorithms and design over performance tuning. The scope is large, so we ship a thin vertical MVP first and extend it in phases.
 
-用語: Raft=複数ノードで操作ログの順序を合意するアルゴリズム。MVCC=キーの更新を別リビジョンとして保持する多版型管理。sans-IO=通信・ディスクを持たず「入力→出力」の純関数として書く設計(決定的テストが可能)。
+Terms: Raft = consensus algorithm that makes several nodes agree on the order of operations. MVCC = multi-version storage that keeps every update of a key as a separate revision. sans-IO = a design where the logic does no networking or disk I/O and is a pure "input messages -> output" state machine, which makes deterministic testing possible.
 
-## スコープ
-単一バイナリ `fleetr` (`server` / `agent` / `ctl` / `dev`)。
+## Scope
+One binary, `fleetr`, with subcommands `server` / `agent` / `ctl` / `dev`.
 
-### Phase 1(コア)
-- `fleetr-raft`: sans-IO Raft(pre-vote, check-quorum, ReadIndex, learner, 単一サーバ変更)
-- `fleetr-store`: etcd 相当 KV(Raft ログ=WAL、メモリ上 MVCC、スナップショット+ログ圧縮)
-- `fleetr-api`: revision 指定 watch、楽観排他(resourceVersion)、follower→leader 書込み転送
-- `fleetr-ctrl` / `fleetr-sched` / `fleetr-agent`: Deployment、ノードリース失効→再スケジュール、filter→score→CAS bind
-- `fleetr-runtime`: 自作 OCI ランタイム(namespaces, cgroup v1/v2, pivot_root, overlayfs)
+### Phase 1 (core)
+- `fleetr-raft`: sans-IO Raft (pre-vote, check-quorum, ReadIndex, learner, single-server membership change)
+- `fleetr-store`: etcd-like KV (Raft log = WAL, in-memory MVCC, snapshots + log compaction)
+- `fleetr-api`: revision-based watch, optimistic concurrency (resourceVersion), follower -> leader write forwarding
+- `fleetr-ctrl` / `fleetr-sched` / `fleetr-agent`: Deployment, node lease expiry -> reschedule, filter -> score -> CAS bind
+- `fleetr-runtime`: own OCI runtime (namespaces, cgroup v1/v2, pivot_root, overlayfs)
 - `fleetr-ctl`: apply / get / delete / logs
-- リソース: Node / Pod / Deployment のみ
-- 基盤に組み込む差別化機能: 時間旅行(`--at-rev`)、監査(`ctl audit`)、mTLS(`fleetr-pki`)、`fleetr dev` と `fleetr-sim`、`apply --dry-run` 差分、`dependsOn`
-- 宣言言語: KCL(スキーマは Rust 型から `fleetr-schema` が生成)。PoC 不十分なら Nickel に切替
+- Resources: Node / Pod / Deployment only
+- Differentiators built into the foundation: time travel (`--at-rev`), audit (`ctl audit`), mTLS (`fleetr-pki`), `fleetr dev` and `fleetr-sim`, `apply --dry-run` diff, `dependsOn`
+- Declaration language: KCL (schemas generated from Rust types by `fleetr-schema`). Switch to Nickel if the PoC is unsatisfactory.
 
 ### Phase 2
-CNI 相当(IPAM+bridge/veth)、Service プロキシ、クラスタ DNS、Ingress、メトリクス+TSDB、パッケージ/テンプレート、レジストリクライアント、joint consensus、RBAC、`fleetr-volume`(共有ストレージ)、`fleetr-logs`(ログ基盤)、`fleetr-migrate` 段階1・2、Raft 自己修復、自動ライブ退避、メトリクス駆動ロールバック、ノード自動パッキング、ゼロスケール。
+CNI-like networking (IPAM + bridge/veth), Service proxy, cluster DNS, Ingress, metrics + TSDB, packaging/templating, registry client, joint consensus, RBAC, `fleetr-volume` (shared storage), `fleetr-logs` (log platform), `fleetr-migrate` stages 1-2, Raft self-healing, automatic live evacuation, metrics-driven rollback, automatic node packing, scale-to-zero.
 
 ### Phase 3
-seccomp 自動生成(PoC 比較後)、プロセス状態チェックポイント/リストア(PoC で可否判定)。
+Automatic seccomp profile generation (after a PoC comparison), process checkpoint/restore (feasibility decided by a PoC).
 
-## 非ゴール
-- Kubernetes API 互換
-- GPU 対応
-- 巨大クラスタ向け性能
-- ディスク LSM(データが小さいため明示的に先送り)
+## Non-goals
+- Kubernetes API compatibility
+- GPU support
+- Performance at very large cluster sizes
+- Disk-based LSM storage (explicitly deferred; the data set is small)
 
-## 受け入れテスト(Phase 1、スクリプト化)
-`server` 3 プロセス+`agent` 1 つで `replicas=2` の Deployment を apply し:
-1. leader を `kill -9` → 数秒内に新 leader、書込み成功
-2. Pod が維持される(reconcile)
-3. 停止ノード再起動 → ログまたはスナップショットで追いつく
-4. `cargo test`(Raft 決定的シミュレーション含む)と `cargo clippy -D warnings` が通る
+## Acceptance test (Phase 1, scripted)
+Run 3 `server` processes and 1 `agent`, apply a Deployment with `replicas=2`, then:
+1. `kill -9` the leader -> a new leader is elected within seconds and writes succeed.
+2. Pods are maintained (reconcile).
+3. Restart the stopped node -> it catches up via log or snapshot.
+4. `cargo test` (including deterministic Raft simulation) and `cargo clippy -D warnings` pass.
 
-## 機能別の成功基準
-| 機能 | 成功基準 |
+## Per-feature success criteria
+| Feature | Success criterion |
 |---|---|
-| Raft | 数千シードの障害注入シミュレーションで選出安全性・ログ一致・リーダー完全性が破れない |
-| store/api | watch の再接続で欠落なし、古い revision は "too old" で再 list、CAS 競合を検出 |
-| 時間旅行 | 保持窓内の任意 revision を読取り可、窓外は明示エラー |
-| 監査 | 全書込みに主体と reason が残り、ログ圧縮後も `ctl audit` で追跡可 |
-| runtime | 静的バイナリを namespace/cgroup 隔離で起動・停止(不可なら環境制約を記録し縮退) |
-| volume/logs/migrate | 片系ノード kill でデータ保全、ログ再接続、移動中の書込みカウンタ欠損なし |
-| 自動系(退避/ロールバック/ゼロスケール) | 障害注入シミュレータと偽メトリクスで検出遅延・誤動作率を測定し記録 |
+| Raft | Election safety, log matching and leader completeness hold across thousands of fault-injection simulation seeds |
+| store/api | No lost events across watch reconnects; stale revisions return "too old" and force a re-list; CAS conflicts are detected |
+| Time travel | Any revision inside the retention window is readable; outside it, an explicit error |
+| Audit | Every write records who and why, and `ctl audit` still works after log compaction |
+| runtime | A static binary starts and stops under namespace/cgroup isolation (if impossible, record the environment limit and degrade) |
+| volume/logs/migrate | Data survives killing one replica node; log streams reconnect; no write-counter loss during migration |
+| Automation (evacuation/rollback/scale-to-zero) | Detection delay and false-action rate are measured and recorded with the fault-injection simulator and fake metrics |
 
-## 未検証(仮説)
-veth/mount namespace の可否、KCL 組込み API の安定性とサイズ、予兆検知の精度、CRIU 相当の実現範囲。いずれも PoC で検証してから採用を決める。
+## Unverified (hypotheses)
+Whether veth / mount namespaces are allowed in the dev VM, KCL embedding API stability and binary size, accuracy of failure prediction, and the achievable scope of CRIU-like checkpointing. Each is verified by a PoC before adoption.
