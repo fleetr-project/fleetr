@@ -57,6 +57,14 @@ Runs only when no `todo`, `in-progress` or `review` Issue is open.
 5. If nothing useful remains, comment "queue empty and goal reached or blocked" on a tracking Issue titled `Runner status` (create it once) and stop.
 6. Stop after planning; do not implement.
 
+## Heartbeat and circuit breaker (unattended operation)
+A single tracking Issue titled `Runner status` in `fleetr-project/fleetr` (create it once, label `phase:0`, never close it) is the human's dashboard.
+- **Heartbeat**: at the end of EVERY run, including runs that stop early, comment one line on it: `<UTC time> | role=<reviewer|implementer|planner|none> | issue=<repo#n or -> | result=<passed|pushed|blocked|queue-empty|halted|error> | <short note>`. A run that cannot reach GitHub at all cannot comment; that silence is itself the signal.
+- **Circuit breaker**: before choosing a role, read the last 3 heartbeats. If all 3 have result `blocked` or `error`, add the `halt` label to the `Runner status` Issue, comment why, and stop. A human removes `halt` after looking.
+- **Sanity stop**: if `main` of any repo fails `scripts/check.sh` at the start of your run (someone or something broke it), do not start new work; open one `status:todo` Issue "Fix broken main in <repo>" (`phase:0`, `source:review`) unless one already exists, record `error` in the heartbeat, and stop.
+- **Stuck Issue**: an Issue `status:in-progress` for more than 2 hours is abandoned; follow the take-over rule above.
+- **Quality floor for review**: the reviewer rejects (opens fix Issues) when new logic has no test that would fail on a wrong implementation, or when acceptance criteria only run the check script for a non-trivial feature; in that case add a sharper criterion in the follow-up Issue.
+
 ## Bounds
 - One role and one Issue (or one planning batch) per run; the schedule provides the loop.
 - Never create more than 5 Issues per run. The planner only runs when the queue is empty, so the queue cannot grow without bound.
