@@ -6,6 +6,8 @@ Prefer simple, modern algorithms and design over performance tuning. The scope i
 
 Terms: Raft = consensus algorithm that makes several nodes agree on the order of operations. MVCC = multi-version storage that keeps every update of a key as a separate revision. sans-IO = a design where the logic does no networking or disk I/O and is a pure "input messages -> output" state machine, which makes deterministic testing possible.
 
+The full design (architecture table, extra requirements, differentiators, KCL, environment facts) is in docs/PLAN.md. Item-to-Issue traceability is in docs/ROADMAP.md.
+
 ## Scope
 One binary, `fleetr`, with subcommands `server` / `agent` / `ctl` / `dev`.
 

@@ -50,17 +50,17 @@ Review an Issue labeled `status:review` (oldest first), independently of how it 
 
 ## Planner
 Runs only when no `todo`, `in-progress` or `review` Issue is open.
-1. Read `GOAL.md`, closed Issues, and the current repos (`README`, code, tests) to see what exists.
+1. Read `GOAL.md`, `docs/PLAN.md`, `docs/ROADMAP.md`, closed Issues, and the current repos (`README`, code, tests) to see what exists.
 2. Find the next smallest steps toward the Phase 1 acceptance test in `GOAL.md`. Do not start Phase 2 until the Phase 1 end-to-end Issue is closed; then Phase 2 items may be planned, one feature area at a time. Phase 3 items need a `phase:3` approval comment from a human on a tracking Issue.
-3. Create at most 5 new Issues, each with all sections, an executable acceptance criterion, `status:todo`, a phase label, and `source:planner`. Prefer Issues that can run in parallel in different repos. Put a hypothesis and how to verify it in the Issue when uncertain.
+3. Create at most 5 new Issues, taking items from `docs/ROADMAP.md` whose phase is open (update the table in the same commit), each with all sections, an executable acceptance criterion, `status:todo`, a phase label, and `source:planner`. Prefer Issues that can run in parallel in different repos. Put a hypothesis and how to verify it in the Issue when uncertain.
 4. Also create an Issue when a PoC result changes the plan (for example the KCL or runtime decision).
 5. If nothing useful remains, comment "queue empty and goal reached or blocked" on a tracking Issue titled `Runner status` (create it once) and stop.
 6. Stop after planning; do not implement.
 
 ## Bounds
 - One role and one Issue (or one planning batch) per run; the schedule provides the loop.
-- Never create more than 5 Issues per run, or more than 10 open `status:todo` Issues in total.
-- Do not start work that needs a new GitHub repo, secrets, or paid services; mark `status:blocked` and say what the human must do.
+- Never create more than 5 Issues per run. The planner only runs when the queue is empty, so the queue cannot grow without bound.
+- A repo that does not exist yet is created by a human. Do not plan work into it; list the needed repo on the `Runner status` Issue. Do not start work that needs a new GitHub repo, secrets, or paid services; mark `status:blocked` and say what the human must do.
 - Destructive or outward-facing actions (force-push, deleting repos or branches, publishing releases, changing org settings) are never done by the runner.
 - Unverified claims are written as "hypothesis" with a verification method (RULES.md #7).
 - If the same Issue is blocked twice, stop retrying it and let the human decide.
