@@ -32,6 +32,13 @@ Every run does these steps in order and then stops. A run never reviews a PR it 
 4. **Plan**: only if no Issue is `status:todo`, `status:in-progress` or `status:review`.
 5. Heartbeat.
 
+### Modes
+The prompt that starts a run may name a mode; without one, a run does every step above.
+- `mode=reviewer`: steps 1, 2 and 5 only. Review at most 3 PRs instead of 2. Never implement or plan.
+- `mode=implementer`: steps 1, 3, 4 and 5 only. Never review or merge a PR.
+
+Split modes let reviews run on a stronger model than implementation. The heartbeat leaves the skipped fields as `-` and adds `mode=<reviewer|implementer>` after the time.
+
 Scan with `gh api "repos/fleetr-project/<repo>/issues?state=open&labels=<label>"` and `gh api "repos/fleetr-project/<repo>/pulls?state=open"` over every repo above (REST only; GraphQL is blocked). Page with `per_page=100&page=N`.
 
 ## Issue format
@@ -80,7 +87,7 @@ A single tracking Issue titled `Runner status` in `fleetr-project/fleetr` (label
 - **Quality floor for review**: the reviewer asks for changes when new logic has no test that would fail on a wrong implementation, or when acceptance criteria only run the check script for a non-trivial feature.
 
 ## Bounds
-- Per run: at most 2 reviews, 1 implementation, or 1 planning batch; the schedule provides the loop.
+- Per run: at most 2 reviews (3 in `mode=reviewer`), 1 implementation, and 1 planning batch; the schedule provides the loop.
 - Never create more than 5 Issues per run.
 - A repo that does not exist yet is created by a human. Do not plan work into it; list the needed repo on the `Runner status` Issue. Do not start work that needs a new GitHub repo, secrets, or paid services; mark `status:blocked` and say what the human must do.
 - Destructive or outward-facing actions (force-push, deleting repos or branches, publishing releases, changing org or repo settings) are never done by the runner. Merged `runner/*` branches are left for a human to clean up.
