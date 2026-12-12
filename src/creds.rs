@@ -81,6 +81,19 @@ pub fn read_leaf(dir: &Path, identity: &str) -> io::Result<Leaf> {
     decode_leaf(&std::fs::read(dir.join(format!("{identity}.leaf")))?)
 }
 
+/// Write a file only its owner can read: it holds a private key.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
 /// Create `dir` with a fresh CA certificate and one leaf per identity.
 pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result<()> {
     let other = |e: fleetr_pki::Error| io::Error::other(e.to_string());
@@ -90,7 +103,7 @@ pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result
     std::fs::write(dir.join("ca.der"), ca.cert().as_ref())?;
     for id in identities {
         let leaf = ca.issue(id, now, validity).map_err(other)?;
-        std::fs::write(dir.join(format!("{id}.leaf")), encode_leaf(&leaf))?;
+        write_private(&dir.join(format!("{id}.leaf")), &encode_leaf(&leaf))?;
     }
     Ok(())
 }
@@ -130,6 +143,14 @@ mod tests {
         )
         .unwrap();
         let ca = read_ca(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("node-1.leaf"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "private keys are owner-only");
+        }
         for id in ["node-1", "node-2"] {
             let leaf = read_leaf(&dir, id).unwrap();
             fleetr_pki::verify_client(&ca, &leaf.cert, SystemTime::now()).unwrap();
