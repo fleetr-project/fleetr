@@ -281,16 +281,94 @@ async fn a_node_whose_agent_stops_is_marked_not_ready() {
     .await;
 }
 
-#[tokio::test]
-async fn a_client_without_a_cluster_certificate_is_refused() {
-    let c = Cluster::start("foreign").await;
-    c.wait_leader().await;
-    let other = std::env::temp_dir().join(format!("fleetr-it-foreign-ca-{}", std::process::id()));
+/// A leaf from a CA the cluster does not trust, with a client config that DOES trust the
+/// cluster CA, so the only thing that can refuse it is the server's client-cert check.
+fn foreign_client(c: &Cluster) -> (Arc<ClientConfig>, PathBuf) {
+    let other = std::env::temp_dir().join(format!(
+        "fleetr-it-foreign-ca-{}-{}",
+        std::process::id(),
+        c.dir.file_name().unwrap().to_string_lossy()
+    ));
     let _ = std::fs::remove_dir_all(&other);
     creds::init(&other, &["admin".into()], Duration::from_secs(3600)).unwrap();
-    let foreign = leaf_tls(&other, "admin").client;
-    let client = Client::new(c.apis[&1], &peer::node_identity(1), foreign).unwrap();
+    let real_ca = creds::read_ca(&c.dir).unwrap();
+    let foreign = creds::read_leaf(&other, "admin").unwrap();
+    let cfg = fleetr_pki::client_config(&real_ca, &foreign).unwrap();
+    (Arc::new(cfg), other)
+}
+
+#[tokio::test]
+async fn a_certificate_from_another_ca_is_refused_on_the_api_and_peer_ports() {
+    let c = Cluster::start("foreign").await;
+    c.wait_leader().await;
+    let (foreign, other) = foreign_client(&c);
+
+    let client = Client::new(c.apis[&1], &peer::node_identity(1), foreign.clone()).unwrap();
     let err = client.list::<Pod>(At::Latest).await.unwrap_err();
     assert!(matches!(err, ClientError::Transport(_)), "{err:?}");
+    // The same client config with a cluster leaf is served, so the refusal above is the
+    // server's client-certificate check and not a broken test setup.
+    assert!(c.client(1).list::<Pod>(At::Latest).await.is_ok());
+
+    // Peer port: the handshake completes on the client side under TLS 1.3 before the
+    // server rejects the certificate, so look for the server hanging up without a frame.
+    let tcp = tokio::net::TcpStream::connect(c.peers[&1]).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(peer::node_identity(1)).unwrap();
+    let conn = tokio_rustls::TlsConnector::from(foreign)
+        .connect(name, tcp)
+        .await;
+    if let Ok(mut tls) = conn {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let junk = peer::frame(&fleetr_api::cluster::Envelope {
+            from: 2,
+            to: 1,
+            body: fleetr_api::cluster::Body::ReadIndex { req: (1, 1) },
+        });
+        let _ = tls.write_all(&junk).await;
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf))
+            .await
+            .expect("the server must hang up on a foreign certificate");
+        assert!(
+            matches!(n, Ok(0) | Err(_)),
+            "server answered a foreign peer: {n:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&other);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_leader_runs_the_controllers() {
+    let c = Cluster::start("leader-only").await;
+    let leader = c.wait_leader().await;
+    let _agent = c.start_agent();
+    let api = c.client(leader);
+    eventually("deployment create", || async {
+        api.create(&deployment(2), Some("test")).await.ok()
+    })
+    .await;
+    eventually("2 ready pods", || async { ready_pods(&api, 2).await }).await;
+    // Give followers every chance to misbehave for a few control passes.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        c.leader(),
+        Some(leader),
+        "the leader must stay stable for this test"
+    );
+    let entries = api
+        .audit(&fleetr_api::http::AuditFilter::default())
+        .await
+        .unwrap();
+    let controller: Vec<_> = entries
+        .iter()
+        .filter(|e| e.reason.as_deref() == Some("controller"))
+        .collect();
+    assert!(
+        !controller.is_empty(),
+        "the leader's controller wrote nothing"
+    );
+    let want = peer::node_identity(leader);
+    for e in controller {
+        assert_eq!(e.actor, want, "a non-leader wrote as controller: {e:?}");
+    }
 }

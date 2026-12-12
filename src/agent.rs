@@ -164,7 +164,11 @@ pub async fn run<R: ContainerRuntime>(
     let clients: Vec<Client> = cfg
         .servers
         .iter()
-        .filter_map(|(addr, name)| Client::new(*addr, name, tls.clone()).ok())
+        .filter_map(|(addr, name)| {
+            Client::new(*addr, name, tls.clone())
+                .map_err(|e| eprintln!("fleetr agent: ignoring server {addr}: {e:?}"))
+                .ok()
+        })
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);

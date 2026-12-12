@@ -236,13 +236,16 @@ pub async fn start_on(
         tls.client.clone(),
     )));
     tasks.push(tokio::spawn({
-        let (s, tick) = (server.clone(), cfg.tick);
+        let (s, tick, stopped) = (server.clone(), cfg.tick, stopped.clone());
         async move {
             let mut every = tokio::time::interval(tick);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
                 if let Err(e) = s.tick() {
+                    if stopped.load(Ordering::SeqCst) {
+                        return; // dropped while ticking: not a disk failure
+                    }
                     // The disk failed: stop serving rather than ack writes that are not durable.
                     eprintln!("fleetr server: tick failed, stopping: {e}");
                     std::process::exit(1);
