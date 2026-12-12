@@ -229,6 +229,17 @@ pub async fn start_on(
     start_with(cfg, tls, api, Wire::Tcp(peer)).await
 }
 
+/// The Raft configuration a node runs with.
+pub fn raft_config(cfg: &NodeConfig) -> fleetr_raft::Config {
+    fleetr_raft::Config {
+        id: cfg.id,
+        voters: cfg.peers.keys().copied().collect(),
+        election_ticks: cfg.election_ticks,
+        heartbeat_ticks: cfg.heartbeat_ticks,
+        seed: seeded_raft_seed(cfg.id, cfg.seed),
+    }
+}
+
 /// Start the node on an API listener and a [`Wire`] the caller already set up.
 pub async fn start_with(
     cfg: NodeConfig,
@@ -239,14 +250,7 @@ pub async fn start_with(
     std::fs::create_dir_all(&cfg.data_dir)?;
     let wal = FileWal::open(cfg.data_dir.join("raft.wal"))?;
     let audit = FileAudit::open(cfg.data_dir.join("audit.log"))?;
-    let raft = fleetr_raft::Config {
-        id: cfg.id,
-        voters: cfg.peers.keys().copied().collect(),
-        election_ticks: cfg.election_ticks,
-        heartbeat_ticks: cfg.heartbeat_ticks,
-        seed: seeded_raft_seed(cfg.id, cfg.seed),
-    };
-    let replica = Replica::open_with_audit(raft, wal, audit)?;
+    let replica = Replica::open_with_audit(raft_config(&cfg), wal, audit)?;
     // The boot time keeps request ids unique across restarts of this node.
     let member = Member::new(replica, now_ms());
     let leader = Arc::new(AtomicBool::new(false));
@@ -376,6 +380,24 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_config_seed_reaches_the_raft_config() {
+        let peers: BTreeMap<NodeId, SocketAddr> = (1..=3)
+            .map(|i| (i, SocketAddr::from(([127, 0, 0, 1], 7000 + i as u16))))
+            .collect();
+        let mut cfg = NodeConfig::new(2, PathBuf::from("unused"), peers);
+        assert_eq!(
+            raft_config(&cfg).seed,
+            raft_seed(2),
+            "seed 0 keeps the default"
+        );
+        cfg.seed = 42;
+        let raft = raft_config(&cfg);
+        assert_eq!(raft.seed, seeded_raft_seed(2, 42));
+        assert_ne!(raft.seed, raft_seed(2));
+        assert_eq!(raft.voters.len(), 3);
+    }
 
     #[test]
     fn seeded_raft_seeds_are_distinct_odd_and_keep_seed_zero_default() {
