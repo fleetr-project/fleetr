@@ -53,6 +53,26 @@ fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 --server 127.0.0.1:7002=no
 fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 get pod
 ```
 
+## `fleetr dev`
+
+```bash
+fleetr dev                        # 3 servers in one process, API on 127.0.0.1:7001..7003
+fleetr dev --seed 42 --faults     # also drop, duplicate and delay peer messages
+```
+
+The three servers are ordinary nodes (Raft, on-disk store, mutual-TLS API, controllers on the
+leader) but talk to each other through an in-process router instead of sockets. Credentials
+for `node-1..3`, `admin` and `agent-a` are generated in `--dir` (default: a fresh directory
+under the system temp dir; reuse a `--dir` to resume). On start it prints ready-to-paste
+`fleetr ctl` and `fleetr agent` commands. Ctrl-C stops the cluster.
+
+`--seed N` seeds the Raft election timeouts and the fault PRNG. `--faults` uses the drop,
+duplicate and delay parts of the simulator harness's fault model (`fleetr_sim::Faults::CHAOS`);
+partitions and crashes are not injected (see the `shortcut:` in `src/dev.rs`; use
+`scripts/e2e.sh` for a real `kill -9`). Hypothesis: the fault decisions repeat for a seed but
+real-time scheduling does not, so a whole run is not reproducible; verify by running twice
+with the same seed and comparing leaders and revisions.
+
 `bash scripts/e2e.sh` runs the Phase 1 acceptance test with real processes: 3 servers and
 an agent, a Deployment with 2 replicas, `kill -9` of the leader, Pod maintenance, and a
 restarted node catching up. See `docs/e2e-notes.md` for knobs and environment limits.

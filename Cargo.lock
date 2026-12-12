@@ -975,6 +975,7 @@ dependencies = [
  "fleetr-raft",
  "fleetr-runtime",
  "fleetr-sched",
+ "fleetr-sim",
  "fleetr-store",
  "libc",
  "rustls",
@@ -1077,6 +1078,11 @@ dependencies = [
  "serde-reflection",
  "serde_json",
 ]
+
+[[package]]
+name = "fleetr-sim"
+version = "0.0.0"
+source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#85bba53b8e67a85a5c34c9dc39380da225831e70"
 
 [[package]]
 name = "fleetr-store"

@@ -38,6 +38,8 @@ pub struct NodeConfig {
     pub heartbeat_ticks: u32,
     /// A Node whose lease is older than this is marked NotReady.
     pub lease_ttl: Duration,
+    /// Mixed into the Raft PRNG seed ([`raft_seed`]); 0 keeps the default seeds.
+    pub seed: u64,
 }
 
 impl NodeConfig {
@@ -50,6 +52,7 @@ impl NodeConfig {
             election_ticks: 20,
             heartbeat_ticks: 3,
             lease_ttl: Duration::from_secs(3),
+            seed: 0,
         }
     }
 }
@@ -140,6 +143,16 @@ pub fn raft_seed(id: NodeId) -> u64 {
     (id << 1) | 1
 }
 
+/// The Raft seed of node `id` in a run seeded with `seed` (`fleetr dev --seed`).
+///
+/// Seed 0 gives [`raft_seed`]. Any other seed XORs a scrambled copy into the id bits, which
+/// keeps the seeds of different ids distinct (the id bits are untouched below bit 1 and the
+/// XOR with a constant is a bijection) and odd.
+pub fn seeded_raft_seed(id: NodeId, seed: u64) -> u64 {
+    let base = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) & !1;
+    (base ^ (id << 1)) | 1
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -179,6 +192,21 @@ impl Drop for Running {
     }
 }
 
+/// Starts the tasks that route one node's outbox; see [`Wire::Local`].
+pub type Route =
+    Box<dyn FnOnce(Arc<Server>, mpsc::UnboundedReceiver<Envelope>) -> Vec<JoinHandle<()>>>;
+
+/// How a node's outgoing envelopes reach the other members.
+pub enum Wire {
+    /// Length-prefixed frames over mutual TLS to the peer addresses in `NodeConfig::peers`;
+    /// the node accepts peers on this listener.
+    Tcp(TcpListener),
+    /// The caller routes envelopes itself. It gets the node's server (to be delivered to by
+    /// the other members) and the receiver of the node's outbox, and returns the tasks it
+    /// spawned; they stop when the node is dropped.
+    Local(Route),
+}
+
 /// Bind the API and peer listeners and start the node.
 pub async fn start(
     cfg: NodeConfig,
@@ -198,6 +226,16 @@ pub async fn start_on(
     api: TcpListener,
     peer: TcpListener,
 ) -> io::Result<Running> {
+    start_with(cfg, tls, api, Wire::Tcp(peer)).await
+}
+
+/// Start the node on an API listener and a [`Wire`] the caller already set up.
+pub async fn start_with(
+    cfg: NodeConfig,
+    tls: Tls,
+    api: TcpListener,
+    wire: Wire,
+) -> io::Result<Running> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     let wal = FileWal::open(cfg.data_dir.join("raft.wal"))?;
     let audit = FileAudit::open(cfg.data_dir.join("audit.log"))?;
@@ -206,7 +244,7 @@ pub async fn start_on(
         voters: cfg.peers.keys().copied().collect(),
         election_ticks: cfg.election_ticks,
         heartbeat_ticks: cfg.heartbeat_ticks,
-        seed: raft_seed(cfg.id),
+        seed: seeded_raft_seed(cfg.id, cfg.seed),
     };
     let replica = Replica::open_with_audit(raft, wal, audit)?;
     // The boot time keeps request ids unique across restarts of this node.
@@ -224,7 +262,11 @@ pub async fn start_on(
     );
 
     let api_addr = api.local_addr()?;
-    let peer_addr = peer.local_addr()?;
+    // With a local wire there is no peer socket; report the API address in its place.
+    let peer_addr = match &wire {
+        Wire::Tcp(l) => l.local_addr()?,
+        Wire::Local(_) => api_addr,
+    };
     let mut tasks = Vec::new();
     let log = |what: &'static str, r: io::Result<()>| {
         if let Err(e) = r {
@@ -235,19 +277,24 @@ pub async fn start_on(
         let (s, t) = (server.clone(), tls.server.clone());
         async move { log("api listener", s.serve(api, t).await) }
     }));
-    tasks.push(tokio::spawn({
-        let (s, t) = (server.clone(), tls.server.clone());
-        async move { log("peer listener", peer::serve(peer, t, s).await) }
-    }));
-    tasks.push(tokio::spawn(peer::pump(
-        outbox_rx,
-        cfg.peers
-            .iter()
-            .filter(|(id, _)| **id != cfg.id)
-            .map(|(id, a)| (*id, *a))
-            .collect(),
-        tls.client.clone(),
-    )));
+    match wire {
+        Wire::Tcp(peer) => {
+            tasks.push(tokio::spawn({
+                let (s, t) = (server.clone(), tls.server.clone());
+                async move { log("peer listener", peer::serve(peer, t, s).await) }
+            }));
+            tasks.push(tokio::spawn(peer::pump(
+                outbox_rx,
+                cfg.peers
+                    .iter()
+                    .filter(|(id, _)| **id != cfg.id)
+                    .map(|(id, a)| (*id, *a))
+                    .collect(),
+                tls.client.clone(),
+            )));
+        }
+        Wire::Local(route) => tasks.extend(route(server.clone(), outbox_rx)),
+    }
     tasks.push(tokio::spawn({
         let (s, tick, stopped) = (server.clone(), cfg.tick, stopped.clone());
         async move {
@@ -329,6 +376,20 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_raft_seeds_are_distinct_odd_and_keep_seed_zero_default() {
+        for id in 1..=5 {
+            assert_eq!(seeded_raft_seed(id, 0), raft_seed(id));
+        }
+        for seed in [1u64, 2, 3, 42, u64::MAX] {
+            let seeds: std::collections::BTreeSet<u64> =
+                (1..=3).map(|id| seeded_raft_seed(id, seed)).collect();
+            assert_eq!(seeds.len(), 3, "seed {seed}");
+            assert!(seeds.iter().all(|s| s & 1 == 1));
+        }
+        assert_ne!(seeded_raft_seed(1, 1), seeded_raft_seed(1, 2));
+    }
 
     #[test]
     fn raft_seeds_stay_distinct_after_fleetr_raft_forces_the_low_bit() {

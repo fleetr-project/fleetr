@@ -1,7 +1,7 @@
 //! `fleetr`: the single binary that links the crate repos.
 
 use clap::{Args, Parser, Subcommand};
-use fleetr::{agent, creds, ctl, oci_runtime, peer, server};
+use fleetr::{agent, creds, ctl, dev, oci_runtime, peer, server};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -32,8 +32,8 @@ enum Command {
     Agent(AgentArgs),
     /// Command-line client.
     Ctl(CtlArgs),
-    /// Local development cluster.
-    Dev,
+    /// Local development cluster: three servers in one process, in-process peer transport.
+    Dev(DevArgs),
     /// Create credential files for a cluster.
     Pki {
         #[command(subcommand)]
@@ -73,6 +73,23 @@ struct ServerArgs {
     /// Every voter as ID=ADDR, this node included. Repeatable.
     #[arg(long = "peer", required = true, value_parser = parse_peer)]
     peers: Vec<(u64, SocketAddr)>,
+}
+
+#[derive(Args)]
+struct DevArgs {
+    /// Credentials and data directory (created if missing; resumed if it holds a cluster).
+    /// Default: a fresh directory under the system temp dir.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// First API port; the three nodes use PORT, PORT+1 and PORT+2. 0 picks free ports.
+    #[arg(long, default_value_t = 7001)]
+    port: u16,
+    /// Seed for the Raft election timeouts and for fault injection.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Drop, duplicate and delay peer messages (the simulator's fault model), seeded by --seed.
+    #[arg(long)]
+    faults: bool,
 }
 
 #[derive(Args)]
@@ -245,7 +262,45 @@ async fn main() {
                 Err(e) => fail(e),
             }
         }
-        Command::Dev => fail("dev: not implemented"),
+        Command::Dev(a) => {
+            let dir = a.dir.unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("fleetr-dev-{}", std::process::id()))
+            });
+            let cfg = dev::DevConfig {
+                dir,
+                port: a.port,
+                seed: a.seed,
+                faults: a.faults,
+                tick: Duration::from_millis(50),
+            };
+            let cluster = dev::start(cfg)
+                .await
+                .unwrap_or_else(|e| fail(format!("dev: {e}")));
+            let servers: String = cluster
+                .api_addrs()
+                .iter()
+                .map(|(id, addr)| format!(" --server {addr}={}", peer::node_identity(*id)))
+                .collect();
+            eprintln!(
+                "fleetr dev: 3 servers up (seed {}, faults {}), data in {}",
+                a.seed,
+                if a.faults { "on" } else { "off" },
+                cluster.dir.display()
+            );
+            eprintln!(
+                "  fleetr ctl --creds {} --identity {}{servers} get pod",
+                cluster.dir.display(),
+                dev::ADMIN
+            );
+            eprintln!(
+                "  fleetr agent --node {} --creds {}{servers}",
+                dev::AGENT,
+                cluster.dir.display()
+            );
+            eprintln!("Ctrl-C stops the cluster; --dir keeps its data.");
+            let _ = tokio::signal::ctrl_c().await;
+            drop(cluster);
+        }
     }
 }
 
@@ -253,6 +308,19 @@ async fn main() {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn dev_flags_parse() {
+        let Ok(cli) =
+            Cli::try_parse_from(["fleetr", "dev", "--seed", "9", "--faults", "--port", "0"])
+        else {
+            panic!("dev flags did not parse")
+        };
+        let Command::Dev(a) = cli.command else {
+            panic!("not dev")
+        };
+        assert_eq!((a.seed, a.faults, a.port), (9, true, 0));
+    }
 
     #[test]
     fn cli_is_valid() {
