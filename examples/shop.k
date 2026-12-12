@@ -1,43 +1,50 @@
-# DESIGN DRAFT: not evaluated by real KCL yet. Unit literals (500m, Mi) and f.* names
-# are placeholders until fleetr-schema generates the real schema (see docs/PLAN.md).
-import fleetr as f
+# Two Deployments; apply with `fleetr ctl apply -f examples/shop.k -D env=prod`.
+# The schemas (Deployment, Container, Probe, ...) come from the generated fleetr.k
+# (fleetr-schema) and are in scope without an import. Every top-level object with
+# a `kind` (or list of them) is applied; names starting with `_` are private.
+# Not in the schema yet (later phases): volumes, rollout analysis, scale-to-zero.
 
-_env = option("env") or "dev"   # `fleetr apply -D env=prod`
+_env = option("env") or "dev"
 
-db = f.Deployment {
-    name = "db"
-    replicas = 1
-    container = f.Container {
-        image = "registry.example/db:1.4"
-        resources = f.Resources {cpu = 500m, memory = 512Mi}
-        volumes = [f.VolumeMount {claim = "db-data", mount = "/var/lib/db"}]
-        readiness = f.TcpProbe {port = 5432}
-    }
-}
+_db_labels = {app = "db"}
 
-api = f.Deployment {
-    name = "api"
-    replicas = 3 if _env == "prod" else 1
-    # Start only after db is Ready; unknown names and cycles are rejected before apply.
-    dependsOn = [f.ready(db)]
-    container = f.Container {
-        image = "registry.example/api:2.0"
-        resources = f.Resources {cpu = 250m, memory = 256Mi}
-        env = {DB_URL = "tcp://${db.name}:5432"}
-        readiness = f.HttpProbe {path = "/healthz", port = 8080}
-    }
-    rollout = f.Rolling {
-        maxUnavailable = 1
-        # Roll back automatically on degradation (Phase 2).
-        analysis = f.Analysis {
-            window = "5m"
-            abortIf = [
-                f.errorRate("api") > 0.02
-                f.p99LatencyMs("api") > 300
-            ]
+db = Deployment {
+    metadata.name = "db"
+    spec = {
+        replicas = 1
+        selector = _db_labels
+        template = {
+            labels = _db_labels
+            spec.containers = [Container {
+                name = "db"
+                image = "oci:/var/lib/fleetr/images/db"
+                resources = {cpuMillis = 500, memoryBytes = 512 * 1024 * 1024}
+                readiness = {tcp.port = 5432}
+            }]
         }
     }
-    scaleToZero = f.ScaleToZero {idleAfter = "10m"}   # 0 after 10 idle minutes, starts on request (Phase 2)
 }
 
-manifest = f.Manifest {items = [db, api]}
+_api_labels = {app = "api"}
+
+api = Deployment {
+    metadata = {
+        name = "api"
+        # Start only after db is Ready; unknown names and cycles are rejected.
+        dependsOn = [{kind = "Deployment", name = db.metadata.name, condition = "Ready"}]
+    }
+    spec = {
+        replicas = 3 if _env == "prod" else 1
+        selector = _api_labels
+        template = {
+            labels = _api_labels
+            spec.containers = [Container {
+                name = "api"
+                image = "oci:/var/lib/fleetr/images/api"
+                env = {DB_URL = "tcp://${db.metadata.name}:5432"}
+                resources = {cpuMillis = 250, memoryBytes = 256 * 1024 * 1024}
+                readiness = {http = {path = "/healthz", port = 8080}}
+            }]
+        }
+    }
+}
