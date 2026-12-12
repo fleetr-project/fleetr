@@ -1,0 +1,264 @@
+//! `fleetr dev`: a three-node control plane in one process.
+//!
+//! The nodes are ordinary [`server`] nodes (Raft, store on disk, API over mutual TLS,
+//! controllers on the leader); only the peer transport differs. Envelopes travel through an
+//! in-process [`Router`] instead of sockets, and `--faults` makes the router drop, duplicate
+//! and delay them with the fault model of the simulator harness (`fleetr_sim::Faults`),
+//! drawn from one `--seed`-seeded PRNG.
+//!
+//! shortcut: only message faults (drop, duplicate, delay) are injected. Partitions and node
+//! crashes of `fleetr_sim::Faults` are not, because a real-time cluster has no virtual clock
+//! to schedule them on. Revisit when `fleetr dev` needs to reproduce those; until then use
+//! `scripts/e2e.sh` (kill -9) or the simulator tests.
+//!
+//! Hypothesis: with the same `--seed` the sequence of fault decisions repeats, but the
+//! interleaving of real-time tasks does not, so a whole run is not reproducible. Verify by
+//! running twice with `--faults --seed N` and comparing the elected leaders and revisions.
+
+use crate::creds;
+use crate::peer::node_identity;
+use crate::server::{self, NodeConfig, Running, Tls, Wire};
+use fleetr_api::cluster::Envelope;
+use fleetr_api::http::Server;
+use fleetr_raft::NodeId;
+use fleetr_sim::{Faults, Rng};
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// The voters of a dev cluster.
+pub const IDS: [NodeId; 3] = [1, 2, 3];
+/// Certificate identity for `fleetr ctl` against a dev cluster.
+pub const ADMIN: &str = "admin";
+/// Certificate identity for `fleetr agent` against a dev cluster.
+pub const AGENT: &str = "agent-a";
+
+/// The message faults `--faults` turns on: the drop, duplicate and delay parts of
+/// `Faults::CHAOS`.
+pub fn message_faults() -> Faults {
+    Faults {
+        partition: 0,
+        heal: 0,
+        crash: 0,
+        restart: 0,
+        max_down: 0,
+        ..Faults::CHAOS
+    }
+}
+
+/// Decides what happens to each envelope, from one seeded PRNG.
+pub struct Link {
+    rng: Rng,
+    faults: Faults,
+}
+
+impl Link {
+    pub fn new(seed: u64, faults: Faults) -> Link {
+        Link {
+            rng: Rng::new(seed),
+            faults,
+        }
+    }
+
+    /// The delays, in ticks, of every copy of one envelope to deliver: empty if it is
+    /// dropped, two entries if it is duplicated. Without faults: exactly `[0]`.
+    pub fn fate(&mut self) -> Vec<u64> {
+        let f = self.faults;
+        if self.rng.chance(f.drop) {
+            return Vec::new();
+        }
+        let copies = if self.rng.chance(f.duplicate) { 2 } else { 1 };
+        (0..copies)
+            .map(|_| {
+                if f.max_delay == 0 {
+                    0
+                } else {
+                    self.rng.below(f.max_delay + 1)
+                }
+            })
+            .collect()
+    }
+}
+
+/// Delivers envelopes between the in-process nodes, through a [`Link`].
+pub struct Router {
+    servers: Mutex<BTreeMap<NodeId, Arc<Server>>>,
+    link: Mutex<Link>,
+    tick: Duration,
+}
+
+impl Router {
+    pub fn new(link: Link, tick: Duration) -> Arc<Router> {
+        Arc::new(Router {
+            servers: Mutex::new(BTreeMap::new()),
+            link: Mutex::new(link),
+            tick,
+        })
+    }
+
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The route task of one node: take its outbox and deliver each envelope.
+    fn route(
+        self: Arc<Self>,
+        server: Arc<Server>,
+        mut outbox: mpsc::UnboundedReceiver<Envelope>,
+        id: NodeId,
+    ) -> Vec<JoinHandle<()>> {
+        Self::lock(&self.servers).insert(id, server);
+        vec![tokio::spawn(async move {
+            while let Some(env) = outbox.recv().await {
+                let delays = Self::lock(&self.link).fate();
+                let Some(to) = Self::lock(&self.servers).get(&env.to).cloned() else {
+                    continue;
+                };
+                for d in delays {
+                    let (to, env) = (to.clone(), env.clone());
+                    let wait = self.tick * d as u32;
+                    tokio::spawn(async move {
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                        // A stopped or failed member just loses the message, like a
+                        // dropped packet; Raft retries.
+                        let _ = to.deliver(env);
+                    });
+                }
+            }
+        })]
+    }
+}
+
+/// What `fleetr dev` was asked for.
+#[derive(Debug, Clone)]
+pub struct DevConfig {
+    /// Holds the credentials (`ca.der`, `<identity>.leaf`) and one data directory per node.
+    pub dir: PathBuf,
+    /// First API port; node `i` listens on `port + i - 1`. 0 picks free ports.
+    pub port: u16,
+    pub seed: u64,
+    pub faults: bool,
+    pub tick: Duration,
+}
+
+/// A running dev cluster. Dropping it stops all three nodes.
+pub struct Dev {
+    pub dir: PathBuf,
+    pub nodes: BTreeMap<NodeId, Running>,
+}
+
+impl Dev {
+    pub fn api_addrs(&self) -> BTreeMap<NodeId, SocketAddr> {
+        self.nodes.iter().map(|(i, n)| (*i, n.api_addr)).collect()
+    }
+
+    pub fn leader(&self) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|(_, n)| n.is_leader())
+            .map(|(i, _)| *i)
+    }
+}
+
+fn leaf_tls(dir: &Path, identity: &str) -> io::Result<Tls> {
+    let ca = creds::read_ca(dir)?;
+    Tls::new(&ca, &creds::read_leaf(dir, identity)?).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Create credentials in `cfg.dir` (if absent) and start the three nodes.
+pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
+    if !cfg.dir.join("ca.der").exists() {
+        let mut ids: Vec<String> = IDS.iter().map(|i| node_identity(*i)).collect();
+        ids.extend([ADMIN.to_string(), AGENT.to_string()]);
+        creds::init(&cfg.dir, &ids, Duration::from_secs(7 * 86_400))?;
+    }
+    let mut listeners = BTreeMap::new();
+    for id in IDS {
+        let port = if cfg.port == 0 {
+            0
+        } else {
+            cfg.port
+                .checked_add((id - 1) as u16)
+                .ok_or_else(|| io::Error::other("--port is too high for three nodes"))?
+        };
+        let api = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+        listeners.insert(id, api);
+    }
+    // Voters are keyed by id; with a local wire the addresses are not dialed.
+    let voters: BTreeMap<NodeId, SocketAddr> = listeners
+        .iter()
+        .map(|(i, l)| Ok((*i, l.local_addr()?)))
+        .collect::<io::Result<_>>()?;
+    let faults = if cfg.faults {
+        message_faults()
+    } else {
+        Faults::NONE
+    };
+    let router = Router::new(Link::new(cfg.seed, faults), cfg.tick);
+    let mut nodes = BTreeMap::new();
+    for (id, api) in listeners {
+        let mut node = NodeConfig::new(id, cfg.dir.join(format!("n{id}")), voters.clone());
+        node.tick = cfg.tick;
+        node.seed = cfg.seed;
+        node.lease_ttl = Duration::from_secs(3);
+        let tls = leaf_tls(&cfg.dir, &node_identity(id))?;
+        let r = router.clone();
+        let wire = Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));
+        nodes.insert(id, server::start_with(node, tls, api, wire).await?);
+    }
+    Ok(Dev {
+        dir: cfg.dir,
+        nodes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fates(seed: u64, faults: Faults, n: usize) -> Vec<Vec<u64>> {
+        let mut link = Link::new(seed, faults);
+        (0..n).map(|_| link.fate()).collect()
+    }
+
+    #[test]
+    fn without_faults_every_message_is_delivered_once_immediately() {
+        assert!(fates(7, Faults::NONE, 500).iter().all(|f| f == &[0]));
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_fates_and_another_seed_differs() {
+        let f = message_faults();
+        assert_eq!(fates(5, f, 300), fates(5, f, 300));
+        assert_ne!(fates(5, f, 300), fates(6, f, 300));
+    }
+
+    #[test]
+    fn faults_drop_duplicate_and_delay_within_the_bound() {
+        let f = message_faults();
+        let all = fates(1, f, 5000);
+        let dropped = all.iter().filter(|x| x.is_empty()).count();
+        let dup = all.iter().filter(|x| x.len() == 2).count();
+        // Expected 10% dropped, ~4.5% duplicated; wide bounds, fixed seed.
+        assert!((250..=750).contains(&dropped), "dropped {dropped}");
+        assert!((100..=400).contains(&dup), "duplicated {dup}");
+        assert!(all.iter().flatten().all(|d| *d <= f.max_delay));
+        assert!(all.iter().flatten().any(|d| *d > 0), "some delay");
+        assert!(all.iter().all(|x| x.len() <= 2));
+    }
+
+    #[test]
+    fn message_faults_leave_out_partitions_and_crashes() {
+        let f = message_faults();
+        assert_eq!((f.partition, f.crash, f.restart, f.max_down), (0, 0, 0, 0));
+        assert!(f.drop > 0 && f.duplicate > 0 && f.max_delay > 0);
+    }
+}

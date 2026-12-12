@@ -3,6 +3,7 @@
 //! - [`creds`]: credential files for the built-in CA and leaf certificates.
 //! - [`peer`]: Raft/API envelope transport between servers over mutual TLS.
 //! - [`controller`]: the leader-only controller and scheduler loop.
+//! - [`dev`]: `fleetr dev`, three nodes in one process.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
 //! - [`oci_runtime`]: the agent's container runtime on `fleetr-runtime`.
@@ -12,6 +13,7 @@ pub mod agent;
 pub mod controller;
 pub mod creds;
 pub mod ctl;
+pub mod dev;
 pub mod oci_runtime;
 pub mod peer;
 pub mod server;
