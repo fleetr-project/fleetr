@@ -60,11 +60,12 @@ Every task Issue has these sections (see `.github/ISSUE_TEMPLATE/task.yml`):
 
 ## Reviewer
 Review a PR independently of how it was implemented. GitHub does not let an account approve its own PR, so a review is a `COMMENT` review (`gh api -X POST repos/<owner>/<repo>/pulls/<n>/reviews -f event=COMMENT ...`), with inline comments where useful.
-1. Read the Issue, the PR description and the full diff. Read the changed code in context, not only the summary.
-2. Check out the PR head, merge the current `origin/main` into it locally, and re-run `scripts/check.sh` and the acceptance criteria. Do not trust the implementer's evidence.
-3. Check against `RULES.md`: tests for new logic, sans-IO purity, `unsafe` only at the syscall boundary with reasons, English only, no unverified claim stated as fact.
-4. Look for what the acceptance criteria miss: edge cases, error handling, a test that cannot fail, scope creep. Where cheap, run an extra probe (a randomized or fault-injection run, a mutant, a new failing test).
-5. Verdict:
+1. Claim the PR: comment `review-claim <UTC time> <session id>` on it, re-read its comments, and skip it if another run posted a `review-claim` less than 1 hour earlier that has no review after it.
+2. Read the Issue, the PR description and the full diff. Read the changed code in context, not only the summary.
+3. Check out the PR head, merge the current `origin/main` into it locally, and re-run `scripts/check.sh` and the acceptance criteria. Do not trust the implementer's evidence.
+4. Check against `RULES.md`: tests for new logic, sans-IO purity, `unsafe` only at the syscall boundary with reasons, English only, no unverified claim stated as fact.
+5. Look for what the acceptance criteria miss: edge cases, error handling, a test that cannot fail, scope creep. Where cheap, run an extra probe (a randomized or fault-injection run, a mutant, a new failing test).
+6. Verdict:
    - **Merge**: post the review (what was checked, what was run), merge with `gh api -X PUT repos/<owner>/<repo>/pulls/<n>/merge -f merge_method=rebase`, then confirm the Issue closed (close it with a comment if `Closes` did not apply). If the merge is refused because `main` moved and conflicts, treat it as fix needed.
    - **Fix needed** (a problem inside the Issue's scope, including a missing or toothless test): post the review listing each required change, relabel the Issue `status:todo`. The next implementer run fixes it on the same PR. Do not open a new Issue for it.
    - **Follow-up**: a real problem outside the PR's scope gets a new Issue (`status:todo`, `source:review`, full sections, `Depends on: none`), at most 2 per review, and does not block the merge. A nit that does not change behavior or test strength is a review comment only, never an Issue.
