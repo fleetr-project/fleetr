@@ -1,0 +1,299 @@
+//! One replicated control-plane node: Raft over mutual TLS, the store on disk, the API,
+//! and (while it is the Raft leader) the controllers and the scheduler.
+//!
+//! Layout of `data_dir`: `raft.wal` (the Raft log, hard state and snapshots) and
+//! `audit.log` (archived audit records). Starting on an existing directory resumes the
+//! node; the replica re-applies its committed log as it learns the commit index.
+
+use crate::controller::{self, LeaseTracker};
+use crate::peer::{self, node_identity};
+use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
+use fleetr_api::http::{Client, Server};
+use fleetr_pki::Leaf;
+use fleetr_raft::{NodeId, Role};
+use fleetr_store::replica::{FileWal, Replica};
+use fleetr_store::{AuditQuery, AuditRecord, FileAudit, Store};
+use rustls::pki_types::CertificateDer;
+use rustls::{ClientConfig, ServerConfig};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub id: NodeId,
+    pub data_dir: PathBuf,
+    /// Peer address of every voter, this node included.
+    pub peers: BTreeMap<NodeId, SocketAddr>,
+    /// Length of one Raft tick.
+    pub tick: Duration,
+    pub election_ticks: u32,
+    pub heartbeat_ticks: u32,
+    /// A Node whose lease is older than this is marked NotReady.
+    pub lease_ttl: Duration,
+}
+
+impl NodeConfig {
+    pub fn new(id: NodeId, data_dir: PathBuf, peers: BTreeMap<NodeId, SocketAddr>) -> Self {
+        NodeConfig {
+            id,
+            data_dir,
+            peers,
+            tick: Duration::from_millis(50),
+            election_ticks: 20,
+            heartbeat_ticks: 3,
+            lease_ttl: Duration::from_secs(3),
+        }
+    }
+}
+
+/// The TLS configs a node derives from the CA certificate and its own leaf.
+#[derive(Clone)]
+pub struct Tls {
+    pub server: Arc<ServerConfig>,
+    pub client: Arc<ClientConfig>,
+}
+
+impl Tls {
+    pub fn new(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<Tls, fleetr_pki::Error> {
+        Ok(Tls {
+            server: Arc::new(fleetr_pki::server_config(ca, leaf)?),
+            client: Arc::new(fleetr_pki::client_config(ca, leaf)?),
+        })
+    }
+}
+
+type Disk = Member<FileWal, FileAudit>;
+
+/// A [`Member`] that publishes whether it is the Raft leader, so the controller task can
+/// act only on the leader without reaching into the server.
+struct Tracked {
+    member: Disk,
+    leader: Arc<AtomicBool>,
+    /// Set when the node is dropped. Connection tasks spawned by the API and peer
+    /// listeners outlive the listener tasks, so an aborted node would otherwise keep
+    /// serving and writing its files; every member call fails once this is set.
+    stopped: Arc<AtomicBool>,
+}
+
+impl Tracked {
+    fn check(&self) -> io::Result<()> {
+        if self.stopped.load(Ordering::SeqCst) {
+            self.leader.store(false, Ordering::SeqCst);
+            return Err(io::Error::other("node stopped"));
+        }
+        Ok(())
+    }
+
+    fn publish(&self) {
+        let lead = self.member.replica().node().role() == Role::Leader;
+        self.leader.store(lead, Ordering::SeqCst);
+    }
+}
+
+impl fleetr_api::cluster::Host for Tracked {
+    fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
+        self.check()?;
+        self.member.submit(write)
+    }
+    fn read(&mut self) -> io::Result<(ReqId, Out)> {
+        self.check()?;
+        self.member.read()
+    }
+    fn tick(&mut self) -> io::Result<Out> {
+        self.check()?;
+        let out = self.member.tick();
+        self.publish();
+        out
+    }
+    fn receive(&mut self, env: Envelope) -> io::Result<Out> {
+        self.check()?;
+        let out = self.member.receive(env);
+        self.publish();
+        out
+    }
+    fn store(&self) -> &Store {
+        self.member.store()
+    }
+    fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
+        self.member.replica().audit(q)
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A running node. Dropping it stops every task at once, like a crash of the process: what
+/// is not on disk is lost.
+pub struct Running {
+    pub id: NodeId,
+    pub api_addr: SocketAddr,
+    pub peer_addr: SocketAddr,
+    leader: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    pub fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::SeqCst)
+    }
+
+    /// Run until a task ends (they only end on a fatal listener error).
+    pub async fn wait(mut self) {
+        for t in self.tasks.drain(..) {
+            let _ = t.await;
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Bind the API and peer listeners and start the node.
+pub async fn start(
+    cfg: NodeConfig,
+    tls: Tls,
+    api_addr: SocketAddr,
+    peer_addr: SocketAddr,
+) -> io::Result<Running> {
+    let api = TcpListener::bind(api_addr).await?;
+    let peer = TcpListener::bind(peer_addr).await?;
+    start_on(cfg, tls, api, peer).await
+}
+
+/// Start the node on listeners the caller already bound (tests bind port 0).
+pub async fn start_on(
+    cfg: NodeConfig,
+    tls: Tls,
+    api: TcpListener,
+    peer: TcpListener,
+) -> io::Result<Running> {
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let wal = FileWal::open(cfg.data_dir.join("raft.wal"))?;
+    let audit = FileAudit::open(cfg.data_dir.join("audit.log"))?;
+    let raft = fleetr_raft::Config {
+        id: cfg.id,
+        voters: cfg.peers.keys().copied().collect(),
+        election_ticks: cfg.election_ticks,
+        heartbeat_ticks: cfg.heartbeat_ticks,
+        seed: cfg.id,
+    };
+    let replica = Replica::open_with_audit(raft, wal, audit)?;
+    // The boot time keeps request ids unique across restarts of this node.
+    let member = Member::new(replica, now_ms());
+    let leader = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (outbox_tx, outbox_rx) = mpsc::unbounded_channel();
+    let server = Server::replicated(
+        Tracked {
+            member,
+            leader: leader.clone(),
+            stopped: stopped.clone(),
+        },
+        outbox_tx,
+    );
+
+    let api_addr = api.local_addr()?;
+    let peer_addr = peer.local_addr()?;
+    let mut tasks = Vec::new();
+    let log = |what: &'static str, r: io::Result<()>| {
+        if let Err(e) = r {
+            eprintln!("fleetr server: {what} stopped: {e}");
+        }
+    };
+    tasks.push(tokio::spawn({
+        let (s, t) = (server.clone(), tls.server.clone());
+        async move { log("api listener", s.serve(api, t).await) }
+    }));
+    tasks.push(tokio::spawn({
+        let (s, t) = (server.clone(), tls.server.clone());
+        async move { log("peer listener", peer::serve(peer, t, s).await) }
+    }));
+    tasks.push(tokio::spawn(peer::pump(
+        outbox_rx,
+        cfg.peers
+            .iter()
+            .filter(|(id, _)| **id != cfg.id)
+            .map(|(id, a)| (*id, *a))
+            .collect(),
+        tls.client.clone(),
+    )));
+    tasks.push(tokio::spawn({
+        let (s, tick) = (server.clone(), cfg.tick);
+        async move {
+            let mut every = tokio::time::interval(tick);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if let Err(e) = s.tick() {
+                    // The disk failed: stop serving rather than ack writes that are not durable.
+                    eprintln!("fleetr server: tick failed, stopping: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }));
+    tasks.push(tokio::spawn(control_loop(
+        leader.clone(),
+        api_addr,
+        node_identity(cfg.id),
+        tls.client.clone(),
+        cfg.lease_ttl,
+    )));
+    Ok(Running {
+        id: cfg.id,
+        api_addr,
+        peer_addr,
+        leader,
+        stopped,
+        tasks,
+    })
+}
+
+/// Run a controller pass every `lease_ttl / 6` while this node is the leader, through the
+/// node's own API (so the writes are audited as `node-<id>` and replicated like any other).
+async fn control_loop(
+    leader: Arc<AtomicBool>,
+    api_addr: SocketAddr,
+    identity: String,
+    tls: Arc<ClientConfig>,
+    lease_ttl: Duration,
+) {
+    let Ok(client) = Client::new(api_addr, &identity, tls) else {
+        return;
+    };
+    let mut tracker = LeaseTracker::default();
+    let mut own = BTreeSet::new();
+    let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        if !leader.load(Ordering::SeqCst) {
+            tracker.reset();
+            own.clear();
+            continue;
+        }
+        let ttl = lease_ttl.as_millis() as u64;
+        if let Err(e) = controller::run_pass(&client, &mut tracker, &mut own, now_ms(), ttl).await {
+            // No quorum, a leader change mid-pass: the next pass starts from fresh reads.
+            eprintln!("fleetr server: controller pass failed: {e:?}");
+        }
+    }
+}
