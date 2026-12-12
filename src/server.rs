@@ -130,8 +130,12 @@ impl fleetr_api::cluster::Host for Tracked {
 /// The Raft PRNG seed of node `id`.
 ///
 /// fleetr-raft ORs the seed with 1 before it seeds the election-timeout PRNG, so seeds that
-/// differ only in the lowest bit (ids 2 and 3) get identical timeouts and split every vote
-/// forever (fleetr-project/fleetr-raft#13). Shifting keeps one distinct, odd seed per id.
+/// differ only in the lowest bit (ids 2 and 3) get identical election-timeout sequences
+/// (fleetr-project/fleetr-raft#13). Shifting keeps one distinct, odd seed per id.
+///
+/// Hypothesis: identical sequences can make two survivors split votes for a long time. Seen
+/// in 2 of 2 early runs of scripts/e2e.sh (no leader for 15-20 s), but a reviewer did not
+/// reproduce it in 3 runs. Verify with a deterministic simulation of seeds 2 and 3.
 pub fn raft_seed(id: NodeId) -> u64 {
     (id << 1) | 1
 }

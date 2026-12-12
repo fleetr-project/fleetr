@@ -150,7 +150,7 @@ echo "Pod $VICTIM replaced, 3 Pods ready"
 
 step "3. restart node-$OLD and check it catches up"
 # One more write while node-$OLD is still down, so it has something to catch up on.
-apply_web 2 "e2e write while a node is down" >/dev/null
+TIMEOUT=15 until_ok apply_web 2 "e2e write while a node is down" || fail "write while node-$OLD is down"
 start_server "$OLD"
 unset CTL_SERVERS
 caught_up() {

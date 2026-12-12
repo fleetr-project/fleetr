@@ -17,5 +17,5 @@ Knobs: `E2E_RUNTIME=fake|oci` (default: `oci` when root and `unshare --pid --mou
 - **Timing**: the script waits up to 15 s for a new leader and 30–60 s for the other steps; a leader change was observed in 2–4 s with the default timers (tick 50 ms, election 20–40 ticks).
 
 ## Found while writing it
-- fleetr-raft ORs the seed with 1, so node ids 2 and 3 got identical election timeouts and never elected a leader after the leader of a 3-node cluster died (fleetr-project/fleetr-raft#13). `fleetr server` now passes `raft_seed(id)`, which stays distinct.
+- fleetr-raft ORs the seed with 1, so node ids 2 and 3 get identical election-timeout sequences (verified from the code, fleetr-project/fleetr-raft#13). Hypothesis: this can keep the two survivors of a leader kill from electing a leader. It was seen in 2 early runs (no leader for 15-20 s) but a reviewer did not reproduce it in 3 runs with the workaround reverted, so it may depend on timing. Verify with a deterministic simulation of seeds 2 and 3. `fleetr server` passes `raft_seed(id)`, which keeps seeds distinct either way.
 - fleetr-runtime: stopping a container can fail with `Device or resource busy` on `rmdir` of its cgroup (cgroup v1 memory) right after a kill; the agent logs it and carries on (fleetr-project/fleetr-runtime#6).
