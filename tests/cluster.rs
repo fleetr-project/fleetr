@@ -161,6 +161,7 @@ fn deployment(replicas: i64) -> Deployment {
                         ..Default::default()
                     }],
                     node_name: None,
+                    ..Default::default()
                 },
             },
         },

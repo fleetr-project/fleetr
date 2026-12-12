@@ -207,6 +207,7 @@ mod tests {
                     ..Default::default()
                 }],
                 node_name: node.map(String::from),
+                ..Default::default()
             },
             status: fleetr_api::types::PodStatus { phase, ready },
         }

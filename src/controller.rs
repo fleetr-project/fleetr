@@ -204,6 +204,7 @@ mod tests {
                             ..Default::default()
                         }],
                         node_name: None,
+                        ..Default::default()
                     },
                 },
             },
