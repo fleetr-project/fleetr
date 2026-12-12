@@ -1,7 +1,7 @@
 //! `fleetr`: the single binary that links the crate repos.
 
 use clap::{Args, Parser, Subcommand};
-use fleetr::{agent, creds, peer, server};
+use fleetr::{agent, creds, ctl, oci_runtime, peer, server};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,7 +31,7 @@ enum Command {
     /// Run a node agent.
     Agent(AgentArgs),
     /// Command-line client.
-    Ctl,
+    Ctl(CtlArgs),
     /// Local development cluster.
     Dev,
     /// Create credential files for a cluster.
@@ -76,7 +76,36 @@ struct ServerArgs {
 }
 
 #[derive(Args)]
+struct CtlArgs {
+    /// Directory made by `fleetr pki init`; must hold ca.der and <identity>.leaf.
+    #[arg(long)]
+    creds: PathBuf,
+    /// Certificate identity used to talk to the servers.
+    #[arg(long, default_value = "admin")]
+    identity: String,
+    /// API server as ADDR=IDENTITY (for example 127.0.0.1:7000=node-1). Repeatable; tried in order.
+    #[arg(long = "server", required = true, value_parser = parse_server)]
+    servers: Vec<(SocketAddr, String)>,
+    #[command(flatten)]
+    cli: fleetr_ctl::Cli,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum RuntimeKind {
+    /// In-memory fake: containers are bookkeeping only.
+    Fake,
+    /// fleetr-runtime: real namespaces and cgroups; needs root.
+    Oci,
+}
+
+#[derive(Args)]
 struct AgentArgs {
+    /// Container runtime. With `oci`, a container's image must be `rootfs:<dir>`.
+    #[arg(long, value_enum, default_value_t = RuntimeKind::Fake)]
+    runtime: RuntimeKind,
+    /// Where the `oci` runtime keeps per-container files.
+    #[arg(long, default_value = "/var/lib/fleetr/containers")]
+    state_dir: PathBuf,
     /// Node name; the certificate identity must be the same.
     #[arg(long)]
     node: String,
@@ -161,13 +190,61 @@ async fn main() {
                 tick: Duration::from_millis(200),
                 lease_ttl: Duration::from_secs(3),
             };
-            // shortcut: the agent drives the in-memory fake runtime; an adapter from
-            // `fleetr_runtime::Runtime` to `ContainerRuntime` comes with the E2E script
-            // (fleetr-project/fleetr#5), which is where a real workload first runs.
-            let rt = fleetr_agent::sync::fake::FakeRuntime::default();
-            agent::run(cfg, tls.client, rt, server::now_ms).await;
+            match a.runtime {
+                RuntimeKind::Fake => {
+                    let rt = fleetr_agent::sync::fake::FakeRuntime::default();
+                    agent::run(cfg, tls.client, rt, server::now_ms).await;
+                }
+                RuntimeKind::Oci => {
+                    let rt = oci_runtime::OciRuntime::new(&a.state_dir)
+                        .unwrap_or_else(|e| fail(format!("runtime: {e}")));
+                    agent::run(cfg, tls.client, rt, server::now_ms).await;
+                }
+            }
         }
-        Command::Ctl => fail("ctl: not implemented"),
+        Command::Ctl(a) => {
+            let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
+            let leaf = creds::read_leaf(&a.creds, &a.identity)
+                .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.identity)));
+            let tls = server::Tls::new(&ca, &leaf).unwrap_or_else(|e| fail(e));
+            let servers = a
+                .servers
+                .iter()
+                .map(|(addr, name)| {
+                    fleetr_api::http::Client::new(*addr, name, tls.client.clone())
+                        .unwrap_or_else(|e| fail(format!("server {addr}: {e:?}")))
+                })
+                .collect();
+            let handle = tokio::runtime::Handle::current();
+            let cli = a.cli;
+            // The ctl library is synchronous (and the KCL evaluator stack-hungry): run it on
+            // its own thread with a large stack, off the runtime's worker threads.
+            let worker = std::thread::Builder::new()
+                .name("ctl".into())
+                .stack_size(256 << 20)
+                .spawn(move || {
+                    let mut client = ctl::NetClient::new(handle, servers);
+                    let mut read = |path: &str| {
+                        if path == "-" {
+                            let mut s = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map(|_| s)
+                        } else {
+                            std::fs::read_to_string(path)
+                        }
+                    };
+                    fleetr_ctl::run(cli, &mut client, &mut read)
+                })
+                .unwrap_or_else(|e| fail(e));
+            let out = tokio::task::spawn_blocking(move || worker.join())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| fail("ctl worker thread panicked"));
+            match out {
+                Ok(text) => print!("{text}"),
+                Err(e) => fail(e),
+            }
+        }
         Command::Dev => fail("dev: not implemented"),
     }
 }

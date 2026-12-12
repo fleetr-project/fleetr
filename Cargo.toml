@@ -16,7 +16,11 @@ fleetr-agent = { git = "https://github.com/fleetr-project/fleetr-agent", branch 
 fleetr-runtime = { git = "https://github.com/fleetr-project/fleetr-runtime", branch = "main" }
 fleetr-ctl = { git = "https://github.com/fleetr-project/fleetr-ctl", branch = "main" }
 fleetr-pki = { git = "https://github.com/fleetr-project/fleetr-pki", branch = "main" }
+serde = "1"
 rustls = "0.23.49"
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
 tokio-rustls = "0.26.6"
+
+[dev-dependencies]
+libc = "0.2"

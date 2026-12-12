@@ -5,9 +5,13 @@
 //! - [`controller`]: the leader-only controller and scheduler loop.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
+//! - [`oci_runtime`]: the agent's container runtime on `fleetr-runtime`.
+//! - [`ctl`]: `fleetr ctl` over the mutual-TLS API.
 
 pub mod agent;
 pub mod controller;
 pub mod creds;
+pub mod ctl;
+pub mod oci_runtime;
 pub mod peer;
 pub mod server;

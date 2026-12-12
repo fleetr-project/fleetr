@@ -1,0 +1,218 @@
+//! `fleetr ctl`: the [`fleetr_ctl::Client`] trait over the mutual-TLS API client.
+//!
+//! The ctl library is synchronous and the API client async, so every call blocks on a
+//! tokio [`Handle`]; call [`run`] from a thread that is not a runtime worker (for
+//! example inside `spawn_blocking`).
+//!
+//! shortcut: `logs` is not served over the network yet (the API has no log route; Pod
+//! logs live in the agent's segments). Add the route and wire it here with the Issue
+//! that first needs `ctl logs` against a real cluster.
+
+use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
+use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
+use fleetr_api::types::{Deployment, Kind, Node, Pod};
+use fleetr_ctl::{Client, Error};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::runtime::Handle;
+
+pub struct NetClient {
+    handle: Handle,
+    servers: Vec<Http>,
+}
+
+impl NetClient {
+    pub fn new(handle: Handle, servers: Vec<Http>) -> NetClient {
+        NetClient { handle, servers }
+    }
+
+    /// Try each server in order until one answers; a refusal by the API is an answer.
+    fn try_each<T, F, Fut>(&self, f: F) -> Result<T, Error>
+    where
+        F: Fn(Http) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ClientError>>,
+    {
+        let mut last = ClientError::Transport("no API server configured".into());
+        for c in &self.servers {
+            match self.handle.block_on(f(c.clone())) {
+                Err(e @ (ClientError::Transport(_) | ClientError::Unavailable(_))) => last = e,
+                Err(e) => return Err(convert(e)),
+                Ok(v) => return Ok(v),
+            }
+        }
+        Err(convert(last))
+    }
+}
+
+fn convert(e: ClientError) -> Error {
+    match e {
+        ClientError::Api(e) => Error::Api(e),
+        ClientError::BadRequest(m) => Error::Manifest(format!("bad request: {m}")),
+        ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
+        ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
+    }
+}
+
+/// An audit record as the ctl library prints it.
+fn event_of(e: AuditEntry) -> Result<Event, Error> {
+    let corrupt = |m: String| Error::Api(ApiError::Corrupt(m));
+    let (kind, name) = e
+        .key
+        .split_once('/')
+        .ok_or_else(|| corrupt(format!("audit key {:?}", e.key)))?;
+    Ok(Event {
+        rev: e.revision,
+        kind: fleetr_ctl::parse_kind(kind).map_err(corrupt)?,
+        name: name.to_string(),
+        event_type: if e.delete {
+            EventType::Delete
+        } else {
+            EventType::Put
+        },
+        object: None,
+        audit: Audit {
+            actor: e.actor,
+            reason: e.reason,
+        },
+    })
+}
+
+fn parse<T: DeserializeOwned>(v: Value) -> Result<T, Error> {
+    serde_json::from_value(v).map_err(|e| Error::Manifest(e.to_string()))
+}
+
+fn json<T: Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).expect("resource types always serialize")
+}
+
+fn at(rev: Option<u64>) -> At {
+    rev.map_or(At::Latest, At::Revision)
+}
+
+/// Run `$body` with `$t` bound to the Rust type of `$kind`.
+macro_rules! by_kind {
+    ($kind:expr, $t:ident => $body:expr) => {
+        match $kind {
+            Kind::Node => {
+                type $t = Node;
+                $body
+            }
+            Kind::Pod => {
+                type $t = Pod;
+                $body
+            }
+            Kind::Deployment => {
+                type $t = Deployment;
+                $body
+            }
+        }
+    };
+}
+
+impl Client for NetClient {
+    fn get(&self, kind: Kind, name: &str, rev: Option<u64>) -> Result<Value, Error> {
+        by_kind!(kind, T => self.try_each(|c| {
+            let name = name.to_string();
+            async move { c.get::<T>(&name, at(rev)).await }
+        }).map(|o| json(&o)))
+    }
+
+    fn list(&self, kind: Kind, rev: Option<u64>) -> Result<Vec<Value>, Error> {
+        by_kind!(kind, T => self.try_each(|c| async move { c.list::<T>(at(rev)).await })
+            .map(|(items, _)| items.iter().map(json).collect()))
+    }
+
+    fn create(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error> {
+        by_kind!(kind, T => {
+            let obj: T = parse(obj)?;
+            self.try_each(|c| {
+                let (obj, reason) = (obj.clone(), audit.reason.clone());
+                async move { c.create(&obj, reason.as_deref()).await }
+            }).map(|o| json(&o))
+        })
+    }
+
+    fn update(&mut self, kind: Kind, obj: Value, audit: Audit) -> Result<Value, Error> {
+        by_kind!(kind, T => {
+            let obj: T = parse(obj)?;
+            self.try_each(|c| {
+                let (obj, reason) = (obj.clone(), audit.reason.clone());
+                async move { c.update(&obj, reason.as_deref()).await }
+            }).map(|o| json(&o))
+        })
+    }
+
+    fn delete(&mut self, kind: Kind, name: &str, audit: Audit) -> Result<u64, Error> {
+        by_kind!(kind, T => self.try_each(|c| {
+            let (name, reason) = (name.to_string(), audit.reason.clone());
+            async move { c.delete::<T>(&name, None, reason.as_deref()).await }
+        }))
+    }
+
+    fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error> {
+        let filter = AuditFilter {
+            from_rev: from,
+            ..Default::default()
+        };
+        let entries = self.try_each(|c| {
+            let filter = filter.clone();
+            async move { c.audit(&filter).await }
+        })?;
+        entries.into_iter().map(event_of).collect()
+    }
+
+    fn logs(&self, _pod: &str) -> Result<String, Error> {
+        Err(Error::Manifest(
+            "logs: the API does not serve Pod logs yet".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(key: &str, delete: bool) -> AuditEntry {
+        AuditEntry {
+            revision: 7,
+            key: key.into(),
+            delete,
+            actor: "alice".into(),
+            reason: Some("why".into()),
+            time_ms: 0,
+        }
+    }
+
+    #[test]
+    fn audit_entries_become_events_with_kind_name_and_type() {
+        let put = event_of(entry("Pod/web-0", false)).unwrap();
+        assert_eq!(
+            (put.rev, put.kind, put.name.as_str()),
+            (7, Kind::Pod, "web-0")
+        );
+        assert_eq!(put.event_type, EventType::Put);
+        assert_eq!(put.audit, Audit::new("alice", Some("why")));
+        let del = event_of(entry("Deployment/web", true)).unwrap();
+        assert_eq!(
+            (del.kind, del.event_type),
+            (Kind::Deployment, EventType::Delete)
+        );
+    }
+
+    #[test]
+    fn malformed_audit_keys_are_errors() {
+        assert!(event_of(entry("nokind", false)).is_err());
+        assert!(event_of(entry("Secret/x", false)).is_err());
+    }
+
+    #[test]
+    fn no_server_is_a_transport_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let c = NetClient::new(rt.handle().clone(), Vec::new());
+        let err = c.get(Kind::Pod, "a", None).unwrap_err();
+        assert!(err.to_string().contains("cannot reach a server"), "{err}");
+    }
+}
