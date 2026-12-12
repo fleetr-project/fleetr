@@ -127,6 +127,15 @@ impl fleetr_api::cluster::Host for Tracked {
     }
 }
 
+/// The Raft PRNG seed of node `id`.
+///
+/// fleetr-raft ORs the seed with 1 before it seeds the election-timeout PRNG, so seeds that
+/// differ only in the lowest bit (ids 2 and 3) get identical timeouts and split every vote
+/// forever (fleetr-project/fleetr-raft#13). Shifting keeps one distinct, odd seed per id.
+pub fn raft_seed(id: NodeId) -> u64 {
+    (id << 1) | 1
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -193,7 +202,7 @@ pub async fn start_on(
         voters: cfg.peers.keys().copied().collect(),
         election_ticks: cfg.election_ticks,
         heartbeat_ticks: cfg.heartbeat_ticks,
-        seed: cfg.id,
+        seed: raft_seed(cfg.id),
     };
     let replica = Replica::open_with_audit(raft, wal, audit)?;
     // The boot time keeps request ids unique across restarts of this node.
@@ -286,9 +295,21 @@ async fn control_loop(
     let mut own = BTreeSet::new();
     let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut was_leader = false;
     loop {
         every.tick().await;
-        if !leader.load(Ordering::SeqCst) {
+        let is_leader = leader.load(Ordering::SeqCst);
+        if is_leader != was_leader {
+            // Operators and scripts/e2e.sh read this line to find the leader.
+            let what = if is_leader {
+                "became leader"
+            } else {
+                "lost leadership"
+            };
+            eprintln!("fleetr server {identity}: {what}");
+            was_leader = is_leader;
+        }
+        if !is_leader {
             tracker.reset();
             own.clear();
             continue;
@@ -298,5 +319,17 @@ async fn control_loop(
             // No quorum, a leader change mid-pass: the next pass starts from fresh reads.
             eprintln!("fleetr server: controller pass failed: {e:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raft_seeds_stay_distinct_after_fleetr_raft_forces_the_low_bit() {
+        let forced: std::collections::BTreeSet<u64> =
+            (1..=1000).map(|id| raft_seed(id) | 1).collect();
+        assert_eq!(forced.len(), 1000);
     }
 }

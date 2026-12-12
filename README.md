@@ -39,6 +39,20 @@ fleetr agent --node agent-a --creds pki --server 127.0.0.1:7001=node-1 --server 
 
 Servers replicate through Raft over mutual TLS and run the controllers and the scheduler
 only while they are the leader. `pki init` discards the CA key, so certificates cannot be
-renewed or added later (`shortcut:` in `src/creds.rs`). The agent drives an in-memory fake
-runtime until the E2E script wires the real one (fleetr-project/fleetr#5).
+renewed or added later (`shortcut:` in `src/creds.rs`). The agent runs containers with
+`--runtime oci` (fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) or
+the in-memory `--runtime fake` (the default).
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
+
+Talk to the cluster with `fleetr ctl` (identity `admin` unless `--identity` says otherwise;
+add `pki init --identity admin`):
+
+```bash
+fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 --server 127.0.0.1:7002=node-2 \
+  --as me apply -f web.json --reason "first deploy"
+fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 get pod
+```
+
+`bash scripts/e2e.sh` runs the Phase 1 acceptance test with real processes: 3 servers and
+an agent, a Deployment with 2 replicas, `kill -9` of the leader, Pod maintenance, and a
+restarted node catching up. See `docs/e2e-notes.md` for knobs and environment limits.
