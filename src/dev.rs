@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -86,11 +87,33 @@ impl Link {
     }
 }
 
+/// What the router did with envelopes so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterStats {
+    /// Envelopes taken from a node's outbox for a known member.
+    pub sent: u64,
+    /// Envelopes with no copy delivered.
+    pub dropped: u64,
+    /// Envelopes delivered twice.
+    pub duplicated: u64,
+    /// Copies handed to a member (a duplicated envelope counts twice).
+    pub delivered: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    sent: AtomicU64,
+    dropped: AtomicU64,
+    duplicated: AtomicU64,
+    delivered: AtomicU64,
+}
+
 /// Delivers envelopes between the in-process nodes, through a [`Link`].
 pub struct Router {
     servers: Mutex<BTreeMap<NodeId, Arc<Server>>>,
     link: Mutex<Link>,
     tick: Duration,
+    counters: Counters,
 }
 
 impl Router {
@@ -99,7 +122,18 @@ impl Router {
             servers: Mutex::new(BTreeMap::new()),
             link: Mutex::new(link),
             tick,
+            counters: Counters::default(),
         })
+    }
+
+    pub fn stats(&self) -> RouterStats {
+        let c = &self.counters;
+        RouterStats {
+            sent: c.sent.load(Ordering::SeqCst),
+            dropped: c.dropped.load(Ordering::SeqCst),
+            duplicated: c.duplicated.load(Ordering::SeqCst),
+            delivered: c.delivered.load(Ordering::SeqCst),
+        }
     }
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -120,9 +154,23 @@ impl Router {
                 let Some(to) = Self::lock(&self.servers).get(&env.to).cloned() else {
                     continue;
                 };
+                let c = &self.counters;
+                c.sent.fetch_add(1, Ordering::SeqCst);
+                match delays.len() {
+                    0 => {
+                        c.dropped.fetch_add(1, Ordering::SeqCst);
+                    }
+                    1 => {}
+                    _ => {
+                        c.duplicated.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                c.delivered.fetch_add(delays.len() as u64, Ordering::SeqCst);
                 for d in delays {
                     let (to, env) = (to.clone(), env.clone());
                     let wait = self.tick * d as u32;
+                    // Detached on purpose: each copy ends after at most `max_delay` ticks,
+                    // and a stopped member refuses it.
                     tokio::spawn(async move {
                         if !wait.is_zero() {
                             tokio::time::sleep(wait).await;
@@ -152,6 +200,7 @@ pub struct DevConfig {
 /// A running dev cluster. Dropping it stops all three nodes.
 pub struct Dev {
     pub dir: PathBuf,
+    pub router: Arc<Router>,
     pub nodes: BTreeMap<NodeId, Running>,
 }
 
@@ -216,6 +265,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
     }
     Ok(Dev {
         dir: cfg.dir,
+        router,
         nodes,
     })
 }
