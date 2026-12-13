@@ -47,7 +47,8 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` already
 | CNI-like IPAM + bridge/veth (depends on runtime#1 result) | - | - |
 | Service proxy, cluster DNS, Ingress | - | - |
 | Metrics collection + TSDB | fleetr-metrics | - |
-| Volumes: extent store, chain replication, RWX share, locality score | fleetr-volume | - |
+| Volumes: extent store, chain replication | fleetr-volume | volume#1, volume#2 |
+| Volumes: RWX share, locality score, Volume/VolumeClaim resources | fleetr-volume | - |
 | Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | - |
 | Live migration stages 1 and 2 | fleetr-migrate | - |
 | Raft self-healing | fleetr-raft | - |
