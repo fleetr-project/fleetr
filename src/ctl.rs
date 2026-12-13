@@ -10,7 +10,7 @@
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
-use fleetr_api::types::{Deployment, Kind, Node, Pod};
+use fleetr_api::types::{Deployment, Kind, Lease, Node, Pod};
 use fleetr_ctl::{Client, Error};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -104,6 +104,10 @@ macro_rules! by_kind {
             }
             Kind::Deployment => {
                 type $t = Deployment;
+                $body
+            }
+            Kind::Lease => {
+                type $t = Lease;
                 $body
             }
         }
