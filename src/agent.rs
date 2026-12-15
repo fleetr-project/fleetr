@@ -9,16 +9,22 @@
 //! gives it a new resourceVersion; the leader's controller treats that as a renewal (see
 //! [`crate::controller`]).
 //!
-//! shortcut: Pod status is only Pending -> Running + ready once every container runs; an
-//! exited container is restarted by the sync plan but never reported as Failed, and
-//! readiness probes are not run. Add both with the first Issue that needs them.
+//! Pod status comes from [`fleetr_agent::ProbeTracker`]: a Pod is Running and ready only
+//! while its containers run and its readiness probes pass, a failing liveness probe or an
+//! exited container is restarted with CrashLoop backoff, and a Pod whose restart budget is
+//! spent becomes Failed and its containers are stopped.
+//!
+//! shortcut: probes run synchronously inside the agent tick (`NetProbeRunner` blocks for
+//! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
+//! delay lease renewal; renewal has `lease_ttl` of slack today.
 
 use fleetr_agent::{
-    apply, plan, ContainerKey, ContainerRuntime, ContainerState, LeaseRenewer, RunningContainer,
+    apply, plan_with_backoff, BackoffConfig, ContainerRuntime, LeaseRenewer, NetProbeRunner, Op,
+    ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
-use fleetr_api::types::{Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, Resources};
+use fleetr_api::types::{Node, NodeSpec, NodeStatus, ObjectMeta, Pod, Resources};
 use rustls::ClientConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,32 +41,61 @@ pub struct AgentConfig {
     pub lease_ttl: Duration,
 }
 
-/// Pods bound to `node` whose containers all run but whose status still says otherwise;
-/// each becomes Running and ready.
-pub fn status_updates(node: &str, pods: &[Pod], running: &[RunningContainer]) -> Vec<Pod> {
-    let up = |p: &Pod| {
-        !p.spec.containers.is_empty()
-            && p.spec.containers.iter().all(|c| {
-                let key = ContainerKey {
-                    pod: p.metadata.name.clone(),
-                    container: c.name.clone(),
-                };
-                running
-                    .iter()
-                    .any(|r| r.key == key && r.state == ContainerState::Running && r.spec == *c)
-            })
-    };
-    pods.iter()
-        .filter(|p| p.spec.node_name.as_deref() == Some(node))
-        .filter(|p| p.status.phase == PodPhase::Pending || !p.status.ready)
-        .filter(|p| matches!(p.status.phase, PodPhase::Pending | PodPhase::Running) && up(p))
-        .map(|p| {
-            let mut p = p.clone();
-            p.status.phase = PodPhase::Running;
-            p.status.ready = true;
-            p
-        })
-        .collect()
+/// The agent's in-memory sync state: restart bookkeeping and probe results. Lost on an
+/// agent restart, after which every probe starts again (a Pod is not ready until its
+/// probe passes).
+#[derive(Debug, Default)]
+pub struct SyncState {
+    pub restarts: RestartTracker,
+    pub probes: ProbeTracker,
+}
+
+impl SyncState {
+    pub fn new(backoff: BackoffConfig, probes: ProbeConfig) -> Self {
+        SyncState {
+            restarts: RestartTracker::new(backoff),
+            probes: ProbeTracker::new(probes),
+        }
+    }
+}
+
+/// One decision pass over the Pods listed from the API, without any API I/O.
+///
+/// Runs the due probes, stores each changed Pod status into `pods` (so `plan` sees a
+/// `Failed` Pod and stops its containers instead of restarting them), applies the stop
+/// requests of failed liveness probes together with the backoff-aware plan, and returns the
+/// Pods whose status must be written back.
+pub fn decide<R: ContainerRuntime>(
+    node: &str,
+    pods: &mut [Pod],
+    rt: &mut R,
+    state: &mut SyncState,
+    runner: &mut impl ProbeRunner,
+    now_ms: u64,
+) -> Vec<Pod> {
+    let out = state
+        .probes
+        .tick(node, pods, &rt.list(), &mut state.restarts, runner, now_ms);
+    let mut writes = Vec::new();
+    for pod in pods.iter_mut() {
+        if let Some(st) = out.status.get(&pod.metadata.name) {
+            if *st != pod.status {
+                pod.status = st.clone();
+                writes.push(pod.clone());
+            }
+        }
+    }
+    let mut ops = out.ops;
+    for op in plan_with_backoff(node, pods, &rt.list(), &mut state.restarts, now_ms) {
+        // A liveness stop and the plan's own stop of the same container run once.
+        if !matches!(&op, Op::Stop(_)) || !ops.contains(&op) {
+            ops.push(op);
+        }
+    }
+    for (op, e) in apply(rt, ops) {
+        eprintln!("fleetr agent: {op:?} failed: {e:?}");
+    }
+    writes
 }
 
 struct Servers(Vec<Client>);
@@ -129,16 +164,15 @@ pub async fn sync_once<R: ContainerRuntime>(
     servers_cfg: &AgentConfig,
     clients: &[Client],
     rt: &mut R,
+    state: &mut SyncState,
+    runner: &mut impl ProbeRunner,
+    now_ms: u64,
 ) -> Result<(), ClientError> {
     let servers = Servers(clients.to_vec());
-    let (pods, _) = servers
+    let (mut pods, _) = servers
         .try_each(|c| async move { c.list::<Pod>(At::Latest).await })
         .await?;
-    let failed = apply(rt, plan(&servers_cfg.node, &pods, &rt.list()));
-    for (op, e) in failed {
-        eprintln!("fleetr agent: {op:?} failed: {e:?}");
-    }
-    for pod in status_updates(&servers_cfg.node, &pods, &rt.list()) {
+    for pod in decide(&servers_cfg.node, &mut pods, rt, state, runner, now_ms) {
         // A conflict means the Pod changed since the read; the next pass looks again.
         match servers
             .try_each(|c| {
@@ -172,6 +206,8 @@ pub async fn run<R: ContainerRuntime>(
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
+    let mut state = SyncState::default();
+    let mut runner = NetProbeRunner::default();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -182,7 +218,8 @@ pub async fn run<R: ContainerRuntime>(
                 Err(e) => eprintln!("fleetr agent: lease renewal failed: {e:?}"),
             }
         }
-        if let Err(e) = sync_once(&cfg, &clients, &mut rt).await {
+        if let Err(e) = sync_once(&cfg, &clients, &mut rt, &mut state, &mut runner, now_ms()).await
+        {
             eprintln!("fleetr agent: sync failed: {e:?}");
         }
     }
@@ -191,9 +228,30 @@ pub async fn run<R: ContainerRuntime>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleetr_api::types::{Container, PodSpec};
+    use fleetr_agent::sync::fake::FakeRuntime;
+    use fleetr_agent::{ContainerKey, ContainerState};
+    use fleetr_api::types::{Container, PodPhase, PodSpec, PodStatus, Probe};
+    use std::collections::VecDeque;
 
-    fn pod(name: &str, node: Option<&str>, phase: PodPhase, ready: bool) -> Pod {
+    const NODE: &str = "n1";
+
+    /// Probe results scripted in order; `default` after the script ends.
+    struct Script {
+        results: VecDeque<bool>,
+        default: bool,
+    }
+
+    impl ProbeRunner for Script {
+        fn run(&mut self, _: &ContainerKey, _: &Probe, _: u64) -> fleetr_agent::ProbeResult {
+            if self.results.pop_front().unwrap_or(self.default) {
+                Ok(())
+            } else {
+                Err("scripted failure".into())
+            }
+        }
+    }
+
+    fn pod(name: &str, node: Option<&str>) -> Pod {
         Pod {
             metadata: ObjectMeta {
                 name: name.into(),
@@ -204,53 +262,165 @@ mod tests {
                 containers: vec![Container {
                     name: "c".into(),
                     image: "img".into(),
+                    readiness: Some(Probe::Tcp { port: 80 }),
                     ..Default::default()
                 }],
                 node_name: node.map(String::from),
                 ..Default::default()
             },
-            status: fleetr_api::types::PodStatus { phase, ready },
+            status: PodStatus::default(),
         }
     }
 
-    fn running(p: &Pod, state: ContainerState) -> RunningContainer {
-        RunningContainer {
-            key: ContainerKey {
-                pod: p.metadata.name.clone(),
-                container: "c".into(),
+    fn state() -> SyncState {
+        SyncState::new(
+            BackoffConfig {
+                base_ms: 1_000,
+                cap_ms: 1_000,
+                stable_ms: 600_000,
             },
-            spec: p.spec.containers[0].clone(),
-            state,
+            ProbeConfig {
+                period_ms: 100,
+                timeout_ms: 50,
+                max_restarts: 1,
+                ..ProbeConfig::default()
+            },
+        )
+    }
+
+    /// Run `decide` and apply its status writes to `pods`, like the API round trip does.
+    fn pass(
+        pods: &mut [Pod],
+        rt: &mut FakeRuntime,
+        st: &mut SyncState,
+        r: &mut Script,
+        now: u64,
+    ) -> Vec<Pod> {
+        let writes = decide(NODE, pods, rt, st, r, now);
+        for w in &writes {
+            let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
+            p.unwrap().status = w.status.clone();
+        }
+        writes
+    }
+
+    fn key() -> ContainerKey {
+        ContainerKey {
+            pod: "a".into(),
+            container: "c".into(),
         }
     }
 
     #[test]
-    fn only_pods_of_this_node_with_running_containers_become_ready() {
-        let mine = pod("a", Some("n1"), PodPhase::Pending, false);
-        let other_node = pod("b", Some("n2"), PodPhase::Pending, false);
-        let unbound = pod("c", None, PodPhase::Pending, false);
-        let exited = pod("d", Some("n1"), PodPhase::Pending, false);
-        let done = pod("e", Some("n1"), PodPhase::Running, true);
-        let pods = vec![
-            mine.clone(),
-            other_node.clone(),
-            unbound.clone(),
-            exited.clone(),
-            done.clone(),
+    fn readiness_gates_ready_and_a_spent_restart_budget_fails_the_pod() {
+        let mut pods = vec![
+            pod("a", Some(NODE)),
+            pod("other", Some("n2")),
+            pod("u", None),
         ];
-        let rt = vec![
-            running(&mine, ContainerState::Running),
-            running(&other_node, ContainerState::Running),
-            running(&unbound, ContainerState::Running),
-            running(&exited, ContainerState::Exited { code: 1 }),
-            running(&done, ContainerState::Running),
-        ];
-        let out = status_updates("n1", &pods, &rt);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].metadata.name, "a");
-        assert_eq!(out[0].status.phase, PodPhase::Running);
-        assert!(out[0].status.ready);
-        // Nothing runs yet: nothing to report.
-        assert!(status_updates("n1", &pods, &[]).is_empty());
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        let mut r = Script {
+            results: [false, true].into(),
+            default: true,
+        };
+
+        // Pass 1 starts the container; nothing is Running yet, so no status change.
+        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 0).is_empty());
+        assert_eq!(rt.list().len(), 1);
+        // The readiness probe fails: Running but not ready (the old shortcut said ready).
+        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].metadata.name, "a");
+        assert_eq!(
+            w[0].status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        // It passes: ready.
+        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 200);
+        assert_eq!(
+            w[0].status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: true
+            }
+        );
+        // Unchanged status is not written again; Pods of other nodes are never touched.
+        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 300).is_empty());
+        assert_eq!(pods[1].status, PodStatus::default());
+
+        // First crash: within budget, restarted after the backoff, not ready meanwhile.
+        rt.exit(&key(), 1);
+        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 400);
+        assert_eq!(
+            w[0].status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: false
+            }
+        );
+        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 1_500).is_empty());
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        // Second crash: budget (1) is spent, the Pod fails and the container is removed.
+        rt.exit(&key(), 1);
+        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 1_600);
+        assert_eq!(w.len(), 1);
+        assert_eq!(
+            w[0].status,
+            PodStatus {
+                phase: PodPhase::Failed,
+                ready: false
+            }
+        );
+        assert!(rt.list().is_empty(), "Failed Pod's containers are stopped");
+        // Stays failed and is never started again, even long after the backoff.
+        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 100_000).is_empty());
+        assert!(rt.list().is_empty());
+        assert_eq!(pods[0].status.phase, PodPhase::Failed);
+    }
+
+    #[test]
+    fn a_failing_liveness_probe_restarts_once_then_fails_the_pod() {
+        let mut p = pod("a", Some(NODE));
+        p.spec.containers[0].readiness = None;
+        p.spec.containers[0].liveness = Some(Probe::Tcp { port: 80 });
+        let mut pods = vec![p];
+        let mut rt = FakeRuntime::default();
+        let mut st = SyncState::new(
+            BackoffConfig {
+                base_ms: 100,
+                cap_ms: 100,
+                stable_ms: 600_000,
+            },
+            ProbeConfig {
+                period_ms: 100,
+                timeout_ms: 50,
+                liveness_failure_threshold: 1,
+                max_restarts: 1,
+                ..ProbeConfig::default()
+            },
+        );
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: false,
+        };
+        let mut now = 0;
+        let mut last = Vec::new();
+        let mut max_restarts = 0;
+        for _ in 0..40 {
+            last = pass(&mut pods, &mut rt, &mut st, &mut r, now);
+            now += 100;
+            max_restarts = max_restarts.max(st.restarts.restart_count(&key()));
+            if pods[0].status.phase == PodPhase::Failed {
+                break;
+            }
+        }
+        assert_eq!(pods[0].status.phase, PodPhase::Failed, "{last:?}");
+        assert!(rt.list().is_empty());
+        // The one allowed restart happened before the Pod gave up.
+        assert_eq!(max_restarts, 1);
     }
 }
