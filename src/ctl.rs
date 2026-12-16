@@ -10,7 +10,7 @@
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
-use fleetr_api::types::{Deployment, Kind, Lease, Node, Pod};
+use fleetr_api::types::{Deployment, Kind, Lease, Node, Pod, Volume, VolumeClaim};
 use fleetr_ctl::{Client, Error};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -110,6 +110,14 @@ macro_rules! by_kind {
                 type $t = Lease;
                 $body
             }
+            Kind::Volume => {
+                type $t = Volume;
+                $body
+            }
+            Kind::VolumeClaim => {
+                type $t = VolumeClaim;
+                $body
+            }
         }
     };
 }
@@ -197,6 +205,13 @@ mod tests {
         );
         assert_eq!(put.event_type, EventType::Put);
         assert_eq!(put.audit, Audit::new("alice", Some("why")));
+        let vol = event_of(entry("Volume/data", false)).unwrap();
+        assert_eq!((vol.kind, vol.name.as_str()), (Kind::Volume, "data"));
+        let claim = event_of(entry("VolumeClaim/data", true)).unwrap();
+        assert_eq!(
+            (claim.kind, claim.name.as_str(), claim.event_type),
+            (Kind::VolumeClaim, "data", EventType::Delete)
+        );
         let del = event_of(entry("Deployment/web", true)).unwrap();
         assert_eq!(
             (del.kind, del.event_type),
@@ -216,7 +231,9 @@ mod tests {
             .build()
             .unwrap();
         let c = NetClient::new(rt.handle().clone(), Vec::new());
-        let err = c.get(Kind::Pod, "a", None).unwrap_err();
-        assert!(err.to_string().contains("cannot reach a server"), "{err}");
+        for kind in [Kind::Pod, Kind::Volume, Kind::VolumeClaim] {
+            let err = c.get(kind, "a", None).unwrap_err();
+            assert!(err.to_string().contains("cannot reach a server"), "{err}");
+        }
     }
 }
