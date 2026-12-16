@@ -225,6 +225,67 @@ mod tests {
         assert!(event_of(entry("Secret/x", false)).is_err());
     }
 
+    /// `create` parses the object as the kind's own type before any transport, so a
+    /// field only the other kind accepts is a parse error, while a well-formed object
+    /// reaches the (absent) server. This fails if the Volume and VolumeClaim arms of
+    /// `by_kind!` are swapped: `replicas` exists only on Volume, `volumeName` only on
+    /// VolumeClaim, and both specs deny unknown fields.
+    #[test]
+    fn create_parses_volume_and_claim_as_their_own_types() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut c = NetClient::new(rt.handle().clone(), Vec::new());
+        let audit = || Audit::new("alice", Some("why"));
+        let volume = |extra: Value| {
+            let mut spec = serde_json::json!({"sizeBytes": 1, "accessMode": "ReadWriteOnce"});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"metadata": {"name": "v"}, "spec": spec})
+        };
+
+        let err = c
+            .create(
+                Kind::Volume,
+                volume(serde_json::json!({"replicas": 2})),
+                audit(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot reach a server"), "{err}");
+        let err = c
+            .create(
+                Kind::Volume,
+                volume(serde_json::json!({"volumeName": "x"})),
+                audit(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `volumeName`"),
+            "{err}"
+        );
+
+        let err = c
+            .create(
+                Kind::VolumeClaim,
+                volume(serde_json::json!({"volumeName": "x"})),
+                audit(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot reach a server"), "{err}");
+        let err = c
+            .create(
+                Kind::VolumeClaim,
+                volume(serde_json::json!({"replicas": 2})),
+                audit(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `replicas`"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn no_server_is_a_transport_error() {
         let rt = tokio::runtime::Builder::new_current_thread()
