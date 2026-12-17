@@ -35,6 +35,35 @@ fn rootfs() -> PathBuf {
     root
 }
 
+/// Whether a `start` error means this host cannot do the sandbox mounts at
+/// all (overlay/proc mount denied in the runner VM), as opposed to a real
+/// adapter failure. Only the mount steps count: an `execve` denial or a
+/// missing rootfs must still fail the test.
+fn mount_denied_by_host(message: &str) -> bool {
+    (message.contains("container setup: mount rootfs:")
+        || message.contains("container setup: mount /proc:"))
+        && message.contains("Permission denied")
+}
+
+#[test]
+fn only_mount_permission_denials_are_host_limits() {
+    assert!(mount_denied_by_host(
+        "container setup: mount rootfs: Permission denied (os error 13)"
+    ));
+    assert!(mount_denied_by_host(
+        "container setup: mount /proc: Permission denied (os error 13)"
+    ));
+    assert!(!mount_denied_by_host(
+        "container setup: execve: Permission denied (os error 13)"
+    ));
+    assert!(!mount_denied_by_host(
+        "container setup: mount rootfs: No such file or directory (os error 2)"
+    ));
+    assert!(!mount_denied_by_host(
+        "image \"nginx\" must look like rootfs:<dir>"
+    ));
+}
+
 fn eventually(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !f() {
@@ -50,6 +79,31 @@ fn starts_lists_streams_output_once_and_stops() {
         eprintln!("skipping: the sandbox needs root");
         return;
     }
+    // Bounded: a runtime start deadlock must fail this test with a
+    // diagnostic, not wedge check.sh forever (fleetr#53).
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        run_sandbox();
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!(
+                "sandbox test did not finish within 60s; \
+                 the runtime start/stop path is wedged (see fleetr#53)"
+            )
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // The worker panicked; surface its panic below.
+        }
+    }
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn run_sandbox() {
     let state = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oci-adapter-state");
     let _ = std::fs::remove_dir_all(&state);
     let mut rt = OciRuntime::new(&state).unwrap();
@@ -64,7 +118,17 @@ fn starts_lists_streams_output_once_and_stops() {
         ..Default::default()
     };
 
-    rt.start(&key, &spec).unwrap();
+    if let Err(e) = rt.start(&key, &spec) {
+        let message = format!("{e:?}");
+        if mount_denied_by_host(&message) {
+            eprintln!(
+                "skipping: this host denies the sandbox mounts ({message}); \
+                 verify on a host that allows overlay/proc mounts in a mount namespace"
+            );
+            return;
+        }
+        panic!("start failed: {message}");
+    }
     assert!(
         rt.start(&key, &spec).is_err(),
         "a second start of the same key must fail"

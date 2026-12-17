@@ -1055,7 +1055,7 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#4e2a30c5
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#abf73621200d612d831d23e191fe9ef3d53b9042"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#9892fe04844b4e67c4090a5d0d86400a8358d4fd"
 dependencies = [
  "libc",
  "serde_json",
