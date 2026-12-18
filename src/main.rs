@@ -234,6 +234,18 @@ async fn main() {
                 .collect();
             let handle = tokio::runtime::Handle::current();
             let cli = a.cli;
+            // A streaming command (`get -w`, `audit --follow`) runs until Ctrl-C:
+            // record it in a flag the worker's idle step polls, instead of letting
+            // SIGINT kill the process mid-line. One-shot commands keep the default.
+            let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if fleetr_ctl::is_streaming(&cli) {
+                let flag = interrupted.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
             // The ctl library is synchronous (and the KCL evaluator stack-hungry): run it on
             // its own thread with a large stack, off the runtime's worker threads.
             let worker = std::thread::Builder::new()
@@ -249,7 +261,10 @@ async fn main() {
                             std::fs::read_to_string(path)
                         }
                     };
-                    fleetr_ctl::run(cli, &mut client, &mut read)
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    let mut idle = || ctl::wait_idle(&interrupted, Duration::from_millis(500));
+                    ctl::dispatch(cli, &mut client, &mut read, &mut out, &mut idle)
                 })
                 .unwrap_or_else(|e| fail(e));
             let out = tokio::task::spawn_blocking(move || worker.join())
@@ -257,9 +272,8 @@ async fn main() {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_else(|| fail("ctl worker thread panicked"));
-            match out {
-                Ok(text) => print!("{text}"),
-                Err(e) => fail(e),
+            if let Err(e) = out {
+                fail(e);
             }
         }
         Command::Dev(a) => {

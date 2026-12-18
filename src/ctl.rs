@@ -1,8 +1,11 @@
 //! `fleetr ctl`: the [`fleetr_ctl::Client`] trait over the mutual-TLS API client.
 //!
 //! The ctl library is synchronous and the API client async, so every call blocks on a
-//! tokio [`Handle`]; call [`run`] from a thread that is not a runtime worker (for
-//! example inside `spawn_blocking`).
+//! tokio [`Handle`]; call [`dispatch`] from a thread that is not a runtime worker (for
+//! example inside `spawn_blocking`). Streaming commands (`get -w`, `audit --follow`)
+//! go through [`fleetr_ctl::stream`]: each chunk is written and flushed as it arrives,
+//! a closed stdout (`| head`) ends the stream cleanly, and [`wait_idle`] paces the
+//! polls and stops on Ctrl-C or a closed stdout.
 //!
 //! shortcut: `logs` is not served over the network yet (the API has no log route; Pod
 //! logs live in the agent's segments). Add the route and wire it here with the Issue
@@ -11,11 +14,19 @@
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
 use fleetr_api::types::{Deployment, Kind, Lease, Node, Pod, Volume, VolumeClaim};
-use fleetr_ctl::{Client, Error};
+use fleetr_ctl::{Client, Error, Flow};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::runtime::Handle;
+
+/// How long one `events_after` poll collects watch events before returning its batch.
+const COLLECT: Duration = Duration::from_millis(200);
+/// Largest batch one `events_after` poll returns; the next poll resumes the cursor.
+const MAX_BATCH: usize = 512;
 
 pub struct NetClient {
     handle: Handle,
@@ -52,6 +63,126 @@ fn convert(e: ClientError) -> Error {
         ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
         ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
     }
+}
+
+/// Run one ctl command, writing its output to `out` (flushed per chunk when streaming).
+/// A closed stdout ends either form cleanly, so `fleetr ctl get pod -w | head -1`
+/// exits 0 instead of panicking on `EPIPE` or polling forever.
+pub fn dispatch(
+    cli: fleetr_ctl::Cli,
+    client: &mut dyn Client,
+    read: &mut dyn FnMut(&str) -> io::Result<String>,
+    out: &mut dyn Write,
+    idle: &mut dyn FnMut() -> Flow,
+) -> Result<(), Error> {
+    let mut write_error = None;
+    if fleetr_ctl::is_streaming(&cli) {
+        fleetr_ctl::stream(
+            cli,
+            client,
+            &mut |chunk| emit(out, chunk, &mut write_error),
+            idle,
+        )?;
+    } else {
+        let text = fleetr_ctl::run(cli, client, read)?;
+        emit(out, &text, &mut write_error);
+    }
+    match write_error {
+        Some(e) => Err(Error::Manifest(format!("writing output: {e}"))),
+        None => Ok(()),
+    }
+}
+
+/// Write one chunk and flush it. `BrokenPipe` is a clean stop; any other write error
+/// also stops the stream but is recorded in `write_error` for [`dispatch`] to report.
+fn emit(out: &mut dyn Write, chunk: &str, write_error: &mut Option<io::Error>) -> Flow {
+    match out.write_all(chunk.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Flow::Continue,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Flow::Stop,
+        Err(e) => {
+            *write_error = Some(e);
+            Flow::Stop
+        }
+    }
+}
+
+/// Pace one streaming poll: sleep up to `interval`, stopping early once Ctrl-C was
+/// seen (`interrupted`, set by the binary's signal handler) or stdout was closed.
+/// The stdout check matters when the initial chunk fit in the pipe buffer before
+/// `head` exited: no later write would fail, so without it the stream would poll on.
+pub fn wait_idle(interrupted: &AtomicBool, interval: Duration) -> Flow {
+    let step = Duration::from_millis(25);
+    let mut waited = Duration::ZERO;
+    loop {
+        if interrupted.load(Ordering::Relaxed) || stdout_closed() {
+            return Flow::Stop;
+        }
+        if waited >= interval {
+            return Flow::Continue;
+        }
+        std::thread::sleep(step.min(interval - waited));
+        waited += step;
+    }
+}
+
+/// Whether stdout's reader is gone (a pipe whose read end closed). Regular files and
+/// terminals never report this; a write to them fails through [`emit`] instead.
+#[cfg(unix)]
+fn stdout_closed() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `poll` reads and writes the single `pollfd` above; the timeout is 0, so
+    // it only reports the current state of stdout and touches no other memory.
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    ready > 0 && pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0
+}
+
+#[cfg(not(unix))]
+fn stdout_closed() -> bool {
+    false
+}
+
+/// Collect one batch from the server's watch stream: every event after `after` that
+/// arrives within [`COLLECT`], plus the cursor to resume from. The stream is reopened
+/// on every poll, so an event lost to the collect timeout is redelivered by the next
+/// poll (the cursor only advances past delivered events). With `after: None` the
+/// watch starts at the oldest retained revision, like the in-process client: a
+/// `TooOld` answer names that revision and the watch retries from it. An explicit
+/// cursor that was compacted away stays a `TooOld` error, never a silent resync.
+async fn collect_watch(
+    client: Http,
+    kind: Option<Kind>,
+    after: Option<u64>,
+) -> Result<(Vec<Event>, u64), ClientError> {
+    let mut from = after.unwrap_or(0);
+    let mut watch = loop {
+        match client.watch(kind, from).await {
+            Err(ClientError::Api(ApiError::TooOld { compacted }))
+                if after.is_none() && compacted > from =>
+            {
+                from = compacted;
+            }
+            result => break result?,
+        }
+    };
+    let deadline = tokio::time::Instant::now() + COLLECT;
+    let mut events = Vec::new();
+    while events.len() < MAX_BATCH {
+        match tokio::time::timeout_at(deadline, watch.next()).await {
+            // The batch is complete for now, or the server closed the stream; the
+            // next poll reopens it from the cursor either way.
+            Err(_) | Ok(None) => break,
+            Ok(Some(Ok(event))) => events.push(event),
+            // Deliver what arrived; a persistent error surfaces on the next poll,
+            // whose cursor has not advanced past it.
+            Ok(Some(Err(_))) if !events.is_empty() => break,
+            Ok(Some(Err(e))) => return Err(e),
+        }
+    }
+    Ok((events, watch.last))
 }
 
 /// An audit record as the ctl library prints it.
@@ -186,6 +317,31 @@ impl Client for NetClient {
         Err(Error::Manifest(
             "logs: the API does not serve Pod logs yet".into(),
         ))
+    }
+
+    fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
+        by_kind!(kind, T => self
+            .try_each(|c| async move { c.list::<T>(At::Latest).await })
+            .map(|(items, revision)| (items.iter().map(json).collect(), revision)))
+    }
+
+    fn events_after(
+        &self,
+        kind: Option<Kind>,
+        after: Option<u64>,
+    ) -> Result<(Vec<Event>, u64), Error> {
+        // `try_each` cannot express the `after: None` retry inside `collect_watch`,
+        // so the failover loop is spelled out here with the same rule: a transport
+        // failure tries the next server, an API refusal is the answer.
+        let mut last = ClientError::Transport("no API server configured".into());
+        for c in &self.servers {
+            match self.handle.block_on(collect_watch(c.clone(), kind, after)) {
+                Err(e @ (ClientError::Transport(_) | ClientError::Unavailable(_))) => last = e,
+                Err(e) => return Err(convert(e)),
+                Ok(v) => return Ok(v),
+            }
+        }
+        Err(convert(last))
     }
 }
 
@@ -363,5 +519,222 @@ mod tests {
             let err = c.get(kind, "a", None).unwrap_err();
             assert!(err.to_string().contains("cannot reach a server"), "{err}");
         }
+    }
+
+    /// A `Client` that streams one Pod and then one event per poll, counting polls.
+    struct FakeStream {
+        polls: std::cell::Cell<usize>,
+    }
+
+    impl Client for FakeStream {
+        fn get(&self, _kind: Kind, _name: &str, _rev: Option<u64>) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn list(&self, _kind: Kind, _rev: Option<u64>) -> Result<Vec<Value>, Error> {
+            unimplemented!()
+        }
+        fn create(&mut self, _kind: Kind, _obj: Value, _audit: Audit) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn update(&mut self, _kind: Kind, _obj: Value, _audit: Audit) -> Result<Value, Error> {
+            unimplemented!()
+        }
+        fn delete(&mut self, _kind: Kind, _name: &str, _audit: Audit) -> Result<u64, Error> {
+            unimplemented!()
+        }
+        fn revision_at_time(&self, _at_ms: u64) -> Result<u64, Error> {
+            unimplemented!()
+        }
+        fn audit(&self, _from: Option<u64>) -> Result<Vec<Event>, Error> {
+            unimplemented!()
+        }
+        fn logs(&self, _pod: &str) -> Result<String, Error> {
+            unimplemented!()
+        }
+        fn list_with_rev(&self, _kind: Kind) -> Result<(Vec<Value>, u64), Error> {
+            let pod = serde_json::json!({
+                "metadata": {"name": "web-0", "resourceVersion": 5},
+                "spec": {},
+                "status": {},
+            });
+            Ok((vec![pod], 5))
+        }
+        fn events_after(
+            &self,
+            _kind: Option<Kind>,
+            after: Option<u64>,
+        ) -> Result<(Vec<Event>, u64), Error> {
+            self.polls.set(self.polls.get() + 1);
+            let rev = after.unwrap_or(5) + 1;
+            Ok((
+                vec![Event {
+                    rev,
+                    kind: Kind::Pod,
+                    name: "web-0".into(),
+                    event_type: EventType::Put,
+                    object: Some(
+                        serde_json::json!({
+                            "metadata": {"name": "web-0", "resourceVersion": rev},
+                            "spec": {},
+                            "status": {},
+                        })
+                        .to_string(),
+                    ),
+                    audit: Audit::new("alice", None),
+                }],
+                rev,
+            ))
+        }
+    }
+
+    /// A writer whose pipe closes after `writes_left` successful writes.
+    struct ClosingWriter {
+        writes_left: usize,
+        written: String,
+        flushes: usize,
+    }
+
+    impl Write for ClosingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes_left == 0 {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.writes_left -= 1;
+            self.written.push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    /// `get pod -w | head`: the initial table is written and flushed, the first
+    /// change line hits the closed pipe, and the stream ends `Ok` with no further
+    /// polls. Fails if `emit` propagates `BrokenPipe` as an error or keeps polling.
+    #[test]
+    fn closed_stdout_ends_get_watch_cleanly_without_further_polls() {
+        use clap::Parser;
+        let cli = fleetr_ctl::Cli::try_parse_from(["ctl", "get", "pod", "-w"]).unwrap();
+        let mut client = FakeStream {
+            polls: std::cell::Cell::new(0),
+        };
+        let mut read = |_: &str| -> io::Result<String> { unimplemented!() };
+        let mut out = ClosingWriter {
+            writes_left: 1,
+            written: String::new(),
+            flushes: 0,
+        };
+        let mut idle = || Flow::Continue;
+        dispatch(cli, &mut client, &mut read, &mut out, &mut idle).unwrap();
+        assert!(out.written.contains("web-0"), "{}", out.written);
+        assert_eq!(out.flushes, 1, "the initial chunk is flushed as it arrives");
+        assert_eq!(client.polls.get(), 1, "no poll after the pipe closed");
+    }
+
+    #[test]
+    fn wait_idle_stops_on_ctrl_c_and_otherwise_paces_the_poll() {
+        let interrupted = AtomicBool::new(true);
+        assert_eq!(
+            wait_idle(&interrupted, Duration::from_secs(60)),
+            Flow::Stop,
+            "Ctrl-C stops without waiting out the interval"
+        );
+        let interrupted = AtomicBool::new(false);
+        assert_eq!(
+            wait_idle(&interrupted, Duration::from_millis(1)),
+            Flow::Continue
+        );
+    }
+
+    /// Loopback: `list_with_rev` reports the read revision, `events_after` delivers
+    /// writes after the cursor with their objects, an explicit compacted cursor is
+    /// `TooOld`, and `after: None` starts at the oldest retained revision instead.
+    /// Fails if the watch is opened from the wrong revision or the cursor repeats.
+    #[test]
+    fn net_client_streams_list_and_events_after_over_the_watch_route() {
+        use fleetr_api::api::Api;
+        use fleetr_api::http::Server;
+        use std::sync::Arc;
+        use std::time::SystemTime;
+
+        let mut api = Api::new();
+        let node = |name: &str| {
+            let mut n = Node::default();
+            n.metadata.name = name.into();
+            n
+        };
+        let first = api
+            .create(node("a"), Audit::new("alice", None))
+            .unwrap()
+            .metadata
+            .resource_version;
+        let second = api
+            .create(node("b"), Audit::new("alice", None))
+            .unwrap()
+            .metadata
+            .resource_version;
+        api.compact(first).unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+
+        let mut c = NetClient::new(
+            rt.handle().clone(),
+            vec![Http::new(addr, "node-1", client_tls).unwrap()],
+        );
+        let (items, rev) = c.list_with_rev(Kind::Node).unwrap();
+        assert_eq!((items.len(), rev), (2, second));
+
+        // `after: None` retries from the compacted revision: only `b` is retained.
+        let (events, cursor) = c.events_after(None, None).unwrap();
+        assert_eq!(cursor, second);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].rev, events[0].name.as_str()), (second, "b"));
+        assert!(
+            events[0]
+                .object
+                .as_deref()
+                .is_some_and(|o| o.contains("\"b\"")),
+            "the event carries its object: {:?}",
+            events[0].object
+        );
+
+        // An explicit cursor below the compaction point is refused, not resynced.
+        let err = c.events_after(Some(Kind::Node), Some(0)).unwrap_err();
+        assert!(
+            matches!(err, Error::Api(ApiError::TooOld { compacted }) if compacted == first),
+            "{err}"
+        );
+
+        // Nothing new: an empty batch at the same cursor, then the next write.
+        let (events, cursor) = c.events_after(Some(Kind::Node), Some(second)).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(cursor, second);
+        c.create(Kind::Node, json(&node("c")), Audit::new("alice", None))
+            .unwrap();
+        let (events, cursor) = c.events_after(Some(Kind::Node), Some(second)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "c");
+        assert_eq!(cursor, events[0].rev);
+        // The kind filter is the server's: no Pod was ever written.
+        let (events, _) = c.events_after(Some(Kind::Pod), Some(second)).unwrap();
+        assert!(events.is_empty());
     }
 }
