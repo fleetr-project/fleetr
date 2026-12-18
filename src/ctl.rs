@@ -162,6 +162,14 @@ impl Client for NetClient {
         }))
     }
 
+    fn revision_at_time(&self, at_ms: u64) -> Result<u64, Error> {
+        // The API client has no dedicated call; a list read at `?time=` resolves the
+        // time server-side and reports the revision it read at, which is exactly the
+        // revision current at `at_ms`. Nodes are listed only as the vehicle.
+        self.try_each(|c| async move { c.list::<Node>(At::TimeMs(at_ms)).await })
+            .map(|(_, revision)| revision)
+    }
+
     fn audit(&self, from: Option<u64>) -> Result<Vec<Event>, Error> {
         let filter = AuditFilter {
             from_rev: from,
@@ -284,6 +292,65 @@ mod tests {
             err.to_string().contains("unknown field `replicas`"),
             "{err}"
         );
+    }
+
+    /// Loopback: two writes stamped 1000ms and 2000ms, so the revision current at
+    /// 1500ms is the first write's and before both it is 0. Fails if `at_ms` is not
+    /// forwarded (a latest read would answer the second revision for every time).
+    #[test]
+    fn revision_at_time_resolves_the_time_on_the_server() {
+        use fleetr_api::api::Api;
+        use fleetr_api::http::Server;
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut api = Api::new();
+        let node = |name: &str| {
+            let mut n = Node::default();
+            n.metadata.name = name.into();
+            n
+        };
+        api.set_time(1_000);
+        let first = api
+            .create(node("a"), Audit::new("alice", None))
+            .unwrap()
+            .metadata
+            .resource_version;
+        api.set_time(2_000);
+        let second = api
+            .create(node("b"), Audit::new("alice", None))
+            .unwrap()
+            .metadata
+            .resource_version;
+        assert!(first < second);
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+
+        let c = NetClient::new(
+            rt.handle().clone(),
+            vec![Http::new(addr, "node-1", client_tls).unwrap()],
+        );
+        assert_eq!(c.revision_at_time(500).unwrap(), 0);
+        assert_eq!(c.revision_at_time(1_500).unwrap(), first);
+        assert_eq!(c.revision_at_time(2_000).unwrap(), second);
+        assert_eq!(c.revision_at_time(9_999).unwrap(), second);
     }
 
     #[test]
