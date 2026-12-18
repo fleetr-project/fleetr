@@ -21,8 +21,40 @@ use std::time::Duration;
 
 const IMAGE_PREFIX: &str = "rootfs:";
 
-pub struct OciRuntime {
-    rt: Runtime,
+/// The slice of [`Runtime`] the adapter drives. A trait so tests can stub a
+/// runtime whose cleanup fails once (fleetr-runtime keeps such a container
+/// registered as exited so `stop` can be retried).
+trait InnerRuntime {
+    fn start(&mut self, id: &str, spec: &Spec) -> std::io::Result<()>;
+    fn stop(&mut self, id: &str, grace: Duration) -> std::io::Result<()>;
+    /// `(id, state)` of every registered container, running or exited.
+    fn list(&self) -> Vec<(String, State)>;
+    fn log_path(&self, id: &str) -> Option<PathBuf>;
+}
+
+impl InnerRuntime for Runtime {
+    fn start(&mut self, id: &str, spec: &Spec) -> std::io::Result<()> {
+        Runtime::start(self, id, spec)
+    }
+
+    fn stop(&mut self, id: &str, grace: Duration) -> std::io::Result<()> {
+        Runtime::stop(self, id, grace)
+    }
+
+    fn list(&self) -> Vec<(String, State)> {
+        Runtime::list(self)
+            .into_iter()
+            .map(|i| (i.id, i.state))
+            .collect()
+    }
+
+    fn log_path(&self, id: &str) -> Option<PathBuf> {
+        Runtime::log_path(self, id)
+    }
+}
+
+pub struct OciRuntime<R = Runtime> {
+    rt: R,
     /// What each running container was started from, as the agent compares specs.
     specs: BTreeMap<ContainerKey, Container>,
     /// How much of each container's log file `take_output` already returned.
@@ -53,15 +85,21 @@ pub fn rootfs_of(image: &str) -> Result<PathBuf, RuntimeError> {
 
 impl OciRuntime {
     pub fn new(state_dir: impl Into<PathBuf>) -> std::io::Result<OciRuntime> {
-        Ok(OciRuntime {
-            rt: Runtime::new(state_dir)?,
-            specs: BTreeMap::new(),
-            read: BTreeMap::new(),
-        })
+        Ok(OciRuntime::from_inner(Runtime::new(state_dir)?))
     }
 }
 
-impl ContainerRuntime for OciRuntime {
+impl<R> OciRuntime<R> {
+    fn from_inner(rt: R) -> OciRuntime<R> {
+        OciRuntime {
+            rt,
+            specs: BTreeMap::new(),
+            read: BTreeMap::new(),
+        }
+    }
+}
+
+impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
     fn start(&mut self, key: &ContainerKey, spec: &Container) -> Result<(), RuntimeError> {
         if self.specs.contains_key(key) {
             return Err(RuntimeError::AlreadyExists(key.clone()));
@@ -80,23 +118,31 @@ impl ContainerRuntime for OciRuntime {
     }
 
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError> {
-        if self.specs.remove(key).is_none() {
+        // A container the runtime still registers but we hold no spec for
+        // (adapter/runtime divergence, surfaced by `list`) is stoppable too.
+        let registered = self.rt.list().iter().any(|(cid, _)| cid == &id(key));
+        if !self.specs.contains_key(key) && !registered {
             return Err(RuntimeError::NotFound(key.clone()));
         }
+        match self.rt.stop(&id(key), Duration::from_secs(2)) {
+            // Forget the spec only once cleanup succeeded (or the runtime
+            // says the container is already gone). On failure the runtime
+            // keeps the container registered as exited for a retry, so the
+            // spec must stay too: `list` keeps reporting the key, the sync
+            // plan retries `Stop`, and no `Start` hits `AlreadyExists`.
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(other(e)),
+        }
+        self.specs.remove(key);
         self.read.remove(key);
-        self.rt
-            .stop(&id(key), Duration::from_secs(2))
-            .map_err(other)
+        Ok(())
     }
 
     fn list(&self) -> Vec<RunningContainer> {
-        let states: BTreeMap<String, State> = self
-            .rt
-            .list()
-            .into_iter()
-            .map(|i| (i.id, i.state))
-            .collect();
-        self.specs
+        let states: BTreeMap<String, State> = self.rt.list().into_iter().collect();
+        let mut out: Vec<RunningContainer> = self
+            .specs
             .iter()
             .filter_map(|(key, spec)| {
                 let state = match states.get(&id(key))? {
@@ -109,7 +155,42 @@ impl ContainerRuntime for OciRuntime {
                     state,
                 })
             })
-            .collect()
+            .collect();
+        // Surface runtime containers with no spec entry as exited under a
+        // placeholder spec, so an adapter/runtime divergence self-heals:
+        // the placeholder never equals a wanted spec, so the sync plan
+        // stops the orphan (which `stop` accepts) before any `Start`.
+        let known: std::collections::BTreeSet<String> = self.specs.keys().map(id).collect();
+        for (cid, state) in &states {
+            if known.contains(cid) {
+                continue;
+            }
+            let Some((pod, container)) = cid.rsplit_once('.') else {
+                continue;
+            };
+            if pod.is_empty() || container.is_empty() {
+                continue;
+            }
+            let code = match state {
+                State::Exited(code) => *code,
+                // Still running, but its spec is unknown, so it cannot be
+                // kept; -1 marks "no exit code" while forcing a stop.
+                State::Running => -1,
+            };
+            out.push(RunningContainer {
+                key: ContainerKey {
+                    pod: pod.to_string(),
+                    container: container.to_string(),
+                },
+                spec: Container {
+                    name: container.to_string(),
+                    ..Container::default()
+                },
+                state: ContainerState::Exited { code },
+            });
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
     }
 
     fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
@@ -148,5 +229,115 @@ mod tests {
             container: "main".into(),
         };
         assert_eq!(id(&key), "web-1.main");
+    }
+
+    /// Mirrors fleetr-runtime's retry semantics: a failed cleanup keeps the
+    /// container registered as exited, and `start` rejects a registered id.
+    #[derive(Default)]
+    struct FakeRuntime {
+        containers: BTreeMap<String, State>,
+        fail_stops: usize,
+    }
+
+    impl InnerRuntime for FakeRuntime {
+        fn start(&mut self, id: &str, _spec: &Spec) -> std::io::Result<()> {
+            if self.containers.contains_key(id) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    id.to_string(),
+                ));
+            }
+            self.containers.insert(id.to_string(), State::Running);
+            Ok(())
+        }
+
+        fn stop(&mut self, id: &str, _grace: Duration) -> std::io::Result<()> {
+            if !self.containers.contains_key(id) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    id.to_string(),
+                ));
+            }
+            if self.fail_stops > 0 {
+                self.fail_stops -= 1;
+                self.containers.insert(id.to_string(), State::Exited(1));
+                return Err(std::io::Error::other("cgroup leaf removal failed"));
+            }
+            self.containers.remove(id);
+            Ok(())
+        }
+
+        fn list(&self) -> Vec<(String, State)> {
+            self.containers
+                .iter()
+                .map(|(id, state)| (id.clone(), *state))
+                .collect()
+        }
+
+        fn log_path(&self, _id: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    fn key() -> ContainerKey {
+        ContainerKey {
+            pod: "web-0".into(),
+            container: "main".into(),
+        }
+    }
+
+    fn spec() -> Container {
+        Container {
+            name: "main".into(),
+            image: "rootfs:/img".into(),
+            command: vec!["/w".into()],
+            ..Container::default()
+        }
+    }
+
+    #[test]
+    fn failed_stop_keeps_container_listed_until_retry_succeeds() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime {
+            fail_stops: 1,
+            ..FakeRuntime::default()
+        });
+        rt.start(&key(), &spec()).unwrap();
+
+        // Cleanup fails once: the key must stay listed (exited) so the sync
+        // plan retries Stop instead of issuing a Start that the runtime
+        // would reject with AlreadyExists forever.
+        assert!(rt.stop(&key()).is_err());
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1, "failed stop must not forget the spec");
+        assert_eq!(listed[0].key, key());
+        assert_eq!(listed[0].spec, spec());
+        assert_eq!(listed[0].state, ContainerState::Exited { code: 1 });
+        assert!(matches!(
+            rt.start(&key(), &spec()),
+            Err(RuntimeError::AlreadyExists(_))
+        ));
+
+        // The retry succeeds and the same key is startable again.
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
+        rt.start(&key(), &spec()).unwrap();
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+    }
+
+    #[test]
+    fn runtime_container_without_spec_is_listed_exited_and_stoppable() {
+        let mut fake = FakeRuntime::default();
+        fake.containers
+            .insert("web-0.main".to_string(), State::Running);
+        let mut rt = OciRuntime::from_inner(fake);
+
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, key());
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
+        rt.start(&key(), &spec()).unwrap();
     }
 }
