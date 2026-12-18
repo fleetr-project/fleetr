@@ -1017,12 +1017,12 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#22d353135cbaccda5f9d5fe0468bcc3f2db83cfc"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#19888f4cd5198ba111d0aa77436899300c3c96c9"
 dependencies = [
  "clap",
  "fleetr-api",
  "fleetr-schema",
- "kcl-lang",
+ "kcl-api",
  "serde",
  "serde_json",
 ]
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#abf3f80b92b999260042f8d5c196e6027161b35c"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#440d53f7dddc781193d4cbea51727247cc9f8314"
 dependencies = [
  "fleetr-api",
  "serde",
@@ -2099,20 +2099,6 @@ dependencies = [
  "kcl-runtime",
  "kcl-sema",
  "scopeguard",
-]
-
-[[package]]
-name = "kcl-lang"
-version = "0.13.4"
-source = "git+https://github.com/kcl-lang/lib?rev=46021c51888b6089f8bc78821f03c3888b0b8edf#46021c51888b6089f8bc78821f03c3888b0b8edf"
-dependencies = [
- "anyhow",
- "kcl-api",
- "kcl-evaluator",
- "kcl-loader",
- "kcl-parser",
- "kcl-primitives",
- "kcl-runtime",
 ]
 
 [[package]]
@@ -5024,7 +5010,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
