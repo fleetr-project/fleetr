@@ -32,31 +32,35 @@ Issue references: `r#n` = `fleetr-project/fleetr-raft#n`, etc. `f#n` = `fleetr-p
 | Run a static binary isolated (ns, cgroup v1/v2, pivot_root, overlay) | fleetr-runtime | runtime#2 |
 | OCI layout generator + static test workload | fleetr-runtime | runtime#3 |
 | CLI apply/get/delete/logs/audit (JSON input) | fleetr-ctl | ctl#1 |
-| KCL evaluation in apply, examples/shop.k works | fleetr-ctl | ctl#2 |
+| KCL evaluation in apply, examples/shop.k evaluates (Pods actually starting: f#23) | fleetr-ctl | ctl#2 |
 | server/agent wiring, peer transport, persistence | fleetr | f#7 |
 | `fleetr dev` | fleetr | f#8 |
 | End-to-end acceptance script | fleetr | f#5 |
 
-Known gaps inside Phase 1 (the planner should create Issues for them once the above lands): ctl logs streaming through the API; `fleetr-ctl` human-readable table output polish.
+Known gaps carried into Phase 2: ctl logs streaming through the API (f#36); examples/shop.k Pods actually starting (f#23).
 
-## Phase 2 (planned after f#5 is closed)
-Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` already exist (skeleton only). Networking/DNS/Ingress/proxy/registry/packaging/RBAC repo names are chosen by the planner and announced on the `Runner status` Issue.
+## Phase 2 (f#5 closed, phase open)
+Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist and have landed design plus first slices (sans-IO cores and planners); wiring them into the integration binary is tracked by the open `fleetr` Issues. Pod networking and the registry client are planned as epics in `fleetr-runtime` (runtime#14, runtime#15) for the planner to split.
 
 | Item | Repo | Issues |
 |---|---|---|
-| CNI-like IPAM + bridge/veth (depends on runtime#1 result) | - | - |
-| Service proxy, cluster DNS, Ingress | - | - |
-| Metrics collection + TSDB | fleetr-metrics | - |
-| Volumes: extent store, chain replication, RWX share, locality score | fleetr-volume | - |
-| Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | - |
-| Live migration stages 1 and 2 | fleetr-migrate | - |
+| CNI-like IPAM + bridge/veth (depends on runtime#1 result) | fleetr-runtime | runtime#14 |
+| Service proxy, cluster DNS, Ingress | fleetr-runtime | runtime#14 |
+| Metrics collection + TSDB | fleetr-metrics | metrics#1, metrics#3 |
+| Volumes: extent store, chain replication | fleetr-volume | volume#1, volume#2 |
+| Volumes: RWX share, locality score, Volume/VolumeClaim resources | fleetr-volume | volume#5, volume#12, api#36, f#41 |
+| Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | logs#1, f#27, f#36 |
+| Live migration stages 1 and 2 | fleetr-migrate | migrate#1 |
 | Raft self-healing | fleetr-raft | - |
 | Automatic live evacuation | fleetr-ctrl | - |
 | Metrics-driven rollback | fleetr-ctrl | - |
 | Node auto-packing and sleep | fleetr-ctrl | - |
-| Scale to zero | - | - |
-| Joint consensus, RBAC, registry client, packaging/templating | - | - |
-| Pod-to-Pod mTLS | fleetr-pki | - |
+| Scale to zero | fleetr-ctrl | ctrl#15 |
+| Joint consensus | fleetr-raft | raft#15 |
+| RBAC | fleetr-api | api#44, api#48 |
+| Registry client, OCI layout unpack | fleetr-runtime | runtime#15 |
+| Packaging/templating, release distribution | fleetr | f#34 |
+| Pod-to-Pod mTLS | fleetr-pki | pki#6, pki#7 |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |
