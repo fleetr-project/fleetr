@@ -659,4 +659,47 @@ mod tests {
         );
         assert_eq!(rt.list()[0].state, ContainerState::Running);
     }
+
+    #[tokio::test]
+    async fn fenced_sync_once_stops_containers_without_a_reachable_api() {
+        // The partitioned-agent path: sync_once must fence before any API I/O, so an
+        // agent that cannot list Pods still stops its containers. An empty clients
+        // slice makes every API call fail with "no API server configured".
+        let cfg = AgentConfig {
+            node: NODE.into(),
+            servers: Vec::new(),
+            capacity: Resources {
+                cpu_millis: 1_000,
+                memory_bytes: 1_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+        };
+        let mut rt = FakeRuntime::default();
+        rt.start(&key(), &pod("a", Some(NODE)).spec.containers[0])
+            .unwrap();
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+
+        // Unfenced, the same unreachable API is an error and nothing is stopped:
+        // only the early-fence branch makes the fenced call below succeed.
+        let mut lease = LeaseRenewer::new(3_000);
+        lease.renewed(0);
+        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, 0).await;
+        assert!(res.is_err(), "unfenced sync without an API must fail");
+        assert_eq!(rt.list().len(), 1, "unfenced sync stopped a container");
+
+        // Never renewed (fenced from boot): Ok despite no API, container stopped.
+        let lease = LeaseRenewer::new(3_000);
+        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, 100_000).await;
+        assert!(res.is_ok(), "fenced sync must not need the API: {res:?}");
+        assert!(
+            rt.list().is_empty(),
+            "fenced agent kept a container running"
+        );
+    }
 }
