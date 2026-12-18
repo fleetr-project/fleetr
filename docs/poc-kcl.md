@@ -4,7 +4,7 @@ Date: 2026-12-10. Code: `poc/kcl` (own `[workspace]`, not part of the fleetr bui
 Environment: Linux x86_64 cloud VM, 4 cores, 15 GiB RAM, Rust stable 1.97.0.
 
 ## Setup
-- KCL is **not published on crates.io** (`kcl-lang`, `kclvm-api`, `kclvm-runner` all 404). The official Rust SDK is the git crate `kcl-lang` from https://github.com/kcl-lang/lib, which itself depends on `kcl-api`, `kcl-evaluator`, ... from https://github.com/kcl-lang/kcl at tag `v0.13.3`.
+- KCL is **not published on crates.io** (`kcl-lang`, `kclvm-api`, `kclvm-runner` all 404). The official Rust SDK wrapper is the git crate `kcl-lang` from https://github.com/kcl-lang/lib (a ~3 GB repository), which itself only re-exports `kcl-api` from https://github.com/kcl-lang/kcl. fleetr therefore depends on `kcl-api` directly from https://github.com/kcl-lang/kcl at tag `v0.13.3` (fleetr-ctl#18, fleetr-schema#11, fleetr#19), avoiding the `kcl-lang/lib` fetch.
 - PoC pins `kcl-lang` at rev `46021c51888b6089f8bc78821f03c3888b0b8edf` (SDK 0.13.4). GitHub git access works from this environment.
 - Reproduce: `cd poc/kcl && cargo run --release` (KCL) and `cargo build --release --no-default-features` (baseline without KCL).
 
@@ -64,7 +64,7 @@ Available: `kcl-language-server` lives in the KCL repo (`crates/tools/src/LSP`) 
 **KCL.** It evaluates from Rust with in-memory sources, gives precise line/column type and `check` errors (the main reason we chose a typed language), and has an LSP. The costs are acceptable for a single `fleetr` binary: +13 MB stripped, about 2 minutes extra clean build, and a git-only 0.x dependency.
 
 Mitigations, to apply in fleetr-ctl#2:
-- Pin the `kcl-lang` git dependency by `rev`, never by branch.
+- Pin the `kcl-api` git dependency by tag (`v0.13.3`), never by branch; do not depend on the `kcl-lang` wrapper crate (it pulls the ~3 GB `kcl-lang/lib` repository).
 - Keep KCL behind one function in `fleetr-ctl` (source in, JSON or located error out) that treats both `Err` and non-empty `err_message` as failure, so a later switch to Nickel touches one place.
 - shortcut: KCL is linked unconditionally into `fleetr`; put it behind a cargo feature if build time or binary size becomes a problem for `server`/`agent`-only builds.
 
