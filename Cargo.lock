@@ -1018,7 +1018,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#0ff3bc182e3a83b08fd9a24c9025bc43c6fb1c9e"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#0f4306678dd7aeb7966d2491089e18894a55163b"
 dependencies = [
  "clap",
  "fleetr-api",
@@ -5580,3 +5580,7 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "kcl-lang"
+version = "0.13.4"
