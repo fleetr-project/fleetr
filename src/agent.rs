@@ -14,6 +14,19 @@
 //! exited container is restarted with CrashLoop backoff, and a Pod whose restart budget is
 //! spent becomes Failed and its containers are stopped.
 //!
+//! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
+//! the last one is older than `ttl - margin`) the agent stops every container and starts
+//! none, without needing the API, so a partitioned Node does not keep running Pods the
+//! controller rescheduled elsewhere. Pod-status writes are skipped while fenced: the
+//! controller already treats the Node as NotReady from the lapsed lease, and a stale
+//! status write from a partitioned agent could fight the replacement Pods' status.
+//!
+//! Hypothesis: the default margin (`ttl / 3`) may be shorter than the real runtime's
+//! container stop grace period, so a slow stop could still overlap the replacement Pod.
+//! Verify by measuring stop latency of the OCI runtime under load against `ttl / 3` for
+//! the deployed `lease_ttl`; widen the margin via `LeaseRenewer::with_margin` if stops
+//! regularly exceed it.
+//!
 //! shortcut: probes run synchronously inside the agent tick (`NetProbeRunner` blocks for
 //! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
@@ -133,6 +146,29 @@ pub fn decide<R: ContainerRuntime>(
     writes
 }
 
+/// One agent tick's decision, including lease self-fencing.
+///
+/// While `lease.fenced(now_ms)` the fenced plan (stop everything, start nothing) is
+/// applied and no Pod-status writes are returned; `pods` is not consulted, so the
+/// caller can fence without a successful API list. Otherwise this is [`decide`].
+pub fn decide_tick<R: ContainerRuntime>(
+    node: &str,
+    pods: &mut [Pod],
+    rt: &mut R,
+    state: &mut SyncState,
+    runner: &mut impl ProbeRunner,
+    lease: &LeaseRenewer,
+    now_ms: u64,
+) -> Vec<Pod> {
+    if lease.fenced(now_ms) {
+        for (op, e) in apply(rt, fleetr_agent::sync::plan_fenced(&rt.list())) {
+            eprintln!("fleetr agent: {op:?} failed: {e:?}");
+        }
+        return Vec::new();
+    }
+    decide(node, pods, rt, state, runner, now_ms)
+}
+
 struct Servers(Vec<Client>);
 
 impl Servers {
@@ -201,13 +237,28 @@ pub async fn sync_once<R: ContainerRuntime>(
     rt: &mut R,
     state: &mut SyncState,
     runner: &mut impl ProbeRunner,
+    lease: &LeaseRenewer,
     now_ms: u64,
 ) -> Result<(), ClientError> {
+    if lease.fenced(now_ms) {
+        // Fence without the API: a partitioned agent cannot list Pods, and must still
+        // stop its containers. No Pod-status writes while fenced (see module docs).
+        decide_tick(&servers_cfg.node, &mut [], rt, state, runner, lease, now_ms);
+        return Ok(());
+    }
     let servers = Servers(clients.to_vec());
     let (mut pods, _) = servers
         .try_each(|c| async move { c.list::<Pod>(At::Latest).await })
         .await?;
-    for pod in decide(&servers_cfg.node, &mut pods, rt, state, runner, now_ms) {
+    for pod in decide_tick(
+        &servers_cfg.node,
+        &mut pods,
+        rt,
+        state,
+        runner,
+        lease,
+        now_ms,
+    ) {
         // A conflict means the Pod changed since the read; the next pass looks again.
         match servers
             .try_each(|c| {
@@ -245,15 +296,38 @@ pub async fn run<R: ContainerRuntime>(
     let mut runner = NetProbeRunner::default();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut was_fenced = false;
     loop {
         every.tick().await;
         if lease.due(now_ms()) {
+            // Stamp the renewal with the time the attempt began, not when the response
+            // arrived (see fleetr_agent::lease module docs).
+            let started = now_ms();
             match renew(&servers, &cfg).await {
-                Ok(()) => lease.renewed(now_ms()),
+                Ok(()) => lease.renewed(started),
                 Err(e) => eprintln!("fleetr agent: lease renewal failed: {e:?}"),
             }
         }
-        if let Err(e) = sync_once(&cfg, &clients, &mut rt, &mut state, &mut runner, now_ms()).await
+        let now = now_ms();
+        let fenced = lease.fenced(now);
+        if fenced != was_fenced {
+            if fenced {
+                eprintln!("fleetr agent: lease fenced; stopping containers and starting none");
+            } else {
+                eprintln!("fleetr agent: lease renewed; resuming normal sync");
+            }
+            was_fenced = fenced;
+        }
+        if let Err(e) = sync_once(
+            &cfg,
+            &clients,
+            &mut rt,
+            &mut state,
+            &mut runner,
+            &lease,
+            now,
+        )
+        .await
         {
             eprintln!("fleetr agent: sync failed: {e:?}");
         }
@@ -501,5 +575,88 @@ mod tests {
         assert!(rt.list().is_empty());
         // The one allowed restart happened before the Pod gave up.
         assert_eq!(max_restarts, 1);
+    }
+
+    fn tick(
+        pods: &mut [Pod],
+        rt: &mut FakeRuntime,
+        st: &mut SyncState,
+        r: &mut Script,
+        lease: &LeaseRenewer,
+        now: u64,
+    ) -> Vec<Pod> {
+        let writes = decide_tick(NODE, pods, rt, st, r, lease, now);
+        for w in &writes {
+            let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
+            p.unwrap().status = w.status.clone();
+        }
+        writes
+    }
+
+    #[test]
+    fn never_renewed_agent_starts_no_container() {
+        let mut pods = vec![pod("a", Some(NODE))];
+        pods[0].spec.containers[0].readiness = None;
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        // No renewal ever succeeded: fenced from boot, at any time.
+        let lease = LeaseRenewer::new(3_000);
+        for now in [0u64, 1_000, 100_000] {
+            assert!(tick(&mut pods, &mut rt, &mut st, &mut r, &lease, now).is_empty());
+            assert!(
+                rt.list().is_empty(),
+                "started a container at {now} with no lease"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_past_ttl_minus_margin_stops_all_containers_and_starts_none() {
+        let mut pods = vec![pod("a", Some(NODE))];
+        pods[0].spec.containers[0].readiness = None;
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        // ttl 3000, default margin ttl/3 = 1000: fenced from 0 + 3000 - 1000 = 2000.
+        let mut lease = LeaseRenewer::new(3_000);
+        lease.renewed(0);
+        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 0);
+        assert_eq!(
+            rt.list().len(),
+            1,
+            "wanted container runs while the lease is fresh"
+        );
+        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 1_999);
+        assert_eq!(
+            rt.list().len(),
+            1,
+            "still unfenced just before ttl - margin"
+        );
+        // At the deadline every listed container is stopped and no status is written.
+        let w = tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 2_000);
+        assert!(w.is_empty(), "no Pod-status writes while fenced: {w:?}");
+        assert!(
+            rt.list().is_empty(),
+            "fenced agent kept a container running"
+        );
+        // It stays fenced and starts nothing on later ticks.
+        assert!(tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 10_000).is_empty());
+        assert!(rt.list().is_empty());
+        // A later renewal unfences it and the wanted container starts again.
+        lease.renewed(10_000);
+        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 10_000);
+        assert_eq!(
+            rt.list().len(),
+            1,
+            "renewal did not restart the wanted container"
+        );
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
     }
 }
