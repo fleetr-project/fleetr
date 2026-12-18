@@ -1018,7 +1018,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#19888f4cd5198ba111d0aa77436899300c3c96c9"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#0ff3bc182e3a83b08fd9a24c9025bc43c6fb1c9e"
 dependencies = [
  "clap",
  "fleetr-api",
