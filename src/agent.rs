@@ -1,9 +1,9 @@
 //! The node agent: registers its Node, renews its lease, and keeps the containers of the
 //! Pods bound to it running.
 //!
-//! The decisions are the pure functions of [`fleetr_agent`] ([`fleetr_agent::plan`],
-//! [`fleetr_agent::LeaseRenewer`]); this module reads and writes through the API and
-//! drives a [`ContainerRuntime`].
+//! The decisions are the pure functions of [`fleetr_agent`]
+//! ([`fleetr_agent::plan_with_backoff`], [`fleetr_agent::LeaseRenewer`]); this module
+//! reads and writes through the API and drives a [`ContainerRuntime`].
 //!
 //! Lease renewal is a rewrite of the agent's own Node object with `ready = true`, which
 //! gives it a new resourceVersion; the leader's controller treats that as a renewal (see
@@ -575,6 +575,91 @@ mod tests {
         assert!(rt.list().is_empty());
         // The one allowed restart happened before the Pod gave up.
         assert_eq!(max_restarts, 1);
+    }
+
+    /// A runtime whose containers exit immediately after every start, counting starts.
+    #[derive(Default)]
+    struct InstantExitRuntime {
+        inner: FakeRuntime,
+        starts: usize,
+    }
+
+    impl ContainerRuntime for InstantExitRuntime {
+        fn start(
+            &mut self,
+            key: &ContainerKey,
+            spec: &Container,
+        ) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            self.inner.start(key, spec)?;
+            self.starts += 1;
+            self.inner.exit(key, 1);
+            Ok(())
+        }
+
+        fn stop(&mut self, key: &ContainerKey) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            self.inner.stop(key)
+        }
+
+        fn list(&self) -> Vec<fleetr_agent::RunningContainer> {
+            self.inner.list()
+        }
+
+        fn take_output(
+            &mut self,
+            key: &ContainerKey,
+        ) -> Result<Vec<u8>, fleetr_agent::sync::RuntimeError> {
+            self.inner.take_output(key)
+        }
+    }
+
+    #[test]
+    fn an_instantly_exiting_container_restarts_only_after_the_backoff_delay() {
+        // Regression test for fleetr#40: with plain `plan` the container below is
+        // restarted on every 200 ms tick; `plan_with_backoff` with the tracker kept
+        // in `SyncState` across ticks must withhold the restart until the delay
+        // (base 1_000 ms here, capped at 1_000 ms) has elapsed since the exit was
+        // observed, then restart it.
+        let mut p = pod("a", Some(NODE));
+        p.spec.containers[0].readiness = None;
+        let mut pods = vec![p];
+        let mut rt = InstantExitRuntime::default();
+        let mut st = SyncState::new(
+            BackoffConfig {
+                base_ms: 1_000,
+                cap_ms: 1_000,
+                stable_ms: 600_000,
+            },
+            ProbeConfig {
+                max_restarts: 100,
+                ..ProbeConfig::default()
+            },
+        );
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        // (tick time, starts expected after that tick). The first start is at 0 and
+        // exits at once; the exit is observed at 200, so the restart is due at
+        // 1_200. That run also exits at once, is observed at 1_400, and the next
+        // restart is due at 2_400: the tracker survived across all these ticks.
+        for (now, starts) in [
+            (0, 1),
+            (200, 1),
+            (400, 1),
+            (600, 1),
+            (800, 1),
+            (1_000, 1),
+            (1_199, 1),
+            (1_200, 2),
+            (1_400, 2),
+            (2_000, 2),
+            (2_399, 2),
+            (2_400, 3),
+        ] {
+            decide(NODE, &mut pods, &mut rt, &mut st, &mut r, now);
+            assert_eq!(rt.starts, starts, "wrong start count after tick at {now}");
+        }
+        assert_eq!(st.restarts.restart_count(&key()), 2);
     }
 
     fn tick(
