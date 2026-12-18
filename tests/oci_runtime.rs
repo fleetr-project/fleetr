@@ -3,7 +3,7 @@
 
 use fleetr::oci_runtime::OciRuntime;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState};
-use fleetr_api::types::Container;
+use fleetr_api::types::{Container, Resources};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,10 @@ fn run_sandbox() {
         name: "c".into(),
         image: format!("rootfs:{}", rootfs().display()),
         command: vec!["/w".into()],
+        resources: Resources {
+            cpu_millis: 500,
+            memory_bytes: 64 << 20,
+        },
         ..Default::default()
     };
 
@@ -140,6 +144,27 @@ fn run_sandbox() {
         "the agent compares the spec it started"
     );
     assert_eq!(listed[0].state, ContainerState::Running);
+
+    // The container's resources reach its cgroup (fleetr#21). Only assert
+    // where the v2 controller files exist; a host without delegated
+    // memory/cpu controllers degrades to no limit files (RULES.md #9).
+    let group = PathBuf::from(format!("/sys/fs/cgroup/fleetr/{}.c", key.pod));
+    if let Ok(memory_max) = std::fs::read_to_string(group.join("memory.max")) {
+        assert_eq!(memory_max.trim(), (64 << 20).to_string());
+    } else {
+        eprintln!(
+            "note: no memory.max under {}; limit readback skipped",
+            group.display()
+        );
+    }
+    if let Ok(cpu_max) = std::fs::read_to_string(group.join("cpu.max")) {
+        assert_eq!(cpu_max.trim(), "50000 100000");
+    } else {
+        eprintln!(
+            "note: no cpu.max under {}; limit readback skipped",
+            group.display()
+        );
+    }
 
     // Output is returned once: the second call sees only what was written since.
     let mut got = Vec::new();

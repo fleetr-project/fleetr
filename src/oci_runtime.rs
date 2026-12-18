@@ -3,16 +3,16 @@
 //! A container is identified to the runtime as `<pod>.<container>`. The image of a
 //! container is `rootfs:<dir>`: `<dir>` is an unpacked root filesystem used read-only as
 //! the lower layer. The container's `command` is the process to run, `args[0]` being a
-//! path inside the rootfs. Memory and CPU limits are not applied yet.
+//! path inside the rootfs. The container's `resources` become cgroup CPU/memory
+//! limits (0 means unset, i.e. no limit).
 //!
 //! shortcut: images are plain rootfs directories prepared by the operator; unpacking an
 //! OCI layout (fleetr_runtime::oci writes them) and pulling images come with the
-//! registry client in Phase 2. Resource limits from the Container spec are not mapped to
-//! cgroup limits until a workload needs them.
+//! registry client in Phase 2.
 
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
-use fleetr_api::types::Container;
+use fleetr_api::types::{Container, Resources};
 use fleetr_runtime::{Limits, Runtime, Spec, State};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -66,6 +66,18 @@ fn id(key: &ContainerKey) -> String {
     format!("{}.{}", key.pod, key.container)
 }
 
+/// Map the API resources to runtime cgroup limits. Zero means "unset" on
+/// both sides: the scheduler sums 0 as no request, and `Limits` treats 0 as
+/// no limit, so the values pass through unchanged. `pids_max` keeps its
+/// default (no limit); there is no API field for it.
+fn limits_of(resources: Resources) -> Limits {
+    Limits {
+        cpu_millis: resources.cpu_millis,
+        memory_bytes: resources.memory_bytes,
+        ..Limits::default()
+    }
+}
+
 fn other(e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Other(e.to_string())
 }
@@ -109,7 +121,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             rootfs,
             args: spec.command.clone(),
             env: spec.env.clone(),
-            limits: Limits::default(),
+            limits: limits_of(spec.resources),
         };
         self.rt.start(&id(key), &run).map_err(other)?;
         self.specs.insert(key.clone(), spec.clone());
@@ -237,10 +249,12 @@ mod tests {
     struct FakeRuntime {
         containers: BTreeMap<String, State>,
         fail_stops: usize,
+        /// Limits of every successful start, in order.
+        started_limits: Vec<Limits>,
     }
 
     impl InnerRuntime for FakeRuntime {
-        fn start(&mut self, id: &str, _spec: &Spec) -> std::io::Result<()> {
+        fn start(&mut self, id: &str, spec: &Spec) -> std::io::Result<()> {
             if self.containers.contains_key(id) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -248,6 +262,7 @@ mod tests {
                 ));
             }
             self.containers.insert(id.to_string(), State::Running);
+            self.started_limits.push(spec.limits);
             Ok(())
         }
 
@@ -322,6 +337,57 @@ mod tests {
         assert!(rt.list().is_empty());
         rt.start(&key(), &spec()).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
+    }
+
+    #[test]
+    fn resources_map_to_cgroup_limits_with_zero_unset() {
+        assert_eq!(
+            limits_of(Resources {
+                cpu_millis: 500,
+                memory_bytes: 64 << 20,
+            }),
+            Limits {
+                cpu_millis: 500,
+                memory_bytes: 64 << 20,
+                pids_max: 0,
+            }
+        );
+        // 0 is "unset" in the API and "no limit" in Limits: pass through.
+        assert_eq!(limits_of(Resources::default()), Limits::default());
+        // Each field is independent: one set, the other unset.
+        assert_eq!(
+            limits_of(Resources {
+                cpu_millis: 0,
+                memory_bytes: 1 << 20,
+            }),
+            Limits {
+                cpu_millis: 0,
+                memory_bytes: 1 << 20,
+                pids_max: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn start_passes_container_resources_as_limits() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime::default());
+        let limited = Container {
+            resources: Resources {
+                cpu_millis: 250,
+                memory_bytes: 32 << 20,
+            },
+            ..spec()
+        };
+        rt.start(&key(), &limited).unwrap();
+        assert_eq!(
+            rt.rt.started_limits,
+            vec![Limits {
+                cpu_millis: 250,
+                memory_bytes: 32 << 20,
+                pids_max: 0,
+            }],
+            "start must hand the container's resources to the runtime as limits"
+        );
     }
 
     #[test]
