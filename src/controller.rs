@@ -16,7 +16,7 @@
 //! Node's, because a write is a CAS on a single key (see fleetr-sched#4).
 
 use fleetr_api::http::{Client, ClientError};
-use fleetr_api::types::{Deployment, Node, Pod};
+use fleetr_api::types::{Deployment, Node, Pod, Volume, VolumeClaim};
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,16 +32,20 @@ pub enum Step {
 /// What to do now. Reconcile actions win over binds: a bind decided from a snapshot that
 /// reconcile is about to change would be stale, so binds wait for the next pass.
 pub fn plan_pass(s: &State) -> Vec<Step> {
-    let actions = reconcile(s);
-    if !actions.is_empty() {
-        return actions
-            .into_iter()
-            .map(|a| match a {
-                Action::MarkNodeNotReady { node } => Step::MarkNodeNotReady(node),
-                Action::DeletePod { name } => Step::DeletePod(name),
-                Action::CreatePod(p) => Step::CreatePod(p),
-            })
-            .collect();
+    // shortcut: UpdateDeploymentStatus is dropped until fleetr#28 wires it to a
+    // write; it must not block binds, or a Deployment whose status counts differ
+    // would starve scheduling on every pass.
+    let steps: Vec<Step> = reconcile(s)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::MarkNodeNotReady { node } => Some(Step::MarkNodeNotReady(node)),
+            Action::DeletePod { name } => Some(Step::DeletePod(name)),
+            Action::CreatePod(p) => Some(Step::CreatePod(p)),
+            Action::UpdateDeploymentStatus { .. } => None,
+        })
+        .collect();
+    if !steps.is_empty() {
+        return steps;
     }
     fleetr_sched::schedule(&s.nodes, &s.pods)
         .into_iter()
@@ -111,11 +115,15 @@ pub async fn run_pass(
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
     let (pods, _) = client.list::<Pod>(At::Latest).await?;
     let (nodes, _) = client.list::<Node>(At::Latest).await?;
+    let (volumes, _) = client.list::<Volume>(At::Latest).await?;
+    let (volume_claims, _) = client.list::<VolumeClaim>(At::Latest).await?;
     tracker.observe(&nodes, now_ms, own);
     let state = State {
         deployments,
         pods,
         nodes,
+        volumes,
+        volume_claims,
         leases: tracker.leases(),
         now_ms,
         lease_ttl_ms,
@@ -217,6 +225,9 @@ mod tests {
             deployments: vec![deployment(2)],
             pods,
             nodes,
+            volumes: vec![],
+            volume_claims: vec![],
+
             leases: leases.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             now_ms: now,
             lease_ttl_ms: 3000,
@@ -256,6 +267,49 @@ mod tests {
         assert_eq!(steps[0], Step::MarkNodeNotReady("n1".into()));
         let fresh = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 2999));
         assert!(!fresh.contains(&Step::MarkNodeNotReady("n1".into())));
+    }
+
+    #[test]
+    fn depends_on_volume_gates_pod_creation_on_a_live_chain() {
+        use fleetr_api::types::{AccessMode, Condition, DependsOn, Kind, VolumeSpec};
+        let volume = |chain: &[&str]| Volume {
+            metadata: fleetr_api::types::ObjectMeta {
+                name: "data".into(),
+                ..Default::default()
+            },
+            spec: VolumeSpec {
+                size_bytes: 1 << 20,
+                replicas: chain.len() as u64,
+                access_mode: AccessMode::ReadWriteOnce,
+                nodes: Some(chain.iter().map(|n| n.to_string()).collect()),
+            },
+        };
+        let gated = |volumes: Vec<Volume>, nodes: Vec<Node>, leases: &[(&str, u64)]| {
+            let mut s = state(nodes, vec![], leases, 10);
+            s.deployments[0].metadata.depends_on.push(DependsOn {
+                kind: Kind::Volume,
+                name: "data".into(),
+                condition: Condition::Ready,
+            });
+            s.volumes = volumes;
+            plan_pass(&s)
+        };
+        // Fully live chain: the Deployment's Pods are created.
+        let steps = gated(vec![volume(&["n1"])], vec![node("n1", 5)], &[("n1", 0)]);
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|s| matches!(s, Step::CreatePod(_))));
+        // No Volume at all (the pre-fleetr#41 wiring): blocked.
+        assert!(gated(vec![], vec![node("n1", 5)], &[("n1", 0)]).is_empty());
+        // A chain node with no fresh lease is dead: blocked.
+        let steps = gated(
+            vec![volume(&["n1", "n2"])],
+            vec![node("n1", 5), node("n2", 5)],
+            &[("n1", 0)],
+        );
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::CreatePod(_))),
+            "dead chain node must block Pod creation: {steps:?}"
+        );
     }
 
     #[test]
