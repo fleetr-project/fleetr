@@ -121,3 +121,93 @@ async fn dev_cluster_still_converges_with_message_faults() {
     );
     assert_eq!(s.delivered, s.sent - s.dropped + s.duplicated, "{s:?}");
 }
+
+/// fleetr#73: the audit actor on the live path is the certificate identity. There
+/// is no self-declared actor: `--as` does not parse and a config-context `actor`
+/// key is an error, and a live `ctl apply` records `admin` (the identity whose
+/// certificate the client presented), matching the documented behavior.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
+    use clap::Parser as _;
+    assert!(
+        fleetr_ctl::Cli::try_parse_from(["ctl", "--as", "alice", "get", "pod"]).is_err(),
+        "--as must not parse"
+    );
+    let stale = "[contexts.lab]\nserver = \"127.0.0.1:1=n1\"\nactor = \"labuser\"\n";
+    assert!(
+        fleetr_ctl::config::resolve(
+            &fleetr_ctl::config::Flags::default(),
+            &BTreeMap::new(),
+            Some(stale),
+        )
+        .is_err(),
+        "a config-context actor must be an error, not silently ignored"
+    );
+
+    let dir = std::env::temp_dir().join(format!("fleetr-dev-it-actor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cluster: Dev = dev::start(DevConfig {
+        dir: dir.clone(),
+        port: 0,
+        seed: 0,
+        faults: false,
+        tick: Duration::from_millis(20),
+    })
+    .await
+    .unwrap();
+    eventually("a leader", Duration::from_secs(30), || async {
+        cluster.leader()
+    })
+    .await;
+    let ca = creds::read_ca(&dir).unwrap();
+    let admin = creds::read_leaf(&dir, ADMIN).unwrap();
+    let tls = fleetr::server::Tls::new(&ca, &admin).unwrap().client;
+    let clients: Vec<Client> = cluster
+        .api_addrs()
+        .iter()
+        .map(|(id, addr)| Client::new(*addr, &node_identity(*id), tls.clone()).unwrap())
+        .collect();
+
+    // Apply through the real ctl dispatch over the network, with the resolved
+    // settings applied the way the binary does it.
+    let settings = fleetr_ctl::config::resolve(
+        &fleetr_ctl::config::Flags::default(),
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(settings.identity, ADMIN);
+    let handle = tokio::runtime::Handle::current();
+    let manifest = r#"{"kind":"Deployment","metadata":{"name":"web"},
+      "spec":{"replicas":1,"selector":{"app":"web"},
+      "template":{"labels":{"app":"web"},"spec":{"containers":[{"name":"app","image":"rootfs:/img"}]}}}}"#
+        .to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut client = fleetr::ctl::NetClient::new(handle, clients);
+        let mut cli =
+            fleetr_ctl::Cli::try_parse_from(["ctl", "apply", "-f", "m", "--reason", "actor test"])
+                .unwrap();
+        settings.apply_to(&mut cli);
+        let mut read = |_: &str| Ok(manifest.clone());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut idle = || fleetr_ctl::Flow::Stop;
+        fleetr::ctl::dispatch(cli, &mut client, &mut read, &mut buf, &mut idle).unwrap();
+        let audit = fleetr_ctl::Cli::try_parse_from(["ctl", "audit"]).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        fleetr::ctl::dispatch(audit, &mut client, &mut read, &mut buf, &mut idle).unwrap();
+        String::from_utf8(buf).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.lines()
+            .any(|l| l.contains("deployment/web") && l.contains(ADMIN) && l.contains("actor test")),
+        "audit output must record the certificate identity: {out}"
+    );
+    assert!(
+        !out.contains("alice") && !out.contains("labuser") && !out.contains("anonymous"),
+        "no self-declared or default actor on the live path: {out}"
+    );
+    drop(cluster);
+    let _ = std::fs::remove_dir_all(&dir);
+}

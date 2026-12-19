@@ -170,7 +170,6 @@ fn ctl_settings(
         server: a.servers.clone(),
         creds: a.creds.as_ref().map(|p| p.display().to_string()),
         identity: a.identity.clone(),
-        actor: a.cli.actor.clone(),
         context: a.cli.context.clone(),
     };
     fleetr_ctl::config::resolve(&flags, env, config)
@@ -508,7 +507,6 @@ current-context = "lab"
 server = ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]
 creds = "lab-creds"
 identity = "lab-id"
-actor = "labuser"
 
 [contexts.prod]
 server = "127.0.0.1:8001=node-9"
@@ -563,7 +561,6 @@ creds = "prod-creds"
         assert_eq!(s.server, ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]);
         assert_eq!(s.creds.as_deref(), Some("lab-creds"));
         assert_eq!(s.identity, "lab-id");
-        assert_eq!(s.actor, "labuser");
         assert_eq!(s.context.as_deref(), Some("lab"));
     }
 
@@ -573,9 +570,8 @@ creds = "prod-creds"
         let s = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap();
         assert_eq!(s.server, ["127.0.0.1:8001=node-9"]);
         assert_eq!(s.creds.as_deref(), Some("prod-creds"));
-        // prod sets no identity or actor: the built-in defaults apply.
+        // prod sets no identity: the built-in default applies.
         assert_eq!(s.identity, "admin");
-        assert_eq!(s.actor, "anonymous");
         assert_eq!(s.context.as_deref(), Some("prod"));
     }
 
@@ -596,16 +592,18 @@ creds = "prod-creds"
             ("FLEETR_IDENTITY", "env-id"),
         ]);
         let s = ctl_settings(&a, &e, Some(CFG)).unwrap();
-        // Flags win for server and creds, env for identity, config for actor:
-        // precedence is per field, not all-or-nothing.
+        // Flags win for server and creds, env for identity: precedence is per
+        // field, not all-or-nothing.
         assert_eq!(s.server, ["127.0.0.1:9001=node-7"]);
         assert_eq!(s.creds.as_deref(), Some("flag-creds"));
         assert_eq!(s.identity, "env-id");
-        assert_eq!(s.actor, "labuser");
     }
 
     #[test]
-    fn ctl_context_actor_reaches_the_audit_entry() {
+    fn ctl_context_identity_reaches_the_audit_entry() {
+        // The audit actor is the certificate identity (fleetr#73): the context's
+        // identity, applied to the CLI, is what the in-process audit entry records,
+        // matching what the live server stamps from the mTLS certificate.
         let mut a = parse_ctl(&["ctl", "apply", "-f", "m"]);
         let s = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap();
         s.apply_to(&mut a.cli);
@@ -619,7 +617,7 @@ creds = "prod-creds"
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))
         })
         .unwrap();
-        assert!(out.contains("labuser"), "audit output: {out}");
+        assert!(out.contains("lab-id"), "audit output: {out}");
     }
 
     #[test]
