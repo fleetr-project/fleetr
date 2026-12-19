@@ -23,7 +23,12 @@ use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One write the leader should make.
+// `CreatePod` carries a whole `Pod`, which grew past clippy's size threshold
+// when `PodStatus` gained `container_statuses`. Steps are transient values
+// consumed by the caller after each pass, so boxing the Pod would churn
+// every caller for no measured benefit (same call as fleetr-ctrl's `Action`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     MarkNodeNotReady(String),
     DeletePod(String),
@@ -105,6 +110,20 @@ pub struct PassReport {
     pub lost_races: usize,
 }
 
+/// Deployment name -> the revision at which that incarnation was created, for
+/// Pod garbage collection (fleetr-ctrl rule 6). This is `create_revision`, not
+/// `resource_version`: every status write bumps the latter, so using it would
+/// make a Deployment's own current Pods look like a previous incarnation's.
+/// A Deployment whose create revision is unknown (0, not read from the store)
+/// is left out, so its Pods are never judged stale.
+fn created_revs(deployments: &[Deployment]) -> BTreeMap<String, u64> {
+    deployments
+        .iter()
+        .filter(|d| d.metadata.create_revision != 0)
+        .map(|d| (d.metadata.name.clone(), d.metadata.create_revision))
+        .collect()
+}
+
 /// Read the cluster, decide, and write. Fails only when the reads fail.
 pub async fn run_pass(
     client: &Client,
@@ -121,6 +140,7 @@ pub async fn run_pass(
     let (volume_claims, _) = client.list::<VolumeClaim>(At::Latest).await?;
     tracker.observe(&nodes, now_ms, own);
     let state = State {
+        created_revs: created_revs(&deployments),
         deployments,
         pods,
         nodes,
@@ -148,6 +168,9 @@ pub async fn run_pass(
                 })
             }
             Step::DeletePod(name) => {
+                // A Pod already gone (deleted since the list, or its revision
+                // moved) is an Api error below, counted as a lost race and
+                // retried next pass, not a failure of the pass.
                 let rv = state
                     .pods
                     .iter()
@@ -227,6 +250,7 @@ mod tests {
             metadata: fleetr_api::types::ObjectMeta {
                 name: "web".into(),
                 resource_version: 1,
+                create_revision: 1,
                 ..Default::default()
             },
             spec: DeploymentSpec {
@@ -250,13 +274,14 @@ mod tests {
     }
 
     fn state(nodes: Vec<Node>, pods: Vec<Pod>, leases: &[(&str, u64)], now: u64) -> State {
+        let deployments = vec![deployment(2)];
         State {
-            deployments: vec![deployment(2)],
+            created_revs: created_revs(&deployments),
+            deployments,
             pods,
             nodes,
             volumes: vec![],
             volume_claims: vec![],
-
             leases: leases.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             now_ms: now,
             lease_ttl_ms: 3000,
@@ -288,6 +313,90 @@ mod tests {
         assert!(steps
             .iter()
             .all(|s| matches!(s, Step::Bind { node, .. } if node == "n1")));
+    }
+
+    /// The Deployment's two Pods as a pass creates them (owner recorded), then
+    /// Running on n1.
+    fn owned_pods() -> Vec<Pod> {
+        plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10))
+            .into_iter()
+            .map(|s| match s {
+                Step::CreatePod(mut p) => {
+                    assert!(p.metadata.owner.is_some(), "created Pod records its owner");
+                    p.metadata.resource_version = 7;
+                    p.spec.node_name = Some("n1".into());
+                    p.status.phase = fleetr_api::types::PodPhase::Running;
+                    p.status.ready = true;
+                    p
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pods_of_a_deleted_deployment_are_garbage_collected() {
+        let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
+        s.deployments.clear();
+        s.created_revs.clear();
+        assert_eq!(
+            plan_pass(&s),
+            vec![
+                Step::DeletePod("web-0".into()),
+                Step::DeletePod("web-1".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn pods_of_a_previous_incarnation_are_replaced_not_adopted() {
+        // `web` was deleted and recreated at revision 20, then written since
+        // (resourceVersion 25). The running Pods belong to the incarnation
+        // that was at revision 1 when they were created.
+        let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
+        s.deployments[0].metadata.resource_version = 25;
+        s.deployments[0].metadata.create_revision = 20;
+        s.created_revs = created_revs(&s.deployments);
+        let steps = plan_pass(&s);
+        let deleted: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::DeletePod(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, ["web-0", "web-1"]);
+        let created: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::CreatePod(p) => Some(p.metadata.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            created,
+            ["web-2", "web-3"],
+            "old Pods do not count as replicas"
+        );
+
+        // Pods created by the current incarnation at revision 20 stay current
+        // after the Deployment's resourceVersion moves to 25: created_revs
+        // must carry the create revision, not the resourceVersion, or these
+        // would be collected too.
+        let mut current = owned_pods();
+        for p in &mut current {
+            p.metadata.owner.as_mut().unwrap().incarnation = 20;
+        }
+        let mut s = state(vec![node("n1", 5)], current, &[("n1", 0)], 10);
+        s.deployments[0].metadata.resource_version = 25;
+        s.deployments[0].metadata.create_revision = 20;
+        s.created_revs = created_revs(&s.deployments);
+        assert!(
+            !plan_pass(&s)
+                .iter()
+                .any(|s| matches!(s, Step::DeletePod(_))),
+            "current incarnation's Pods must not be collected"
+        );
     }
 
     #[test]
@@ -426,6 +535,114 @@ mod tests {
             tracker.leases()["n1"],
             1_000,
             "a bind must not renew the Node lease"
+        );
+    }
+
+    /// End to end through the API: deleting a Deployment garbage-collects its
+    /// Pods on the next pass, and deleting + recreating it under the same name
+    /// (no pass in between) deletes the previous incarnation's Pods and
+    /// creates fresh ones instead of adopting them. This only works if
+    /// `run_pass` fills `created_revs` from the Deployment's createRevision
+    /// as read back from the store.
+    #[test]
+    fn run_pass_collects_orphan_and_previous_incarnation_pods() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::{At, Server};
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut api = Api::new();
+        let created = api
+            .create(node("n1", 0), Audit::new("admin", None))
+            .unwrap();
+        let mut ready = created;
+        ready.status.ready = true;
+        api.update_status(ready, Audit::new("admin", None)).unwrap();
+        api.create(deployment(2), Audit::new("admin", None))
+            .unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+        let client = Client::new(addr, "node-1", client_tls).unwrap();
+
+        let mut tracker = LeaseTracker::default();
+        let mut own = BTreeSet::new();
+        let mut pass = |now_ms: u64| {
+            rt.block_on(run_pass(&client, &mut tracker, &mut own, now_ms, 3_000))
+                .unwrap()
+        };
+        let pod_names = |client: &Client| {
+            let (mut pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
+            pods.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+            pods
+        };
+
+        // The Deployment's Pods are created with the owner recorded.
+        assert_eq!(pass(1_000).written, 2);
+        let pods = pod_names(&client);
+        assert_eq!(pods.len(), 2);
+        assert!(pods.iter().all(|p| p.metadata.owner.is_some()));
+
+        // Deleting the Deployment orphans them: the next pass deletes both.
+        rt.block_on(client.delete::<Deployment>("web", None, Some("test")))
+            .unwrap();
+        assert_eq!(pass(1_100).written, 2);
+        assert!(pod_names(&client).is_empty(), "orphan Pods are collected");
+
+        // Recreate, let the controller make Pods, then delete + recreate
+        // again with no pass in between: the Pods now belong to a previous
+        // incarnation of the same name.
+        rt.block_on(client.create(&deployment(2), Some("test")))
+            .unwrap();
+        assert_eq!(pass(1_200).written, 2);
+        let old = pod_names(&client);
+        assert_eq!(old.len(), 2);
+        rt.block_on(client.delete::<Deployment>("web", None, Some("test")))
+            .unwrap();
+        rt.block_on(client.create(&deployment(2), Some("test")))
+            .unwrap();
+        let current = rt
+            .block_on(client.get::<Deployment>("web", At::Latest))
+            .unwrap();
+        assert!(
+            current.metadata.create_revision > old[0].metadata.owner.as_ref().unwrap().incarnation,
+            "recreated Deployment has a newer createRevision: {current:?} vs {old:?}"
+        );
+
+        // One pass deletes the stale Pods and creates their replacements.
+        assert_eq!(pass(1_300).written, 4);
+        let pods = pod_names(&client);
+        let names: Vec<&str> = pods.iter().map(|p| p.metadata.name.as_str()).collect();
+        assert_eq!(names, ["web-2", "web-3"]);
+        assert!(pods.iter().all(|p| {
+            p.metadata.owner.as_ref().unwrap().incarnation == current.metadata.resource_version
+        }));
+
+        // The replacements are the current incarnation's: the next pass binds
+        // them instead of collecting them.
+        assert_eq!(pass(1_400).written, 2);
+        let pods = pod_names(&client);
+        assert_eq!(pods.len(), 2);
+        assert!(
+            pods.iter()
+                .all(|p| p.spec.node_name.as_deref() == Some("n1")),
+            "replacement Pods are bound, not collected: {pods:?}"
         );
     }
 

@@ -111,6 +111,7 @@ pub fn decide<R: ContainerRuntime>(
             pod.status = PodStatus {
                 phase: PodPhase::Failed,
                 ready: false,
+                container_statuses: Vec::new(),
             };
             writes.push(pod.clone());
         }
@@ -467,7 +468,8 @@ mod tests {
             w[0].status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                container_statuses: Vec::new(),
             }
         );
         // It passes: ready.
@@ -476,7 +478,8 @@ mod tests {
             w[0].status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: true
+                ready: true,
+                container_statuses: Vec::new(),
             }
         );
         // Unchanged status is not written again; Pods of other nodes are never touched.
@@ -490,7 +493,8 @@ mod tests {
             w[0].status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: false
+                ready: false,
+                container_statuses: Vec::new(),
             }
         );
         assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 1_500).is_empty());
@@ -503,7 +507,8 @@ mod tests {
             w[0].status,
             PodStatus {
                 phase: PodPhase::Failed,
-                ready: false
+                ready: false,
+                container_statuses: Vec::new(),
             }
         );
         assert!(rt.list().is_empty(), "Failed Pod's containers are stopped");
@@ -975,7 +980,8 @@ mod tests {
             stored.status,
             PodStatus {
                 phase: PodPhase::Running,
-                ready: true
+                ready: true,
+                container_statuses: Vec::new(),
             },
             "agent Pod status must land through the status route"
         );
