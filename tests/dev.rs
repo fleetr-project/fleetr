@@ -192,10 +192,19 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         let mut buf: Vec<u8> = Vec::new();
         let mut idle = || fleetr_ctl::Flow::Stop;
         fleetr::ctl::dispatch(cli, &mut client, &mut read, &mut buf, &mut idle).unwrap();
-        let audit = fleetr_ctl::Cli::try_parse_from(["ctl", "audit"]).unwrap();
-        let mut buf: Vec<u8> = Vec::new();
-        fleetr::ctl::dispatch(audit, &mut client, &mut read, &mut buf, &mut idle).unwrap();
-        String::from_utf8(buf).unwrap()
+        // Audit reads use the local replica store, which may lag the leader, so
+        // poll until the apply's entry has replicated to the serving node.
+        let start = Instant::now();
+        loop {
+            let audit = fleetr_ctl::Cli::try_parse_from(["ctl", "audit"]).unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            fleetr::ctl::dispatch(audit, &mut client, &mut read, &mut buf, &mut idle).unwrap();
+            let out = String::from_utf8(buf).unwrap();
+            if out.contains("deployment/web") || start.elapsed() >= Duration::from_secs(30) {
+                break out;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     })
     .await
     .unwrap();
