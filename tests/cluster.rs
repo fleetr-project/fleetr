@@ -16,6 +16,15 @@ use tokio::task::JoinHandle;
 
 const IDS: [u64; 3] = [1, 2, 3];
 
+/// The production lease TTL (`NodeConfig::new`, the agent's default), not a
+/// tighter test-only value: at 1 s an agent starved of CPU for one TTL --
+/// routine when other runners compile on this machine -- legitimately
+/// misses its renewal, the controller marks the Node not ready and
+/// replaces its Pods, and the failover test fails for a timing margin the
+/// deployed system does not have (fleetr#66). Election and agent ticks
+/// stay fast; only the lease margin matches production.
+const LEASE_TTL: Duration = Duration::from_secs(3);
+
 struct Cluster {
     dir: PathBuf,
     tls: BTreeMap<u64, Tls>,
@@ -75,7 +84,7 @@ impl Cluster {
         cfg.tick = Duration::from_millis(20);
         cfg.election_ticks = 15;
         cfg.heartbeat_ticks = 2;
-        cfg.lease_ttl = Duration::from_secs(1);
+        cfg.lease_ttl = LEASE_TTL;
         cfg
     }
 
@@ -106,7 +115,7 @@ impl Cluster {
                 memory_bytes: 1 << 32,
             },
             tick: Duration::from_millis(100),
-            lease_ttl: Duration::from_secs(1),
+            lease_ttl: LEASE_TTL,
         };
         tokio::spawn(agent::run(
             cfg,
