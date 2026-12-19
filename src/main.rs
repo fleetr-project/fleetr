@@ -128,18 +128,58 @@ struct DevArgs {
 #[derive(Args)]
 struct CtlArgs {
     /// Directory made by `fleetr pki init`; must hold ca.der and <identity>.leaf.
-    /// Required for every command except the offline `validate` and `render`.
+    /// Falls back to FLEETR_CREDS, then the selected config context. Required for
+    /// every command except the offline `validate` and `render`.
     #[arg(long)]
     creds: Option<PathBuf>,
-    /// Certificate identity used to talk to the servers.
-    #[arg(long, default_value = "admin")]
-    identity: String,
+    /// Certificate identity used to talk to the servers. Falls back to
+    /// FLEETR_IDENTITY, then the selected config context, then `admin`.
+    #[arg(long)]
+    identity: Option<String>,
     /// API server as ADDR=IDENTITY (for example 127.0.0.1:7000=node-1). Repeatable; tried
-    /// in order. Required for every command except the offline `validate` and `render`.
-    #[arg(long = "server", value_parser = parse_server)]
-    servers: Vec<(SocketAddr, String)>,
+    /// in order. Falls back to FLEETR_SERVER (comma-separated), then the selected
+    /// config context. Required for every command except the offline `validate`
+    /// and `render`.
+    #[arg(long = "server")]
+    servers: Vec<String>,
     #[command(flatten)]
     cli: fleetr_ctl::Cli,
+}
+
+/// Resolve the effective ctl connection settings from the flags, the environment
+/// and the config text (`None` when there is no config file). Pure: the caller
+/// supplies the real environment and file contents.
+fn ctl_settings(
+    a: &CtlArgs,
+    env: &BTreeMap<String, String>,
+    config: Option<&str>,
+) -> Result<fleetr_ctl::config::Settings, fleetr_ctl::config::ConfigError> {
+    let flags = fleetr_ctl::config::Flags {
+        server: a.servers.clone(),
+        creds: a.creds.as_ref().map(|p| p.display().to_string()),
+        identity: a.identity.clone(),
+        actor: a.cli.actor.clone(),
+        context: a.cli.context.clone(),
+    };
+    fleetr_ctl::config::resolve(&flags, env, config)
+}
+
+/// Read the config file `config_path` selects. A missing file at the default
+/// path is fine (`Ok(None)`); a missing file at an explicit `--config` /
+/// `FLEETR_CONFIG` path, or any other read error, is reported.
+fn load_config(
+    flag: Option<&str>,
+    env: &BTreeMap<String, String>,
+    read: impl Fn(&std::path::Path) -> std::io::Result<String>,
+) -> Result<Option<String>, String> {
+    let Some((path, explicit)) = fleetr_ctl::config::config_path(flag, env) else {
+        return Ok(None);
+    };
+    match read(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => Ok(None),
+        Err(e) => Err(format!("config {}: {e}", path.display())),
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Copy)]
@@ -277,7 +317,7 @@ async fn main() {
                 }
             }
         }
-        Command::Ctl(a) => {
+        Command::Ctl(mut a) => {
             // Offline commands (`validate`, `render`) need no cluster: run them before
             // any credential lookup, config resolution or connection, ignoring any
             // --creds/--server that was passed. The KCL evaluator is stack-hungry, so
@@ -298,20 +338,33 @@ async fn main() {
                 }
                 return;
             }
-            let Some(creds_dir) = &a.creds else {
-                fail("--creds is required for this command (only validate and render run offline)");
-            };
-            if a.servers.is_empty() {
+            let env: BTreeMap<String, String> = std::env::vars().collect();
+            let config = load_config(a.cli.config.as_deref(), &env, |p| {
+                std::fs::read_to_string(p)
+            })
+            .unwrap_or_else(|e| fail(e));
+            let settings = ctl_settings(&a, &env, config.as_deref()).unwrap_or_else(|e| fail(e));
+            if settings.server.is_empty() {
                 fail(
-                    "--server is required for this command (only validate and render run offline)",
+                    "no server configured: pass --server ADDR=IDENTITY, set FLEETR_SERVER, \
+                     or add a context to the config file (only validate and render run offline)",
                 );
             }
-            let ca = creds::read_ca(creds_dir).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
-            let leaf = creds::read_leaf(creds_dir, &a.identity)
-                .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.identity)));
+            let creds_dir = settings.creds.clone().unwrap_or_else(|| {
+                fail(
+                    "no credentials directory configured: pass --creds DIR, set \
+                     FLEETR_CREDS, or add creds to the config context \
+                     (only validate and render run offline)",
+                )
+            });
+            settings.apply_to(&mut a.cli);
+            let creds_dir = PathBuf::from(creds_dir);
+            let ca = creds::read_ca(&creds_dir).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
+            let leaf = creds::read_leaf(&creds_dir, &settings.identity)
+                .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", settings.identity)));
             let tls = server::Tls::new(&ca, &leaf).unwrap_or_else(|e| fail(e));
-            let servers = a
-                .servers
+            let servers = settings
+                .servers()
                 .iter()
                 .map(|(addr, name)| {
                     fleetr_api::http::Client::new(*addr, name, tls.client.clone())
@@ -418,5 +471,163 @@ mod tests {
     #[test]
     fn cli_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    fn parse_ctl(args: &[&str]) -> CtlArgs {
+        let cli = Cli::try_parse_from(std::iter::once("fleetr").chain(args.iter().copied()))
+            .unwrap_or_else(|e| panic!("ctl args {args:?} did not parse: {e}"));
+        let Command::Ctl(a) = cli.command else {
+            panic!("not ctl")
+        };
+        a
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    const CFG: &str = r#"
+current-context = "lab"
+
+[contexts.lab]
+server = ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]
+creds = "lab-creds"
+identity = "lab-id"
+actor = "labuser"
+
+[contexts.prod]
+server = "127.0.0.1:8001=node-9"
+creds = "prod-creds"
+"#;
+
+    #[test]
+    fn ctl_settings_from_env_only() {
+        let a = parse_ctl(&["ctl", "get", "pod"]);
+        let e = env(&[
+            (
+                "FLEETR_SERVER",
+                "127.0.0.1:7001=node-1,127.0.0.1:7002=node-2",
+            ),
+            ("FLEETR_CREDS", "env-creds"),
+            ("FLEETR_IDENTITY", "env-id"),
+        ]);
+        let s = ctl_settings(&a, &e, None).unwrap();
+        assert_eq!(s.server, ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]);
+        assert_eq!(s.creds.as_deref(), Some("env-creds"));
+        assert_eq!(s.identity, "env-id");
+        assert_eq!(
+            s.servers(),
+            [
+                ("127.0.0.1:7001".parse().unwrap(), "node-1".to_string()),
+                ("127.0.0.1:7002".parse().unwrap(), "node-2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn ctl_settings_from_config_file_only() {
+        let a = parse_ctl(&["ctl", "get", "pod"]);
+        let s = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap();
+        assert_eq!(s.server, ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]);
+        assert_eq!(s.creds.as_deref(), Some("lab-creds"));
+        assert_eq!(s.identity, "lab-id");
+        assert_eq!(s.actor, "labuser");
+        assert_eq!(s.context.as_deref(), Some("lab"));
+    }
+
+    #[test]
+    fn ctl_settings_from_named_context() {
+        let a = parse_ctl(&["ctl", "--context", "prod", "get", "pod"]);
+        let s = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap();
+        assert_eq!(s.server, ["127.0.0.1:8001=node-9"]);
+        assert_eq!(s.creds.as_deref(), Some("prod-creds"));
+        // prod sets no identity or actor: the built-in defaults apply.
+        assert_eq!(s.identity, "admin");
+        assert_eq!(s.actor, "anonymous");
+        assert_eq!(s.context.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn ctl_flags_override_per_field() {
+        let a = parse_ctl(&[
+            "ctl",
+            "--server",
+            "127.0.0.1:9001=node-7",
+            "--creds",
+            "flag-creds",
+            "get",
+            "pod",
+        ]);
+        let e = env(&[
+            ("FLEETR_SERVER", "127.0.0.1:7001=node-1"),
+            ("FLEETR_CREDS", "env-creds"),
+            ("FLEETR_IDENTITY", "env-id"),
+        ]);
+        let s = ctl_settings(&a, &e, Some(CFG)).unwrap();
+        // Flags win for server and creds, env for identity, config for actor:
+        // precedence is per field, not all-or-nothing.
+        assert_eq!(s.server, ["127.0.0.1:9001=node-7"]);
+        assert_eq!(s.creds.as_deref(), Some("flag-creds"));
+        assert_eq!(s.identity, "env-id");
+        assert_eq!(s.actor, "labuser");
+    }
+
+    #[test]
+    fn ctl_context_actor_reaches_the_audit_entry() {
+        let mut a = parse_ctl(&["ctl", "apply", "-f", "m"]);
+        let s = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap();
+        s.apply_to(&mut a.cli);
+        let manifest = r#"{"kind":"Deployment","metadata":{"name":"web"},
+          "spec":{"replicas":1,"selector":{"app":"web"},
+          "template":{"labels":{"app":"web"},"spec":{"containers":[{"name":"app","image":"rootfs:/img"}]}}}}"#;
+        let mut client = fleetr_ctl::InProcess::default();
+        fleetr_ctl::run(a.cli, &mut client, &mut |_| Ok(manifest.to_string())).unwrap();
+        let audit = parse_ctl(&["ctl", "audit"]);
+        let out = fleetr_ctl::run(audit.cli, &mut client, &mut |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))
+        })
+        .unwrap();
+        assert!(out.contains("labuser"), "audit output: {out}");
+    }
+
+    #[test]
+    fn ctl_bad_settings_are_errors() {
+        let a = parse_ctl(&["ctl", "get", "pod"]);
+        // Malformed config and unknown key.
+        assert!(ctl_settings(&a, &env(&[]), Some("current-context = [")).is_err());
+        assert!(ctl_settings(&a, &env(&[]), Some("[contexts.lab]\nbogus = 1\n")).is_err());
+        // Unknown context.
+        let a = parse_ctl(&["ctl", "--context", "nope", "get", "pod"]);
+        let e = ctl_settings(&a, &env(&[]), Some(CFG)).unwrap_err();
+        assert!(e.to_string().contains("nope"), "{e}");
+        // Bad ADDR=IDENTITY from flag and from env.
+        let a = parse_ctl(&["ctl", "--server", "127.0.0.1:7001", "get", "pod"]);
+        assert!(ctl_settings(&a, &env(&[]), None).is_err());
+        let a = parse_ctl(&["ctl", "get", "pod"]);
+        let e = env(&[("FLEETR_SERVER", "not-an-addr=node-1")]);
+        assert!(ctl_settings(&a, &e, None).is_err());
+    }
+
+    #[test]
+    fn load_config_missing_default_is_fine_missing_explicit_is_error() {
+        let not_found =
+            |_: &std::path::Path| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        let e = env(&[("HOME", "/nonexistent-home")]);
+        assert_eq!(load_config(None, &e, not_found).unwrap(), None);
+        let err = load_config(Some("/nonexistent/config.toml"), &e, not_found).unwrap_err();
+        assert!(err.contains("/nonexistent/config.toml"), "{err}");
+        let e = env(&[("FLEETR_CONFIG", "/nonexistent/env.toml")]);
+        assert!(load_config(None, &e, not_found).is_err());
+        // A present default file is read.
+        let e = env(&[("HOME", "/home/someone")]);
+        let text = load_config(None, &e, |p| {
+            assert!(p.ends_with(".config/fleetr/config.toml"), "{p:?}");
+            Ok("current-context = \"lab\"\n".to_string())
+        })
+        .unwrap();
+        assert_eq!(text.as_deref(), Some("current-context = \"lab\"\n"));
     }
 }
