@@ -47,11 +47,13 @@ the in-memory `--runtime fake` (the default).
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
 
 Talk to the cluster with `fleetr ctl` (identity `admin` unless `--identity` says otherwise;
-add `pki init --identity admin`):
+add `pki init --identity admin`). The audit actor of a write is that certificate
+identity, stamped by the server from the mTLS client certificate; there is no
+self-declared actor flag or config setting:
 
 ```bash
 fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 --server 127.0.0.1:7002=node-2 \
-  --as me apply -f web.json --reason "first deploy"
+  apply -f web.json --reason "first deploy"
 fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 get pod
 ```
 

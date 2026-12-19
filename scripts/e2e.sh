@@ -79,7 +79,7 @@ ctl() {
   local ids=(1 2 3) args=()
   if [ "${CTL_SERVERS:-}" ]; then read -ra ids <<<"$CTL_SERVERS"; fi
   for i in "${ids[@]}"; do args+=(--server "$(api "$i")=node-$i"); done
-  "$BIN" ctl --creds "$CREDS" --as e2e "${args[@]}" "$@"
+  "$BIN" ctl --creds "$CREDS" "${args[@]}" "$@"
 }
 
 # The node whose log says it leads now: the last of its became-leader / lost-leadership lines.
