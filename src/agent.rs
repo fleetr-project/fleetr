@@ -907,4 +907,87 @@ mod tests {
         rt.block_on(renew(&servers, &cfg)).unwrap();
         assert!(get("agent-a").status.ready, "fresh Node must end ready");
     }
+
+    /// Pod status against a real API server enforcing identity authorization
+    /// (fleetr#49): an Agent identity may write Pod status only through the
+    /// status route, so `sync_once` must report Running/ready that way. A
+    /// plain spec-route update is refused with `Forbidden` (asserted below),
+    /// so this fails if the status write regresses to `update`, which would
+    /// also keep the stored status instead of landing the new one.
+    #[test]
+    fn sync_once_reports_pod_status_through_the_status_route() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::Server;
+        use std::time::SystemTime;
+
+        let mut p = pod("a", Some("agent-a"));
+        p.spec.containers[0].readiness = None;
+        let mut api = Api::new();
+        api.create(p.clone(), Audit::new("admin", None)).unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+
+        let cfg = AgentConfig {
+            node: "agent-a".into(),
+            servers: vec![(addr, "node-1".into())],
+            capacity: Resources {
+                cpu_millis: 1_000,
+                memory_bytes: 1_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+        };
+        let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
+        // The container is already running, so one pass must report it.
+        let mut fake = FakeRuntime::default();
+        fake.start(&key(), &p.spec.containers[0]).unwrap();
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        let mut lease = LeaseRenewer::new(3_000);
+        lease.renewed(0);
+        rt.block_on(sync_once(
+            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, 0,
+        ))
+        .unwrap();
+
+        let stored = rt.block_on(clients[0].get::<Pod>("a", At::Latest)).unwrap();
+        assert_eq!(
+            stored.status,
+            PodStatus {
+                phase: PodPhase::Running,
+                ready: true
+            },
+            "agent Pod status must land through the status route"
+        );
+
+        // The server really is enforcing authorization for this identity: the
+        // spec route the status write must not use is refused as Forbidden.
+        let err = rt
+            .block_on(clients[0].update(&stored, Some("status")))
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Forbidden(m) if m.contains("may not PUT Pod a")),
+            "{err:?}"
+        );
+    }
 }
