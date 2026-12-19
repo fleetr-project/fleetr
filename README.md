@@ -38,8 +38,10 @@ fleetr agent --node agent-a --creds pki --server 127.0.0.1:7001=node-1 --server 
 ```
 
 Servers replicate through Raft over mutual TLS and run the controllers and the scheduler
-only while they are the leader. `pki init` discards the CA key, so certificates cannot be
-renewed or added later (`shortcut:` in `src/creds.rs`). The agent runs containers with
+only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0600,
+unencrypted: keep it on a trusted host only), so `fleetr pki issue --dir pki --identity
+agent-b --usage peer` can add or renew a certificate later without re-running `pki init`.
+The agent runs containers with
 `--runtime oci` (fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) or
 the in-memory `--runtime fake` (the default).
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.

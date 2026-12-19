@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "fleetr-pki"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#64e6cba72b71c0e06af472aaf2f91f6b382d7e75"
+source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#32b75ee178e5ae1c55b97d84f894701ccd5fe844"
 dependencies = [
  "pem",
  "rcgen",

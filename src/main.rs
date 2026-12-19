@@ -43,7 +43,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum PkiCommand {
-    /// Generate a CA and one certificate per identity into DIR. The CA key is discarded.
+    /// Generate a CA and one certificate per identity into DIR. The CA is stored
+    /// as ca.pem (mode 0600, unencrypted: keep it on a trusted host only) so
+    /// leaves can be added or renewed later with `pki issue`.
     Init {
         #[arg(long)]
         dir: PathBuf,
@@ -53,6 +55,37 @@ enum PkiCommand {
         #[arg(long, default_value_t = 30)]
         validity_days: u64,
     },
+    /// Issue a new leaf from the CA stored in DIR (ca.pem), without touching
+    /// existing leaves. Re-issuing an identity renews its leaf.
+    Issue {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Certificate identity, e.g. node-1 or the name of an agent.
+        #[arg(long)]
+        identity: String,
+        /// What the leaf may be used for: server, client, or peer (both).
+        #[arg(long, value_enum, default_value_t = LeafUsage::Peer)]
+        usage: LeafUsage,
+        #[arg(long, default_value_t = 30)]
+        validity_days: u64,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum LeafUsage {
+    Server,
+    Client,
+    Peer,
+}
+
+impl From<LeafUsage> for fleetr_pki::Usage {
+    fn from(u: LeafUsage) -> Self {
+        match u {
+            LeafUsage::Server => fleetr_pki::Usage::Server,
+            LeafUsage::Client => fleetr_pki::Usage::Client,
+            LeafUsage::Peer => fleetr_pki::Usage::Peer,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -183,6 +216,19 @@ async fn main() {
         } => {
             let validity = Duration::from_secs(validity_days.max(1) * 86_400);
             creds::init(&dir, &identities, validity).unwrap_or_else(|e| fail(e));
+        }
+        Command::Pki {
+            command:
+                PkiCommand::Issue {
+                    dir,
+                    identity,
+                    usage,
+                    validity_days,
+                },
+        } => {
+            let validity = Duration::from_secs(validity_days.max(1) * 86_400);
+            creds::issue(&dir, &identity, usage.into(), validity)
+                .unwrap_or_else(|e| fail(format!("ca.pem: {e}")));
         }
         Command::Server(a) => {
             let identity = peer::node_identity(a.id);
