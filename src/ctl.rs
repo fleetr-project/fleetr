@@ -738,4 +738,67 @@ mod tests {
         let (events, _) = c.events_after(Some(Kind::Pod), Some(second)).unwrap();
         assert!(events.is_empty());
     }
+
+    /// Loopback against a server enforcing identity authorization (fleetr#49):
+    /// an agent identity deleting a Deployment through the ctl `NetClient`
+    /// surfaces the server's denial as `permission denied: ...`, and the
+    /// Deployment is still there. Fails if `ClientError::Forbidden` is mapped
+    /// to any other message, or if the delete goes through.
+    #[test]
+    fn agent_delete_deployment_surfaces_forbidden_with_the_denial() {
+        use fleetr_api::api::Api;
+        use fleetr_api::http::Server;
+        use std::sync::Arc;
+        use std::time::SystemTime;
+
+        let mut api = Api::new();
+        let deployment: Deployment = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "web"},
+            "spec": {
+                "replicas": 1,
+                "selector": {"app": "web"},
+                "template": {
+                    "labels": {"app": "web"},
+                    "spec": {"containers": [{"name": "c", "image": "img"}]},
+                },
+            },
+        }))
+        .unwrap();
+        api.create(deployment, Audit::new("admin", None)).unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+
+        let mut c = NetClient::new(
+            rt.handle().clone(),
+            vec![Http::new(addr, "node-1", agent_tls).unwrap()],
+        );
+        let err = c
+            .delete(Kind::Deployment, "web", Audit::new("agent-a", Some("test")))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "permission denied: Agent identity \"agent-a\" may not DELETE Deployment web"
+            ),
+            "{err}"
+        );
+        // The denied delete wrote nothing: an agent may still read it back.
+        assert!(c.get(Kind::Deployment, "web", None).is_ok());
+    }
 }
