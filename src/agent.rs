@@ -5,7 +5,8 @@
 //! ([`fleetr_agent::plan_with_backoff`], [`fleetr_agent::LeaseRenewer`]); this module
 //! reads and writes through the API and drives a [`ContainerRuntime`].
 //!
-//! Lease renewal is a rewrite of the agent's own Node object with `ready = true`, which
+//! Lease renewal is a status write of the agent's own Node object with `ready = true`
+//! (`update_status`; a plain update keeps the stored status), which
 //! gives it a new resourceVersion; the leader's controller treats that as a renewal (see
 //! [`crate::controller`]).
 //!
@@ -189,18 +190,32 @@ impl Servers {
     }
 }
 
-/// Create the Node if it does not exist, otherwise rewrite it ready.
+/// Create the Node if it does not exist, otherwise rewrite it ready. Readiness is
+/// status, so the lease renewal goes through `update_status` (a plain `update` keeps
+/// the stored status); a changed capacity is a spec write first, which keeps the
+/// stored status, and the status write then uses the revision it returns. Create
+/// discards a submitted status, so a fresh Node is marked ready with a status write
+/// right after creation.
 async fn renew(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> {
     let node = servers
         .try_each(|c| async move { c.get::<Node>(&cfg.node, At::Latest).await })
         .await;
     match node {
         Ok(mut n) => {
+            if n.spec.capacity != cfg.capacity {
+                n.spec.capacity = cfg.capacity;
+                n = servers
+                    .try_each(|c| {
+                        let n = n.clone();
+                        async move { c.update(&n, Some("capacity")).await }
+                    })
+                    .await?;
+            }
             n.status.ready = true;
             servers
                 .try_each(|c| {
                     let n = n.clone();
-                    async move { c.update(&n, Some("lease")).await }
+                    async move { c.update_status(&n, Some("lease")).await }
                 })
                 .await
                 .map(|_| ())
@@ -217,10 +232,17 @@ async fn renew(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> 
                 },
                 status: NodeStatus { ready: true },
             };
-            servers
+            let mut created = servers
                 .try_each(|c| {
                     let n = n.clone();
                     async move { c.create(&n, Some("register")).await }
+                })
+                .await?;
+            created.status.ready = true;
+            servers
+                .try_each(|c| {
+                    let n = created.clone();
+                    async move { c.update_status(&n, Some("lease")).await }
                 })
                 .await
                 .map(|_| ())
@@ -263,7 +285,7 @@ pub async fn sync_once<R: ContainerRuntime>(
         match servers
             .try_each(|c| {
                 let pod = pod.clone();
-                async move { c.update(&pod, Some("status")).await }
+                async move { c.update_status(&pod, Some("status")).await }
             })
             .await
         {
@@ -786,5 +808,103 @@ mod tests {
             rt.list().is_empty(),
             "fenced agent kept a container running"
         );
+    }
+
+    /// Lease renewal against a real API server enforcing the spec/status split:
+    /// readiness must land through the status route (a plain update keeps the
+    /// stored status, so `ready` would stay false), a changed capacity through
+    /// the spec route without resetting readiness, and a fresh Node must end up
+    /// ready even though create discards a submitted status.
+    #[test]
+    fn renew_writes_ready_as_status_and_capacity_as_spec() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::Server;
+        use std::time::SystemTime;
+
+        let mut api = Api::new();
+        api.create(
+            Node {
+                metadata: ObjectMeta {
+                    name: "agent-a".into(),
+                    ..Default::default()
+                },
+                spec: NodeSpec {
+                    capacity: Resources {
+                        cpu_millis: 1_000,
+                        memory_bytes: 1_000_000,
+                    },
+                    unschedulable: false,
+                },
+                status: NodeStatus { ready: false },
+            },
+            Audit::new("admin", None),
+        )
+        .unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+
+        let cfg = AgentConfig {
+            node: "agent-a".into(),
+            servers: vec![(addr, "node-1".into())],
+            capacity: Resources {
+                cpu_millis: 4_000,
+                memory_bytes: 4_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+        };
+        let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
+        rt.block_on(renew(&servers, &cfg)).unwrap();
+        // A second renewal with no capacity change still rewrites readiness.
+        rt.block_on(renew(&servers, &cfg)).unwrap();
+
+        let get = |name: &'static str| {
+            rt.block_on(servers.try_each(|c| async move { c.get::<Node>(name, At::Latest).await }))
+                .unwrap()
+        };
+        let node = get("agent-a");
+        assert!(node.status.ready, "ready must land via update_status");
+        assert_eq!(node.spec.capacity, cfg.capacity);
+
+        // A spec write does not reset the stored status.
+        let mut spec_write = node.clone();
+        spec_write.spec.capacity.cpu_millis = 2_000;
+        spec_write.status.ready = false;
+        rt.block_on(servers.try_each(|c| {
+            let n = spec_write.clone();
+            async move { c.update(&n, Some("capacity")).await }
+        }))
+        .unwrap();
+        let node = get("agent-a");
+        assert_eq!(node.spec.capacity.cpu_millis, 2_000);
+        assert!(node.status.ready, "spec write must keep stored status");
+
+        // Fresh registration: create discards the submitted status, so renew
+        // must follow with a status write for the Node to be ready. An agent
+        // may only create its own Node, so an admin deletes it first.
+        let admin_leaf = ca.issue("admin", now, validity).unwrap();
+        let admin_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &admin_leaf).unwrap());
+        let admin = Client::new(addr, "node-1", admin_tls).unwrap();
+        rt.block_on(admin.delete::<Node>("agent-a", None, Some("test")))
+            .unwrap();
+        rt.block_on(renew(&servers, &cfg)).unwrap();
+        assert!(get("agent-a").status.ready, "fresh Node must end ready");
     }
 }
