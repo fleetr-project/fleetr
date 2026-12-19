@@ -400,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn unknown_create_revision_never_judges_pods_stale() {
+        // A Deployment read without its create revision (0 = unknown) must be
+        // left out of created_revs: mapping it to 0 would make every owned
+        // Pod (incarnation != 0) look like a previous incarnation's and get
+        // it garbage-collected.
+        let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
+        s.deployments[0].metadata.create_revision = 0;
+        s.created_revs = created_revs(&s.deployments);
+        assert!(
+            !s.created_revs.contains_key("web"),
+            "unknown create revision must be omitted, got {:?}",
+            s.created_revs
+        );
+        assert!(
+            !plan_pass(&s)
+                .iter()
+                .any(|s| matches!(s, Step::DeletePod(_))),
+            "Pods of a Deployment with unknown create revision must not be collected"
+        );
+
+        // A known create revision is still recorded.
+        s.deployments[0].metadata.create_revision = 20;
+        assert_eq!(created_revs(&s.deployments).get("web"), Some(&20));
+    }
+
+    #[test]
     fn an_expired_lease_marks_the_node_not_ready() {
         let steps = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 3000));
         assert_eq!(steps[0], Step::MarkNodeNotReady("n1".into()));
