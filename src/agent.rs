@@ -191,13 +191,52 @@ impl Servers {
     }
 }
 
+/// How many times one lease renewal re-reads and retries after a conflict.
+/// The leader's own Node writes (a bind rewrites the Node, marking it not
+/// ready rewrites it too) bump the Node's resourceVersion between the
+/// agent's read and its status write, so a conflict is an expected race,
+/// not a failed lease: under CPU starvation the next agent tick can be
+/// seconds away, past the lease TTL, and the controller then replaces the
+/// Node's Pods even though the agent was alive and trying to renew
+/// (fleetr#66). Retrying at once from a fresh read closes that window;
+/// the bound keeps a Node under continuous writes from spinning here
+/// instead of returning to the tick loop.
+const RENEW_ATTEMPTS: usize = 5;
+
+/// Run `attempt` until it succeeds, retrying only the errors a fresh read
+/// can resolve: a resourceVersion conflict, or the Node appearing between
+/// the read that missed it and the create. Any other error, and the last
+/// conflict once `attempts` are spent, is returned as-is.
+async fn retry_on_conflict<T, F, Fut>(attempts: usize, mut attempt: F) -> Result<T, ClientError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
+{
+    let mut left = attempts.max(1);
+    loop {
+        match attempt().await {
+            Err(ClientError::Api(ApiError::Conflict { .. } | ApiError::AlreadyExists))
+                if left > 1 =>
+            {
+                left -= 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Create the Node if it does not exist, otherwise rewrite it ready. Readiness is
 /// status, so the lease renewal goes through `update_status` (a plain `update` keeps
 /// the stored status); a changed capacity is a spec write first, which keeps the
 /// stored status, and the status write then uses the revision it returns. Create
 /// discards a submitted status, so a fresh Node is marked ready with a status write
-/// right after creation.
+/// right after creation. A conflict with a concurrent Node write is retried from a
+/// fresh read (see [`RENEW_ATTEMPTS`]).
 async fn renew(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> {
+    retry_on_conflict(RENEW_ATTEMPTS, || renew_once(servers, cfg)).await
+}
+
+async fn renew_once(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> {
     let node = servers
         .try_each(|c| async move { c.get::<Node>(&cfg.node, At::Latest).await })
         .await;
@@ -812,6 +851,67 @@ mod tests {
         assert!(
             rt.list().is_empty(),
             "fenced agent kept a container running"
+        );
+    }
+
+    /// A lease renewal that loses the resourceVersion race to a concurrent
+    /// Node write (a bind, a not-ready mark) must re-read and retry at once,
+    /// not wait for the next tick: under CPU starvation that tick can land
+    /// past the lease TTL and the controller replaces the Pods of a live
+    /// agent (fleetr#66). Scripted attempts pin the retry policy: conflicts
+    /// and an already-exists race are retried, other errors are not, and
+    /// the bound returns the last conflict instead of spinning.
+    #[test]
+    fn renew_retries_conflicts_from_a_fresh_read() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let script = std::cell::RefCell::new(VecDeque::from([
+            Err(ClientError::Api(ApiError::Conflict { actual: 16 })),
+            Err(ClientError::Api(ApiError::AlreadyExists)),
+            Ok(()),
+        ]));
+        let calls = std::cell::Cell::new(0);
+        rt.block_on(retry_on_conflict(RENEW_ATTEMPTS, || {
+            calls.set(calls.get() + 1);
+            let next = script.borrow_mut().pop_front().unwrap();
+            async move { next }
+        }))
+        .unwrap();
+        assert_eq!(calls.get(), 3, "two lost races, then the renewal lands");
+
+        // A refusal a fresh read cannot resolve is returned at once.
+        let calls = std::cell::Cell::new(0);
+        let err = rt
+            .block_on(retry_on_conflict(RENEW_ATTEMPTS, || {
+                calls.set(calls.get() + 1);
+                async { Err::<(), _>(ClientError::Api(ApiError::NotFound)) }
+            }))
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Api(ApiError::NotFound)));
+        assert_eq!(calls.get(), 1, "non-conflict errors are not retried");
+
+        // Continuous contention spends the bound and surfaces the conflict,
+        // so the tick loop (and its fencing decision) still runs.
+        let calls = std::cell::Cell::new(0usize);
+        let err = rt
+            .block_on(retry_on_conflict(RENEW_ATTEMPTS, || {
+                calls.set(calls.get() + 1);
+                async {
+                    Err::<(), _>(ClientError::Api(ApiError::Conflict {
+                        actual: calls.get() as u64,
+                    }))
+                }
+            }))
+            .unwrap_err();
+        assert_eq!(calls.get(), RENEW_ATTEMPTS);
+        assert!(
+            matches!(
+                err,
+                ClientError::Api(ApiError::Conflict { actual }) if actual == RENEW_ATTEMPTS as u64
+            ),
+            "the last conflict is returned: {err:?}"
         );
     }
 
