@@ -62,6 +62,7 @@ fn convert(e: ClientError) -> Error {
         ClientError::BadRequest(m) => Error::Manifest(format!("bad request: {m}")),
         ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
         ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
+        ClientError::Forbidden(m) => Error::Manifest(format!("permission denied: {m}")),
     }
 }
 

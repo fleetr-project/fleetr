@@ -138,7 +138,7 @@ pub async fn run_pass(
                 };
                 let mut node = node.clone();
                 node.status.ready = false;
-                client.update(&node, reason).await.map(|n| {
+                client.update_status(&node, reason).await.map(|n| {
                     own.insert((n.metadata.name, n.metadata.resource_version));
                 })
             }
@@ -152,12 +152,24 @@ pub async fn run_pass(
             }
             Step::CreatePod(pod) => client.create(pod, reason).await.map(|_| ()),
             Step::Bind { pod, node } => {
-                let Some(p) = state.pods.iter().find(|p| &p.metadata.name == pod) else {
+                // `spec.nodeName` is immutable on a plain update; the bind
+                // endpoint sets it atomically against both objects' revisions.
+                let (Some(p), Some(n)) = (
+                    state.pods.iter().find(|p| &p.metadata.name == pod),
+                    state.nodes.iter().find(|n| &n.metadata.name == node),
+                ) else {
                     continue;
                 };
-                let mut p = p.clone();
-                p.spec.node_name = Some(node.clone());
-                client.update(&p, reason).await.map(|_| ())
+                client
+                    .bind(
+                        pod,
+                        p.metadata.resource_version,
+                        node,
+                        n.metadata.resource_version,
+                        reason,
+                    )
+                    .await
+                    .map(|_| ())
             }
         };
         match res {
