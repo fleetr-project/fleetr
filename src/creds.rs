@@ -26,6 +26,31 @@ fn other(e: fleetr_pki::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Reject an identity that would escape the credential directory when turned
+/// into the leaf path `<identity>.leaf`: empty, `.` / `..`, or containing a
+/// path separator (`/` or `\`, the latter so a directory written on one OS
+/// cannot traverse on another). The rule is deliberately minimal — other
+/// characters such as spaces and `:` stay allowed here; whether such an
+/// identity makes a usable certificate is `fleetr-pki`'s call at issuance.
+/// `fleetr-pki` itself does not reject separators, so every entry point that
+/// builds a leaf path (`init`, `issue`, `read_leaf`) guards it here.
+fn validate_identity(identity: &str) -> io::Result<()> {
+    if identity.is_empty() || identity == "." || identity == ".." || identity.contains(['/', '\\'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid credential identity {identity:?}: must be a single file name"),
+        ));
+    }
+    Ok(())
+}
+
+/// The leaf path for `identity` inside `dir`, after [`validate_identity`].
+fn leaf_path(dir: &Path, identity: &str) -> io::Result<std::path::PathBuf> {
+    validate_identity(identity)?;
+    Ok(dir.join(format!("{identity}.leaf")))
+}
+
 /// Serialize a leaf in the pre-PEM bundle format: not_after unix seconds
 /// (u64 BE), then length-prefixed identity, certificate and key.
 ///
@@ -101,7 +126,7 @@ pub fn read_ca_key(dir: &Path) -> io::Result<Ca> {
 }
 
 pub fn read_leaf(dir: &Path, identity: &str) -> io::Result<Leaf> {
-    let bytes = std::fs::read(dir.join(format!("{identity}.leaf")))?;
+    let bytes = std::fs::read(leaf_path(dir, identity)?)?;
     // Current format is PEM text; fall back to the pre-PEM binary bundle so
     // older credential directories keep working (see `encode_leaf`).
     if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -132,6 +157,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// The CA is persisted (`ca.pem`, mode 0600) so leaves can be added or
 /// renewed later with [`issue`]; `ca.der` is the public certificate peers trust.
 pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result<()> {
+    // Validate every identity before writing anything, so a rejected
+    // identity leaves no half-initialized directory behind.
+    for id in identities {
+        validate_identity(id)?;
+    }
     let now = SystemTime::now();
     let ca = Ca::generate("fleetr-ca", now, validity).map_err(other)?;
     std::fs::create_dir_all(dir)?;
@@ -139,7 +169,7 @@ pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result
     std::fs::write(dir.join("ca.der"), ca.cert().as_ref())?;
     for id in identities {
         let leaf = ca.issue(id, now, validity).map_err(other)?;
-        write_private(&dir.join(format!("{id}.leaf")), leaf.to_pem().as_bytes())?;
+        write_private(&leaf_path(dir, id)?, leaf.to_pem().as_bytes())?;
     }
     Ok(())
 }
@@ -149,14 +179,12 @@ pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result
 /// Re-issuing an existing identity replaces its leaf, which is how a leaf is
 /// renewed; the old certificate stays valid until it expires or is revoked.
 pub fn issue(dir: &Path, identity: &str, usage: Usage, validity: Duration) -> io::Result<Leaf> {
+    let path = leaf_path(dir, identity)?;
     let ca = read_ca_key(dir)?;
     let leaf = ca
         .issue_with(identity, usage, SystemTime::now(), validity)
         .map_err(other)?;
-    write_private(
-        &dir.join(format!("{identity}.leaf")),
-        leaf.to_pem().as_bytes(),
-    )?;
+    write_private(&path, leaf.to_pem().as_bytes())?;
     Ok(leaf)
 }
 
@@ -290,5 +318,49 @@ mod tests {
         assert!(issue(&dir, "node-1", Usage::Peer, Duration::from_secs(600)).is_err());
         assert!(!dir.join("node-1.leaf").exists(), "no leaf is written");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identities_that_escape_the_credential_directory_are_rejected() {
+        // The rule is minimal: only what can traverse a path is refused.
+        for ok in ["node-1", "node 1", "node:1", ".hidden", "a..b"] {
+            assert!(validate_identity(ok).is_ok(), "{ok:?} stays allowed");
+        }
+        for bad_id in ["", ".", "..", "../escape", "a/b", "a\\b", "/abs"] {
+            let err = validate_identity(bad_id).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad_id:?}");
+            assert!(
+                err.to_string().contains(&format!("{bad_id:?}")),
+                "error names the identity: {err}"
+            );
+        }
+
+        let base = temp_dir("escape");
+        let dir = base.join("creds");
+        // init refuses before writing anything, inside or outside `dir`,
+        // even when a valid identity precedes the escaping one.
+        let err = init(
+            &dir,
+            &["node-1".into(), "../escape".into()],
+            Duration::from_secs(3600),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!base.join("escape.leaf").exists(), "nothing outside dir");
+        assert!(!dir.exists(), "no half-initialized directory");
+
+        init(&dir, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        // issue refuses and writes nothing outside `dir`.
+        let err = issue(&dir, "../escape", Usage::Peer, Duration::from_secs(600)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!base.join("escape.leaf").exists(), "nothing outside dir");
+
+        // read_leaf refuses even when a readable leaf sits at the traversed
+        // path, while a normal identity still round-trips.
+        std::fs::copy(dir.join("node-1.leaf"), base.join("escape.leaf")).unwrap();
+        let err = read_leaf(&dir, "../escape").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(read_leaf(&dir, "node-1").unwrap().identity, "node-1");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

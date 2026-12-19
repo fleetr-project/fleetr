@@ -280,7 +280,7 @@ async fn main() {
         } => {
             let validity = Duration::from_secs(validity_days.max(1) * 86_400);
             creds::issue(&dir, &identity, usage.into(), validity)
-                .unwrap_or_else(|e| fail(format!("ca.pem: {e}")));
+                .unwrap_or_else(|e| fail(format!("pki issue: {e}")));
         }
         Command::Server(a) => {
             let identity = peer::node_identity(a.id);
