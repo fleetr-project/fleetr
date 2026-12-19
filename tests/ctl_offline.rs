@@ -7,10 +7,18 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn fleetr(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fleetr"))
-        .args(args)
-        .output()
-        .expect("run fleetr binary")
+    // Hermetic: no FLEETR_* settings and no user config file may leak in
+    // (fleetr#43 resolves connection settings from env and config).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetr"));
+    cmd.args(args)
+        .env_remove("FLEETR_SERVER")
+        .env_remove("FLEETR_CREDS")
+        .env_remove("FLEETR_IDENTITY")
+        .env_remove("FLEETR_CONFIG")
+        .env_remove("FLEETR_CONTEXT")
+        .env("HOME", "/nonexistent-fleetr-test-home")
+        .env_remove("XDG_CONFIG_HOME");
+    cmd.output().expect("run fleetr binary")
 }
 
 fn shop() -> String {
@@ -94,10 +102,52 @@ fn validate_rejects_an_unknown_field() {
 #[test]
 fn online_commands_still_require_creds_and_server() {
     let out = fleetr(&["ctl", "get", "pod"]);
+    assert!(!out.status.success(), "get without settings succeeded");
+    assert!(
+        stderr(&out).contains("no server configured"),
+        "get without settings should say why: {}",
+        stderr(&out)
+    );
+
+    // A server flag alone still leaves creds unresolved.
+    let out = fleetr(&["ctl", "--server", "127.0.0.1:1=node-1", "get", "pod"]);
     assert!(!out.status.success(), "get without creds succeeded");
     assert!(
-        stderr(&out).contains("--creds is required"),
+        stderr(&out).contains("no credentials directory configured"),
         "get without creds should say why: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn online_commands_reject_a_bad_config() {
+    let dir = std::env::temp_dir().join(format!("fleetr-ctl-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("config.toml");
+    std::fs::write(&cfg, "current-context = [\n").unwrap();
+    let cfg = cfg.to_string_lossy().into_owned();
+    let out = fleetr(&["ctl", "--config", &cfg, "get", "pod"]);
+    assert!(
+        !out.status.success(),
+        "get with a malformed config succeeded"
+    );
+    assert!(
+        stderr(&out).contains("config"),
+        "malformed config should say why: {}",
+        stderr(&out)
+    );
+
+    // A missing file at an explicit --config path is an error, not ignored.
+    let missing = dir.join("missing.toml").to_string_lossy().into_owned();
+    let out = fleetr(&["ctl", "--config", &missing, "get", "pod"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !out.status.success(),
+        "get with a missing explicit config succeeded"
+    );
+    assert!(
+        stderr(&out).contains("missing.toml"),
+        "missing explicit config should name the path: {}",
         stderr(&out)
     );
 }
