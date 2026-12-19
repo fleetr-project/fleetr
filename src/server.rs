@@ -9,7 +9,7 @@ use crate::controller::{self, LeaseTracker};
 use crate::peer::{self, node_identity};
 use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
 use fleetr_api::http::{Client, Server};
-use fleetr_pki::Leaf;
+use fleetr_pki::{Leaf, LeafResolver, Trust};
 use fleetr_raft::{NodeId, Role};
 use fleetr_store::replica::{FileWal, Replica};
 use fleetr_store::{AuditQuery, AuditRecord, FileAudit, Store};
@@ -58,18 +58,35 @@ impl NodeConfig {
 }
 
 /// The TLS configs a node derives from the CA certificate and its own leaf.
+/// Both configs present the leaf through a shared [`LeafResolver`], so a
+/// renewed leaf can be hot-swapped into the live configs with
+/// [`Tls::swap_leaf`] instead of restarting the process.
 #[derive(Clone)]
 pub struct Tls {
     pub server: Arc<ServerConfig>,
     pub client: Arc<ClientConfig>,
+    /// The resolver both configs present; kept reachable for renewal.
+    pub leaf: Arc<LeafResolver>,
 }
 
 impl Tls {
     pub fn new(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<Tls, fleetr_pki::Error> {
+        let trust = Trust::new(std::slice::from_ref(ca))?;
+        let resolver = LeafResolver::new(leaf)?;
         Ok(Tls {
-            server: Arc::new(fleetr_pki::server_config(ca, leaf)?),
-            client: Arc::new(fleetr_pki::client_config(ca, leaf)?),
+            server: Arc::new(trust.server_config(&resolver)?),
+            client: Arc::new(trust.client_config(&resolver)?),
+            leaf: resolver,
         })
+    }
+
+    /// Present `leaf` from the next handshake on, in both directions.
+    /// In-flight handshakes keep the leaf they started with.
+    // shortcut: no automatic renewal timer yet; a renewed leaf is issued with
+    // `fleetr pki issue` and swapped in by whoever owns this `Tls`. Revisit
+    // when leaf lifetimes get short enough that manual renewal is a burden.
+    pub fn swap_leaf(&self, leaf: &Leaf) -> Result<(), fleetr_pki::Error> {
+        self.leaf.swap(leaf)
     }
 }
 

@@ -1,14 +1,18 @@
 //! Credential files.
 //!
-//! `fleetr pki init` generates the built-in CA in memory, issues one leaf per identity,
-//! writes the CA certificate (`ca.der`) and one bundle per identity (`<identity>.leaf`),
-//! and drops the CA key.
+//! `fleetr pki init` generates the built-in CA, persists it as `ca.pem`
+//! ([`Ca::to_pem`]: certificate plus signing key, mode 0600) next to the public
+//! certificate `ca.der`, and writes one leaf per identity (`<identity>.leaf`,
+//! [`Leaf::to_pem`], mode 0600). Because the CA is stored, `fleetr pki issue`
+//! can add or renew a leaf later from `ca.pem` without touching existing leaves
+//! or restarting every process; a running process picks a renewed leaf up
+//! through its [`fleetr_pki::LeafResolver`] (see `server::Tls`).
 //!
-//! shortcut: the CA key is never stored (fleetr-pki cannot load a CA from disk), so leaves
-//! cannot be renewed or added later; re-run `pki init` and restart every process instead.
-//! Revisit when fleetr-pki can persist a CA.
+//! The CA key at rest is unencrypted (the decision documented on
+//! [`fleetr_pki::Ca`]): keep `ca.pem` on a trusted host only, and do not copy
+//! it to nodes that only need their own leaf and `ca.der`.
 
-use fleetr_pki::{Ca, Leaf};
+use fleetr_pki::{Ca, Leaf, Usage};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::io;
 use std::path::Path;
@@ -18,8 +22,16 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-/// Serialize a leaf as: not_after unix seconds (u64 BE), then length-prefixed identity,
-/// certificate and key.
+fn other(e: fleetr_pki::Error) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+/// Serialize a leaf in the pre-PEM bundle format: not_after unix seconds
+/// (u64 BE), then length-prefixed identity, certificate and key.
+///
+/// shortcut: only kept so credential directories written before the PEM format
+/// still load through [`read_leaf`]; nothing writes this format any more.
+/// Revisit (delete) once no deployed directory predates the PEM format.
 pub fn encode_leaf(leaf: &Leaf) -> Vec<u8> {
     let secs = leaf
         .not_after
@@ -37,6 +49,9 @@ pub fn encode_leaf(leaf: &Leaf) -> Vec<u8> {
     out
 }
 
+/// Decode the pre-PEM bundle format written by [`encode_leaf`]. The format
+/// stored no serial or usage; a decoded leaf reports serial 0 and
+/// [`Usage::Peer`], which is what `pki init` issued when it wrote bundles.
 pub fn decode_leaf(b: &[u8]) -> io::Result<Leaf> {
     let secs = u64::from_be_bytes(
         b.get(..8)
@@ -67,6 +82,8 @@ pub fn decode_leaf(b: &[u8]) -> io::Result<Leaf> {
     }
     Ok(Leaf {
         identity,
+        serial: 0,
+        usage: Usage::Peer,
         cert: CertificateDer::from(cert),
         key: PrivatePkcs8KeyDer::from(key),
         not_after: UNIX_EPOCH + Duration::from_secs(secs),
@@ -77,8 +94,22 @@ pub fn read_ca(dir: &Path) -> io::Result<CertificateDer<'static>> {
     Ok(CertificateDer::from(std::fs::read(dir.join("ca.der"))?))
 }
 
+/// Load the stored CA (certificate plus signing key) from `ca.pem`.
+pub fn read_ca_key(dir: &Path) -> io::Result<Ca> {
+    let text = std::fs::read_to_string(dir.join("ca.pem"))?;
+    Ca::from_pem(&text).map_err(other)
+}
+
 pub fn read_leaf(dir: &Path, identity: &str) -> io::Result<Leaf> {
-    decode_leaf(&std::fs::read(dir.join(format!("{identity}.leaf")))?)
+    let bytes = std::fs::read(dir.join(format!("{identity}.leaf")))?;
+    // Current format is PEM text; fall back to the pre-PEM binary bundle so
+    // older credential directories keep working (see `encode_leaf`).
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Ok(leaf) = Leaf::from_pem(text) {
+            return Ok(leaf);
+        }
+    }
+    decode_leaf(&bytes)
 }
 
 /// Write a file only its owner can read: it holds a private key.
@@ -91,29 +122,62 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // `mode` only applies when the file is created; tighten an existing file too.
+    use std::os::unix::fs::PermissionsExt;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)
 }
 
-/// Create `dir` with a fresh CA certificate and one leaf per identity.
+/// Create `dir` with a fresh CA and one [`Usage::Peer`] leaf per identity.
+/// The CA is persisted (`ca.pem`, mode 0600) so leaves can be added or
+/// renewed later with [`issue`]; `ca.der` is the public certificate peers trust.
 pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result<()> {
-    let other = |e: fleetr_pki::Error| io::Error::other(e.to_string());
     let now = SystemTime::now();
     let ca = Ca::generate("fleetr-ca", now, validity).map_err(other)?;
     std::fs::create_dir_all(dir)?;
+    write_private(&dir.join("ca.pem"), ca.to_pem().as_bytes())?;
     std::fs::write(dir.join("ca.der"), ca.cert().as_ref())?;
     for id in identities {
         let leaf = ca.issue(id, now, validity).map_err(other)?;
-        write_private(&dir.join(format!("{id}.leaf")), &encode_leaf(&leaf))?;
+        write_private(&dir.join(format!("{id}.leaf")), leaf.to_pem().as_bytes())?;
     }
     Ok(())
+}
+
+/// Issue a new leaf for `identity` from the CA stored in `dir`, writing
+/// `<identity>.leaf` (mode 0600) and leaving every other file untouched.
+/// Re-issuing an existing identity replaces its leaf, which is how a leaf is
+/// renewed; the old certificate stays valid until it expires or is revoked.
+pub fn issue(dir: &Path, identity: &str, usage: Usage, validity: Duration) -> io::Result<Leaf> {
+    let ca = read_ca_key(dir)?;
+    let leaf = ca
+        .issue_with(identity, usage, SystemTime::now(), validity)
+        .map_err(other)?;
+    write_private(
+        &dir.join(format!("{identity}.leaf")),
+        leaf.to_pem().as_bytes(),
+    )?;
+    Ok(leaf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fleetr-creds-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
-    fn leaf_round_trips_and_rejects_truncation_and_trailing_bytes() {
+    fn legacy_leaf_bundle_round_trips_and_rejects_truncation_and_trailing_bytes() {
         let now = SystemTime::now();
         let ca = Ca::generate("t", now, Duration::from_secs(3600)).unwrap();
         let leaf = ca.issue("node-1", now, Duration::from_secs(600)).unwrap();
@@ -134,8 +198,7 @@ mod tests {
 
     #[test]
     fn init_writes_leaves_that_chain_to_the_written_ca() {
-        let dir = std::env::temp_dir().join(format!("fleetr-creds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("init");
         init(
             &dir,
             &["node-1".into(), "node-2".into()],
@@ -143,25 +206,89 @@ mod tests {
         )
         .unwrap();
         let ca = read_ca(&dir).unwrap();
+        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("node-1.leaf"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "private keys are owner-only");
+            assert_eq!(mode(&dir.join("ca.pem")), 0o600, "CA key is owner-only");
+            assert_eq!(
+                mode(&dir.join("node-1.leaf")),
+                0o600,
+                "private keys are owner-only"
+            );
         }
         for id in ["node-1", "node-2"] {
             let leaf = read_leaf(&dir, id).unwrap();
+            assert_eq!(leaf.identity, id);
+            assert_eq!(leaf.usage, Usage::Peer);
+            assert_ne!(leaf.serial, 0, "PEM leaves carry their real serial");
             fleetr_pki::verify_client(&ca, &leaf.cert, SystemTime::now()).unwrap();
         }
         // A leaf from another init does not chain to this CA.
-        let other = std::env::temp_dir().join(format!("fleetr-creds-o-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&other);
+        let other = temp_dir("init-o");
         init(&other, &["node-1".into()], Duration::from_secs(3600)).unwrap();
         let foreign = read_leaf(&other, "node-1").unwrap();
         assert!(fleetr_pki::verify_client(&ca, &foreign.cert, SystemTime::now()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn stored_ca_reloads_and_issues_a_leaf_the_original_trust_accepts() {
+        let dir = temp_dir("reload");
+        init(&dir, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        let trust = fleetr_pki::Trust::new(&[read_ca(&dir).unwrap()]).unwrap();
+        let before = std::fs::read(dir.join("node-1.leaf")).unwrap();
+
+        // A leaf issued later, from the reloaded CA, verifies against the
+        // trust bundle built from the original `ca.der`.
+        let issued = issue(&dir, "node-2", Usage::Server, Duration::from_secs(600)).unwrap();
+        trust
+            .verify_server(&issued.cert, "node-2", SystemTime::now())
+            .unwrap();
+        // Existing leaves are untouched, and the new leaf round-trips from disk.
+        assert_eq!(std::fs::read(dir.join("node-1.leaf")).unwrap(), before);
+        let back = read_leaf(&dir, "node-2").unwrap();
+        assert_eq!(back.identity, "node-2");
+        assert_eq!(back.usage, Usage::Server);
+        assert_eq!(back.serial, issued.serial);
+        assert_eq!(back.cert, issued.cert);
+        assert_eq!(back.key.secret_pkcs8_der(), issued.key.secret_pkcs8_der());
+        #[cfg(unix)]
+        assert_eq!(mode(&dir.join("node-2.leaf")), 0o600);
+
+        // Renewing replaces the leaf with a fresh serial that still verifies.
+        let renewed = issue(&dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        assert_ne!(
+            std::fs::read(dir.join("node-1.leaf")).unwrap(),
+            before,
+            "renewal rewrites the leaf"
+        );
+        trust
+            .verify_client(&renewed.cert, SystemTime::now())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_leaf_still_loads_a_pre_pem_bundle() {
+        let dir = temp_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let ca = Ca::generate("t", now, Duration::from_secs(3600)).unwrap();
+        let leaf = ca.issue("node-1", now, Duration::from_secs(600)).unwrap();
+        std::fs::write(dir.join("node-1.leaf"), encode_leaf(&leaf)).unwrap();
+        let back = read_leaf(&dir, "node-1").unwrap();
+        assert_eq!(back.identity, "node-1");
+        assert_eq!(back.cert, leaf.cert);
+        assert_eq!(back.key.secret_pkcs8_der(), leaf.key.secret_pkcs8_der());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_without_a_stored_ca_fails() {
+        let dir = temp_dir("noca");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(issue(&dir, "node-1", Usage::Peer, Duration::from_secs(600)).is_err());
+        assert!(!dir.join("node-1.leaf").exists(), "no leaf is written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
