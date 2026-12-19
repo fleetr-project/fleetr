@@ -1075,7 +1075,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#440d53f7dddc781193d4cbea51727247cc9f8314"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#3fa1674154cea92cb4af54a3276694675232b161"
 dependencies = [
  "fleetr-api",
  "serde",

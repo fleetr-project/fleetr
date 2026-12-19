@@ -95,13 +95,15 @@ struct DevArgs {
 #[derive(Args)]
 struct CtlArgs {
     /// Directory made by `fleetr pki init`; must hold ca.der and <identity>.leaf.
+    /// Required for every command except the offline `validate` and `render`.
     #[arg(long)]
-    creds: PathBuf,
+    creds: Option<PathBuf>,
     /// Certificate identity used to talk to the servers.
     #[arg(long, default_value = "admin")]
     identity: String,
-    /// API server as ADDR=IDENTITY (for example 127.0.0.1:7000=node-1). Repeatable; tried in order.
-    #[arg(long = "server", required = true, value_parser = parse_server)]
+    /// API server as ADDR=IDENTITY (for example 127.0.0.1:7000=node-1). Repeatable; tried
+    /// in order. Required for every command except the offline `validate` and `render`.
+    #[arg(long = "server", value_parser = parse_server)]
     servers: Vec<(SocketAddr, String)>,
     #[command(flatten)]
     cli: fleetr_ctl::Cli,
@@ -151,6 +153,16 @@ fn parse_server(s: &str) -> Result<(SocketAddr, String), String> {
         addr.parse().map_err(|e| format!("bad address: {e}"))?,
         name.to_string(),
     ))
+}
+
+/// Read a manifest file for ctl; `-` reads stdin.
+fn read_manifest(path: &str) -> std::io::Result<String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map(|_| s)
+    } else {
+        std::fs::read_to_string(path)
+    }
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -220,8 +232,36 @@ async fn main() {
             }
         }
         Command::Ctl(a) => {
-            let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
-            let leaf = creds::read_leaf(&a.creds, &a.identity)
+            // Offline commands (`validate`, `render`) need no cluster: run them before
+            // any credential lookup, config resolution or connection, ignoring any
+            // --creds/--server that was passed. The KCL evaluator is stack-hungry, so
+            // use the same large-stack worker thread as the online path below.
+            if fleetr_ctl::is_offline(&a.cli) {
+                let cli = a.cli;
+                let worker = std::thread::Builder::new()
+                    .name("ctl".into())
+                    .stack_size(256 << 20)
+                    .spawn(move || fleetr_ctl::run_offline(&cli, &mut read_manifest))
+                    .unwrap_or_else(|e| fail(e));
+                let out = worker
+                    .join()
+                    .unwrap_or_else(|_| fail("ctl worker thread panicked"));
+                match out {
+                    Ok(text) => print!("{text}"),
+                    Err(e) => fail(e),
+                }
+                return;
+            }
+            let Some(creds_dir) = &a.creds else {
+                fail("--creds is required for this command (only validate and render run offline)");
+            };
+            if a.servers.is_empty() {
+                fail(
+                    "--server is required for this command (only validate and render run offline)",
+                );
+            }
+            let ca = creds::read_ca(creds_dir).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
+            let leaf = creds::read_leaf(creds_dir, &a.identity)
                 .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.identity)));
             let tls = server::Tls::new(&ca, &leaf).unwrap_or_else(|e| fail(e));
             let servers = a
@@ -253,14 +293,7 @@ async fn main() {
                 .stack_size(256 << 20)
                 .spawn(move || {
                     let mut client = ctl::NetClient::new(handle, servers);
-                    let mut read = |path: &str| {
-                        if path == "-" {
-                            let mut s = String::new();
-                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map(|_| s)
-                        } else {
-                            std::fs::read_to_string(path)
-                        }
-                    };
+                    let mut read = read_manifest;
                     let stdout = std::io::stdout();
                     let mut out = stdout.lock();
                     let mut idle = || ctl::wait_idle(&interrupted, Duration::from_millis(500));
