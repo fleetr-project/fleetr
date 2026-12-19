@@ -146,6 +146,18 @@ struct CtlArgs {
     cli: fleetr_ctl::Cli,
 }
 
+/// Collect the process environment for config resolution. Entries whose key or
+/// value is not valid Unicode are skipped: `std::env::vars` would panic on
+/// them, and an unrelated non-Unicode variable must not crash `ctl`. A
+/// non-Unicode `FLEETR_*` value is likewise ignored rather than fatal.
+fn collect_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
 /// Resolve the effective ctl connection settings from the flags, the environment
 /// and the config text (`None` when there is no config file). Pure: the caller
 /// supplies the real environment and file contents.
@@ -338,7 +350,7 @@ async fn main() {
                 }
                 return;
             }
-            let env: BTreeMap<String, String> = std::env::vars().collect();
+            let env = collect_env(std::env::vars_os());
             let config = load_config(a.cli.config.as_deref(), &env, |p| {
                 std::fs::read_to_string(p)
             })
@@ -502,6 +514,23 @@ actor = "labuser"
 server = "127.0.0.1:8001=node-9"
 creds = "prod-creds"
 "#;
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_env_skips_non_unicode_entries() {
+        use std::os::unix::ffi::OsStringExt;
+        let os = |b: &[u8]| std::ffi::OsString::from_vec(b.to_vec());
+        let e = collect_env([
+            (os(b"FLEETR_CREDS"), os(b"env-creds")),
+            // An unrelated non-Unicode value must not crash ctl (vars() panics).
+            (os(b"BADUTF8"), os(b"\xff\xfe")),
+            // A non-Unicode key is skipped too.
+            (os(b"BAD\xffKEY"), os(b"value")),
+            // A non-Unicode FLEETR_* value is ignored, not fatal.
+            (os(b"FLEETR_SERVER"), os(b"127.0.0.1:7001=node-\xff")),
+        ]);
+        assert_eq!(e, env(&[("FLEETR_CREDS", "env-creds")]));
+    }
 
     #[test]
     fn ctl_settings_from_env_only() {
