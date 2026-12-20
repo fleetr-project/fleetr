@@ -32,7 +32,7 @@
 //! detached container would keep serving a Pod the controller reschedules
 //! once this Node's lease lapses. A container that survives anyway (agent
 //! killed with SIGKILL, host crash) is re-adopted on the next start; see
-//! [`crate::oci_runtime`].
+//! the `oci_runtime` module (Linux only).
 //!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts

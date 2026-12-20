@@ -1,7 +1,9 @@
 //! `fleetr`: the single binary that links the crate repos.
 
 use clap::{Args, Parser, Subcommand};
-use fleetr::{agent, creds, ctl, dev, oci_runtime, peer, server};
+#[cfg(target_os = "linux")]
+use fleetr::oci_runtime;
+use fleetr::{agent, creds, ctl, dev, peer, server};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -10,6 +12,7 @@ use std::time::Duration;
 // Link every crate repo so a broken dependency fails this build.
 use fleetr_ctl as _;
 use fleetr_raft as _;
+#[cfg(target_os = "linux")]
 use fleetr_runtime as _;
 use fleetr_store as _;
 
@@ -219,8 +222,25 @@ fn load_config(
 enum RuntimeKind {
     /// In-memory fake: containers are bookkeeping only.
     Fake,
-    /// fleetr-runtime: real namespaces and cgroups; needs root.
+    /// fleetr-runtime: real namespaces and cgroups; needs root. Linux only:
+    /// on other platforms the agent exits with an error naming that limit
+    /// (kept in help so the failure is explicit, not a usage error).
     Oci,
+}
+
+/// Why `--runtime oci` cannot run on `os`, or `None` where it can. Pure so
+/// the non-Linux failure is unit-tested on Linux too (fleetr#32); the caller
+/// passes `std::env::consts::OS`.
+fn oci_unsupported_error(kind: RuntimeKind, os: &str) -> Option<String> {
+    match kind {
+        RuntimeKind::Fake => None,
+        RuntimeKind::Oci if os == "linux" => None,
+        RuntimeKind::Oci => Some(format!(
+            "--runtime oci is only supported on Linux, not on {os} \
+             (namespaces, cgroups and pivot_root have no equivalent there); \
+             use --runtime fake for dev/ctl on this platform"
+        )),
+    }
 }
 
 #[derive(Args)]
@@ -330,6 +350,9 @@ async fn main() {
             running.wait().await;
         }
         Command::Agent(a) => {
+            if let Some(msg) = oci_unsupported_error(a.runtime, std::env::consts::OS) {
+                fail(msg);
+            }
             let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
             let leaf = creds::read_leaf(&a.creds, &a.node)
                 .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.node)));
@@ -351,9 +374,17 @@ async fn main() {
                     agent::run(cfg, tls.client, rt, server::now_ms).await;
                 }
                 RuntimeKind::Oci => {
-                    let rt = oci_runtime::OciRuntime::new(&a.state_dir)
-                        .unwrap_or_else(|e| fail(format!("runtime: {e}")));
-                    agent::run(cfg, tls.client, rt, server::now_ms).await;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let rt = oci_runtime::OciRuntime::new(&a.state_dir)
+                            .unwrap_or_else(|e| fail(format!("runtime: {e}")));
+                        agent::run(cfg, tls.client, rt, server::now_ms).await;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = &a.state_dir;
+                        unreachable!("oci_unsupported_error rejected --runtime oci above");
+                    }
                 }
             }
         }
@@ -536,6 +567,20 @@ mod tests {
         // A node name without the agent it names is a usage error, not a
         // silently ignored flag.
         assert!(Cli::try_parse_from(["fleetr", "dev", "--agent-node", "agent-b"]).is_err());
+    }
+
+    #[test]
+    fn oci_runtime_is_linux_only_and_says_so() {
+        // fleetr#32: --runtime oci on macOS must fail clearly at startup,
+        // not fail to build and not silently fall back to the fake runtime.
+        assert_eq!(oci_unsupported_error(RuntimeKind::Oci, "linux"), None);
+        assert_eq!(oci_unsupported_error(RuntimeKind::Fake, "macos"), None);
+        assert_eq!(oci_unsupported_error(RuntimeKind::Fake, "linux"), None);
+        let msg = oci_unsupported_error(RuntimeKind::Oci, "macos")
+            .expect("oci on macos must be rejected");
+        assert!(msg.contains("only supported on Linux"), "{msg}");
+        assert!(msg.contains("macos"), "{msg}");
+        assert!(msg.contains("--runtime fake"), "{msg}");
     }
 
     #[test]

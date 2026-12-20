@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! The agent's runtime adapter on the real `fleetr-runtime`. Needs root (namespaces,
 //! mounts, cgroups) and skips with a message otherwise.
 
