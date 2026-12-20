@@ -175,6 +175,26 @@ fn run_sandbox() {
     assert_eq!(String::from_utf8(got).unwrap(), "hello\n");
     assert!(rt.take_output(&key).unwrap().is_empty());
 
+    // Agent restart (fleetr#30): forget the adapter without dropping it,
+    // as a SIGKILLed agent would leave the container running, then open a
+    // fresh adapter on the same state dir. The container must be adopted
+    // with its real spec and still Running — not stopped as an unknown
+    // orphan, not duplicated.
+    std::mem::forget(rt);
+    let mut rt = OciRuntime::new(&state).unwrap();
+    let listed = rt.list();
+    assert_eq!(listed.len(), 1, "restarted adapter adopts the container");
+    assert_eq!(listed[0].key, key);
+    assert_eq!(
+        listed[0].spec, spec,
+        "adopted with the spec it was started from"
+    );
+    assert_eq!(listed[0].state, ContainerState::Running);
+    assert!(
+        rt.start(&key, &spec).is_err(),
+        "adoption must not duplicate the container"
+    );
+
     rt.stop(&key).unwrap();
     assert!(rt.list().is_empty());
     assert!(

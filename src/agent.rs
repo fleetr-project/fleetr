@@ -25,6 +25,15 @@
 //! by a previous agent process are reclaimed the same way. A Failed Pod
 //! keeps its logs until it is deleted.
 //!
+//! Shutdown policy (fleetr#30): on SIGTERM/SIGINT the agent stops accepting
+//! new work, drains container output into the log segments, stops every
+//! container it started (the OCI adapter bounds each stop by its grace
+//! period), and exits 0. Stopping rather than detaching is deliberate: a
+//! detached container would keep serving a Pod the controller reschedules
+//! once this Node's lease lapses. A container that survives anyway (agent
+//! killed with SIGKILL, host crash) is re-adopted on the next start; see
+//! [`crate::oci_runtime`].
+//!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
 //! none, without needing the API, so a partitioned Node does not keep running Pods the
@@ -392,7 +401,45 @@ pub async fn sync_once<R: ContainerRuntime>(
     Ok(())
 }
 
-/// Run the agent forever.
+/// Graceful shutdown on SIGTERM/SIGINT (policy in the module docs): drain
+/// every container's output into its log segments, then stop every listed
+/// container. Returns how many containers were stopped; a stop failure is
+/// logged and does not block stopping the rest or exiting — the runtime
+/// keeps such a container registered, and the next agent start re-adopts
+/// and reconciles it. Bounded by the runtime's per-container stop grace.
+pub fn shutdown<R: ContainerRuntime>(rt: &mut R, state: &mut SyncState) -> usize {
+    pump_logs(state, rt);
+    let mut stopped = 0;
+    for container in rt.list() {
+        match rt.stop(&container.key) {
+            Ok(()) => stopped += 1,
+            Err(e) => eprintln!(
+                "fleetr agent: shutdown stop of {:?} failed: {e:?}",
+                container.key
+            ),
+        }
+    }
+    stopped
+}
+
+/// Resolve when the process is asked to stop: SIGINT everywhere, SIGTERM
+/// on Unix (what systemd and container runtimes send). The streams are
+/// created once, before the loop, so a signal arriving mid-tick is queued
+/// and acted on at the next loop iteration instead of killing the process
+/// with the default disposition.
+#[cfg(unix)]
+async fn stop_signal(
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = sigint.recv() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+/// Run the agent until SIGTERM/SIGINT, then shut down gracefully (see
+/// [`shutdown`]) and return, so the process exits 0.
 pub async fn run<R: ContainerRuntime>(
     cfg: AgentConfig,
     tls: Arc<ClientConfig>,
@@ -419,8 +466,43 @@ pub async fn run<R: ContainerRuntime>(
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
+    #[cfg(unix)]
+    let (mut sigint, mut sigterm) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        match (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
+            (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
+            // Without handlers SIGTERM keeps its default disposition and
+            // orphans containers; refuse to run that way.
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("fleetr agent: cannot install signal handlers: {e}");
+                return;
+            }
+        }
+    };
     loop {
-        every.tick().await;
+        #[cfg(unix)]
+        tokio::select! {
+            _ = every.tick() => {}
+            _ = stop_signal(&mut sigint, &mut sigterm) => {
+                eprintln!("fleetr agent: stop signal; stopping containers");
+                let stopped = shutdown(&mut rt, &mut state);
+                eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::select! {
+            _ = every.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("fleetr agent: stop signal; stopping containers");
+                let stopped = shutdown(&mut rt, &mut state);
+                eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
+                return;
+            }
+        }
         if lease.due(now_ms()) {
             // Stamp the renewal with the time the attempt began, not when the response
             // arrived (see fleetr_agent::lease module docs).
@@ -557,6 +639,31 @@ mod tests {
             pod: "a".into(),
             container: "c".into(),
         }
+    }
+
+    #[test]
+    fn shutdown_drains_output_and_stops_every_container() {
+        let mut pods = vec![pod("a", Some(NODE)), pod("b", Some(NODE))];
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        assert_eq!(rt.list().len(), 2);
+        rt.emit(&key(), b"final words\n");
+
+        // SIGTERM policy: no container is left running (orphaned), and
+        // output written since the last tick is drained before the stop.
+        assert_eq!(shutdown(&mut rt, &mut st), 2);
+        assert!(rt.list().is_empty(), "shutdown must stop every container");
+        assert_eq!(
+            st.logs.read(&key(), 0).unwrap(),
+            vec![(0, b"started img\nfinal words\n".to_vec())]
+        );
+        // Idempotent: a second signal during shutdown stops nothing more.
+        assert_eq!(shutdown(&mut rt, &mut st), 0);
     }
 
     #[test]
