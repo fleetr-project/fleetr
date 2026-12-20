@@ -11,7 +11,8 @@ platform — Linux (x86_64, aarch64) and macOS (arm64) — plus a
 `SHA256SUMS`, then verify and unpack:
 
 ```bash
-sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
+grep 'fleetr-vX.Y.Z-<target>.tar.gz' SHA256SUMS | sha256sum -c -
+# macOS instead: grep 'fleetr-vX.Y.Z-<target>.tar.gz' SHA256SUMS | shasum -a 256 -c -
 tar -xzf fleetr-vX.Y.Z-<target>.tar.gz
 ./fleetr --version             # reports the release version
 ```

@@ -73,6 +73,23 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
         release.contains("does not match Cargo.toml version"),
         "release must guard tag == crate version"
     );
+    // The release is created as a draft and published only after
+    // SHA256SUMS is attached, so a failed platform build cannot leave
+    // a public release with missing tarballs and no checksums.
+    assert!(
+        release.lines().any(|l| l.trim() == "--draft \\"),
+        "release must be created as a draft"
+    );
+    let sums_upload = release
+        .find("SHA256SUMS --clobber")
+        .expect("checksums job must upload SHA256SUMS");
+    let publish = release
+        .find("--draft=false")
+        .expect("checksums job must publish the draft release");
+    assert!(
+        publish > sums_upload,
+        "release must be published only after SHA256SUMS is attached"
+    );
     // Integrity: a SHA256SUMS file over the tarballs.
     assert!(
         release.contains("SHA256SUMS"),
@@ -116,5 +133,16 @@ fn readme_documents_install_and_oci_platform_limit() {
     assert!(
         readme.contains("--runtime oci") && readme.contains("Linux-only and needs root"),
         "install docs must state the oci Linux/root requirement"
+    );
+    // Verification must cover only the downloaded tarball: checking
+    // the whole SHA256SUMS file fails when the other platforms'
+    // tarballs are absent, even if the downloaded one is intact.
+    assert!(
+        readme.contains("| sha256sum -c -"),
+        "install docs must verify only the downloaded tarball"
+    );
+    assert!(
+        !readme.contains("sha256sum -c SHA256SUMS"),
+        "install docs must not check SHA256SUMS entries for absent tarballs"
     );
 }
