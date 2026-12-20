@@ -129,10 +129,8 @@ ctl get pod                                # empty: Pods are cleaned up
 `--exclude-reason lease` hides the agent's lease renewals, which otherwise
 dominate `audit` output.
 
-One command that does **not** work yet: `ctl logs <pod>` against a real
-cluster fails with `logs: the API does not serve Pod logs yet`. Pod output
-currently lives only in the agent's on-disk log segments; serving it through
-the API is fleetr#36.
+`ctl logs <pod>` prints a Pod's container output, served through the API
+from the agent of the Node it runs on.
 
 ## 6. Stop and resume
 

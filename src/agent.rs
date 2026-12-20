@@ -26,7 +26,10 @@
 //! bound. Once a Pod is deleted or no longer assigned to this Node and its
 //! containers have stopped, its log directory is removed; directories left
 //! by a previous agent process are reclaimed the same way. A Failed Pod
-//! keeps its logs until it is deleted.
+//! keeps its logs until it is deleted. The segments are served to the API
+//! servers on the log listener ([`crate::logs`]); its bound address is
+//! registered in the Node's `status.logAddress` so `ctl logs` can reach it
+//! through the API.
 //!
 //! Shutdown policy (fleetr#30): on SIGTERM/SIGINT the agent stops accepting
 //! new work, drains container output into the log segments, stops every
@@ -54,6 +57,7 @@
 //! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
+use crate::server::Tls;
 use fleetr_agent::{
     apply, plan_with_backoff, BackoffConfig, Caps, ContainerRuntime, LeaseRenewer, NetProbeRunner,
     Op, PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
@@ -64,11 +68,9 @@ use fleetr_api::types::{
     Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus,
     Resources,
 };
-use rustls::ClientConfig;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,11 @@ pub struct AgentConfig {
     pub lease_ttl: Duration,
     /// Root of the per-Pod log segments (`<log_dir>/<pod>/<container>/`).
     pub log_dir: PathBuf,
+    /// Address the Pod log listener binds and registers in the Node's
+    /// `status.logAddress`. Port 0 picks an ephemeral port and registers the
+    /// bound address; the address must be reachable from the API servers, so
+    /// a multi-host deployment sets it to a routable address.
+    pub log_addr: SocketAddr,
 }
 
 /// Log retention per container: 1 MiB segments, 10 MiB in total. The pump
@@ -301,11 +308,24 @@ where
 /// after the Node, or rewrite it with `renew_time_ms` stamped on the agent's
 /// clock (`now_ms`). A conflict with a concurrent write is retried from a fresh
 /// read (see [`RENEW_ATTEMPTS`]).
-async fn renew(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result<(), ClientError> {
-    retry_on_conflict(RENEW_ATTEMPTS, || renew_once(servers, cfg, now_ms)).await
+async fn renew(
+    servers: &Servers,
+    cfg: &AgentConfig,
+    log_address: Option<&str>,
+    now_ms: u64,
+) -> Result<(), ClientError> {
+    retry_on_conflict(RENEW_ATTEMPTS, || {
+        renew_once(servers, cfg, log_address, now_ms)
+    })
+    .await
 }
 
-async fn renew_once(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result<(), ClientError> {
+async fn renew_once(
+    servers: &Servers,
+    cfg: &AgentConfig,
+    log_address: Option<&str>,
+    now_ms: u64,
+) -> Result<(), ClientError> {
     // Lease first, then the Node: between the two writes the Node is exactly as
     // live as it was before the renewal (not ready, or ready with the previous
     // Lease), never ready with an expired Lease, which a controller pass in
@@ -325,8 +345,9 @@ async fn renew_once(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result
                     })
                     .await?;
             }
-            if !n.status.ready {
+            if !n.status.ready || n.status.log_address.as_deref() != log_address {
                 n.status.ready = true;
+                n.status.log_address = log_address.map(String::from);
                 servers
                     .try_each(|c| {
                         let n = n.clone();
@@ -345,7 +366,10 @@ async fn renew_once(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result
                     capacity: cfg.capacity,
                     unschedulable: false,
                 },
-                status: NodeStatus { ready: true },
+                status: NodeStatus {
+                    ready: true,
+                    log_address: log_address.map(String::from),
+                },
             };
             let mut created = servers
                 .try_each(|c| {
@@ -354,6 +378,7 @@ async fn renew_once(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result
                 })
                 .await?;
             created.status.ready = true;
+            created.status.log_address = log_address.map(String::from);
             servers
                 .try_each(|c| {
                     let n = created.clone();
@@ -490,12 +515,7 @@ async fn stop_signal(
 
 /// Run the agent until SIGTERM/SIGINT, then shut down gracefully (see
 /// [`shutdown`]) and return, so the process exits 0.
-pub async fn run<R: ContainerRuntime>(
-    cfg: AgentConfig,
-    tls: Arc<ClientConfig>,
-    rt: R,
-    now_ms: impl Fn() -> u64,
-) {
+pub async fn run<R: ContainerRuntime>(cfg: AgentConfig, tls: Tls, rt: R, now_ms: impl Fn() -> u64) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -527,17 +547,38 @@ pub async fn run<R: ContainerRuntime>(
 /// installed here would also fire for the owner's own shutdown.
 pub async fn run_until<R: ContainerRuntime>(
     cfg: AgentConfig,
-    tls: Arc<ClientConfig>,
+    tls: Tls,
     mut rt: R,
     now_ms: impl Fn() -> u64,
     stop: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(stop);
+    // The Pod log listener: bind first so the registered address is the bound
+    // one (port 0 is ephemeral). A bind failure is not fatal to the agent --
+    // Pods still run -- but `ctl logs` then reports no registered address.
+    let (log_task, log_address) = match tokio::net::TcpListener::bind(cfg.log_addr).await {
+        Ok(listener) => {
+            let bound = listener.local_addr().ok();
+            let task = tokio::spawn(crate::logs::serve(
+                listener,
+                tls.server.clone(),
+                cfg.log_dir.clone(),
+            ));
+            (Some(task), bound.map(|a| a.to_string()))
+        }
+        Err(e) => {
+            eprintln!(
+                "fleetr agent: cannot bind the Pod log listener on {}: {e}; ctl logs will not work",
+                cfg.log_addr
+            );
+            (None, None)
+        }
+    };
     let clients: Vec<Client> = cfg
         .servers
         .iter()
         .filter_map(|(addr, name)| {
-            Client::new(*addr, name, tls.clone())
+            Client::new(*addr, name, tls.client.clone())
                 .map_err(|e| eprintln!("fleetr agent: ignoring server {addr}: {e:?}"))
                 .ok()
         })
@@ -557,6 +598,9 @@ pub async fn run_until<R: ContainerRuntime>(
         tokio::select! {
             _ = every.tick() => {}
             _ = &mut stop => {
+                if let Some(task) = &log_task {
+                    task.abort();
+                }
                 eprintln!("fleetr agent: stop signal; stopping containers");
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
@@ -567,7 +611,7 @@ pub async fn run_until<R: ContainerRuntime>(
             // Stamp the renewal with the time the attempt began, not when the response
             // arrived (see fleetr_agent::lease module docs).
             let started = now_ms();
-            match renew(&servers, &cfg, started).await {
+            match renew(&servers, &cfg, log_address.as_deref(), started).await {
                 Ok(()) => lease.renewed(started),
                 Err(e) => eprintln!("fleetr agent: lease renewal failed: {e:?}"),
             }
@@ -605,6 +649,7 @@ mod tests {
     use fleetr_agent::{ContainerKey, ContainerState};
     use fleetr_api::types::{Container, PodPhase, PodSpec, PodStatus, Probe};
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
     const NODE: &str = "n1";
 
@@ -1072,6 +1117,7 @@ mod tests {
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
         };
         let mut rt = FakeRuntime::default();
         rt.start(&key(), &pod("a", Some(NODE)).spec.containers[0])
@@ -1324,7 +1370,10 @@ mod tests {
                     },
                     unschedulable: false,
                 },
-                status: NodeStatus { ready: false },
+                status: NodeStatus {
+                    ready: false,
+                    log_address: None,
+                },
             },
             Audit::new("admin", None),
         )
@@ -1359,9 +1408,11 @@ mod tests {
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
-        rt.block_on(renew(&servers, &cfg, 1_000)).unwrap();
+        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 1_000))
+            .unwrap();
 
         let get = |name: &'static str| {
             rt.block_on(servers.try_each(|c| async move { c.get::<Node>(name, At::Latest).await }))
@@ -1373,6 +1424,11 @@ mod tests {
         };
         let node = get("agent-a");
         assert!(node.status.ready, "ready must land via update_status");
+        assert_eq!(
+            node.status.log_address.as_deref(),
+            Some("127.0.0.1:7443"),
+            "the log address is registered with readiness"
+        );
         assert_eq!(node.spec.capacity, cfg.capacity);
         let lease = get_lease("agent-a");
         assert_eq!(lease.spec.renew_time_ms, 1_000, "renewal creates the Lease");
@@ -1380,7 +1436,8 @@ mod tests {
         // A second renewal rewrites only the Lease: the Node object (already
         // ready, capacity unchanged) keeps its resourceVersion, so Node
         // rewrites no longer carry the lease.
-        rt.block_on(renew(&servers, &cfg, 2_000)).unwrap();
+        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 2_000))
+            .unwrap();
         assert_eq!(
             get("agent-a").metadata.resource_version,
             node.metadata.resource_version,
@@ -1414,7 +1471,8 @@ mod tests {
         let admin = Client::new(addr, "node-1", admin_tls).unwrap();
         rt.block_on(admin.delete::<Node>("agent-a", None, Some("test")))
             .unwrap();
-        rt.block_on(renew(&servers, &cfg, 3_000)).unwrap();
+        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 3_000))
+            .unwrap();
         assert!(get("agent-a").status.ready, "fresh Node must end ready");
         assert_eq!(get_lease("agent-a").spec.renew_time_ms, 3_000);
     }
@@ -1465,6 +1523,7 @@ mod tests {
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.

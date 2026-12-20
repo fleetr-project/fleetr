@@ -163,14 +163,16 @@ anywhere readable.
 
 ## `ctl logs` fails
 
-**Cause.** Expected today: `logs: the API does not serve Pod logs yet`. The
-API has no log route; container output is captured into per-Pod segments on
-the agent host only (fleetr#36 adds the network path).
+**Cause.** The error says which: the Pod is unknown/deleted, not scheduled
+yet, its Node's agent registered no log address (agent down, or an agent
+predating log serving), the agent is unreachable at its registered
+`status.logAddress` (check the agent's `--log-addr` is reachable from the API
+servers), or the logs were already reclaimed after the Pod left the Node.
 
-**Fix.** Read the segments on the agent host under `--log-dir` (default
-`/var/lib/fleetr/logs`, layout `<log-dir>/<pod>/<container>/`). For the
-`fleetr dev --with-agent` fake runtime nothing executes, so there is no
-output to read.
+**Fix.** Check `ctl get node` for `status.logAddress` and that the agent is
+running with a `--log-addr` the servers can dial. The segments themselves
+live on the agent host under `--log-dir` (default `/var/lib/fleetr/logs`,
+layout `<log-dir>/<pod>/<container>/`).
 
 ## Time-travel read fails: too old, or in the future
 

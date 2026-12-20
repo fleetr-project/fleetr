@@ -67,7 +67,7 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Option
 /// The member a peer certificate speaks for: its sole DNS SAN must be the canonical
 /// `node-<id>` fleetr-pki issues. Anything else — no SAN, several names, a non-member
 /// identity like `admin`, a non-canonical `node-01` — speaks for nobody.
-fn peer_node_id(cert_der: &[u8]) -> Option<NodeId> {
+pub(crate) fn peer_node_id(cert_der: &[u8]) -> Option<NodeId> {
     use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
     let san = cert.subject_alternative_name().ok()??;

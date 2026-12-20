@@ -194,10 +194,15 @@ agent lease renewals.
 fleetr ctl logs <POD>
 ```
 
-**Not served over the network yet.** Against a real cluster this currently
-fails with `logs: the API does not serve Pod logs yet`; Pod output lives in
-the agent's on-disk log segments (`<log-dir>/<pod>/<container>/`, default
-`/var/lib/fleetr/logs`). Wiring the API route is fleetr#36.
+Prints the Pod's whole captured container output (all containers, in
+container-name order), served through the API from the agent of the Node the
+Pod is bound to. The agent captures output into on-disk log segments
+(`<log-dir>/<pod>/<container>/`, default `/var/lib/fleetr/logs`) and serves
+them on its `--log-addr` listener, registered in the Node's
+`status.logAddress`. Errors are distinct: an unknown or deleted Pod is
+not-found; an unscheduled Pod, a Node whose agent registered no log address,
+an unreachable agent, and logs already reclaimed each say so. There is no
+`--tail`/`-f` yet.
 
 ### `audit` — show who changed what and why
 

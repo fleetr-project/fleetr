@@ -355,6 +355,10 @@ pub async fn start_with(
         outbox_tx,
     );
 
+    // Pod logs: the API route dials the bound Node's agent through this fetcher.
+    server.set_log_fetcher(Arc::new(crate::logs::AgentLogFetcher::new(
+        tls.client.clone(),
+    )));
     let api_addr = api.local_addr()?;
     // With a local wire there is no peer socket; report the API address in its place.
     let peer_addr = match &wire {

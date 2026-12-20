@@ -37,7 +37,7 @@ Issue references: `r#n` = `fleetr-project/fleetr-raft#n`, etc. `f#n` = `fleetr-p
 | `fleetr dev` | fleetr | f#8 |
 | End-to-end acceptance script | fleetr | f#5 |
 
-Known gaps carried into Phase 2: ctl logs streaming through the API (f#36); examples/shop.k Pods actually starting (f#23).
+Known gaps carried into Phase 2: `ctl logs -f` streaming (whole-log fetch through the API landed with f#36); examples/shop.k Pods actually starting (f#23).
 
 ## Phase 2 (f#5 closed, phase open)
 Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist and have landed design plus first slices (sans-IO cores and planners); wiring them into the integration binary is tracked by the open `fleetr` Issues. Pod networking and the registry client are planned as epics in `fleetr-runtime` (runtime#14, runtime#15) for the planner to split.

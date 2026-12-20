@@ -6,6 +6,7 @@
 //! - [`dev`]: `fleetr dev`, three nodes in one process.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
+//! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - `oci_runtime` (Linux only): the agent's container runtime on `fleetr-runtime`.
 //! - [`ctl`]: `fleetr ctl` over the mutual-TLS API.
 
@@ -14,6 +15,7 @@ pub mod controller;
 pub mod creds;
 pub mod ctl;
 pub mod dev;
+pub mod logs;
 #[cfg(target_os = "linux")]
 pub mod oci_runtime;
 pub mod peer;
