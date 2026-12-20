@@ -203,8 +203,10 @@ enum RuntimeKind {
 
 #[derive(Args)]
 struct AgentArgs {
-    /// Container runtime. With `oci`, a container's image must be `rootfs:<dir>`.
-    #[arg(long, value_enum, default_value_t = RuntimeKind::Fake)]
+    /// Container runtime (required; there is no default, so an agent never
+    /// silently runs the bookkeeping-only fake). With `oci`, a container's
+    /// image must be `rootfs:<dir>`.
+    #[arg(long, value_enum, required = true)]
     runtime: RuntimeKind,
     /// Where the `oci` runtime keeps per-container files.
     #[arg(long, default_value = "/var/lib/fleetr/containers")]
@@ -450,7 +452,7 @@ async fn main() {
                 dev::ADMIN
             );
             eprintln!(
-                "  fleetr agent --node {} --creds {}{servers}",
+                "  fleetr agent --runtime fake --node {} --creds {}{servers}",
                 dev::AGENT,
                 cluster.dir.display()
             );
@@ -482,6 +484,38 @@ mod tests {
     #[test]
     fn cli_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn agent_requires_an_explicit_runtime() {
+        // Omitting --runtime must be a usage error naming the flag, never a
+        // silent fall-back to the bookkeeping-only fake runtime (fleetr#25).
+        let base = [
+            "fleetr",
+            "agent",
+            "--node",
+            "agent-a",
+            "--creds",
+            "pki",
+            "--server",
+            "127.0.0.1:7001=node-1",
+        ];
+        let Err(err) = Cli::try_parse_from(base) else {
+            panic!("agent without --runtime parsed")
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(
+            err.to_string().contains("--runtime"),
+            "usage error does not name --runtime: {err}"
+        );
+        for (flag, want_fake) in [("fake", true), ("oci", false)] {
+            let cli = Cli::try_parse_from(base.iter().copied().chain(["--runtime", flag]))
+                .unwrap_or_else(|e| panic!("agent --runtime {flag} did not parse: {e}"));
+            let Command::Agent(a) = cli.command else {
+                panic!("not agent")
+            };
+            assert_eq!(matches!(a.runtime, RuntimeKind::Fake), want_fake);
+        }
     }
 
     fn parse_ctl(args: &[&str]) -> CtlArgs {
