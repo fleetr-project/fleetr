@@ -36,34 +36,56 @@ pub enum Step {
     MarkNodeNotReady(String),
     DeletePod(String),
     CreatePod(Pod),
-    Bind { pod: String, node: String },
+    Bind {
+        pod: String,
+        node: String,
+    },
+    UpdateDeploymentStatus {
+        name: String,
+        replicas: u64,
+        ready_replicas: u64,
+    },
 }
 
 /// What to do now. Reconcile actions win over binds: a bind decided from a snapshot that
 /// reconcile is about to change would be stale, so binds wait for the next pass.
+///
+/// A status update is the exception. Its counts were observed before this pass's
+/// creates/deletes, so while those are in flight it waits for a quieter pass rather
+/// than writing counts that are already stale; but it never blocks binds, or a
+/// Deployment whose status counts differ would starve scheduling on every pass.
+/// Binds do not change the counts, so the two run together.
 pub fn plan_pass(s: &State) -> Vec<Step> {
-    // shortcut: UpdateDeploymentStatus is dropped until fleetr#28 wires it to a
-    // write; it must not block binds, or a Deployment whose status counts differ
-    // would starve scheduling on every pass.
-    let steps: Vec<Step> = reconcile(s)
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::MarkNodeNotReady { node } => Some(Step::MarkNodeNotReady(node)),
-            Action::DeletePod { name } => Some(Step::DeletePod(name)),
-            Action::CreatePod(p) => Some(Step::CreatePod(p)),
-            Action::UpdateDeploymentStatus { .. } => None,
-        })
-        .collect();
+    let mut steps = Vec::new();
+    let mut status_steps = Vec::new();
+    for a in reconcile(s) {
+        match a {
+            Action::MarkNodeNotReady { node } => steps.push(Step::MarkNodeNotReady(node)),
+            Action::DeletePod { name } => steps.push(Step::DeletePod(name)),
+            Action::CreatePod(p) => steps.push(Step::CreatePod(p)),
+            Action::UpdateDeploymentStatus {
+                name,
+                replicas,
+                ready_replicas,
+            } => status_steps.push(Step::UpdateDeploymentStatus {
+                name,
+                replicas,
+                ready_replicas,
+            }),
+        }
+    }
     if !steps.is_empty() {
         return steps;
     }
-    fleetr_sched::schedule(&s.nodes, &s.pods)
+    let mut steps: Vec<Step> = fleetr_sched::schedule(&s.nodes, &s.pods)
         .into_iter()
         .map(|b| Step::Bind {
             pod: b.pod,
             node: b.node,
         })
-        .collect()
+        .collect();
+    steps.extend(status_steps);
+    steps
 }
 
 /// Node lease times on the leader's clock. See the module docs.
@@ -182,6 +204,27 @@ pub async fn run_pass(
                 client.delete::<Pod>(name, rv, reason).await.map(|_| ())
             }
             Step::CreatePod(pod) => client.create(pod, reason).await.map(|_| ()),
+            Step::UpdateDeploymentStatus {
+                name,
+                replicas,
+                ready_replicas,
+            } => {
+                let Some(deployment) = state.deployments.iter().find(|d| &d.metadata.name == name)
+                else {
+                    continue;
+                };
+                // Same CAS pattern as MarkNodeNotReady: the listed
+                // resourceVersion is the expected version, so a concurrent
+                // write conflicts, counts as a lost race, and the next pass
+                // recomputes the counts from a fresh list.
+                let mut deployment = deployment.clone();
+                deployment.status.replicas = *replicas;
+                deployment.status.ready_replicas = *ready_replicas;
+                client
+                    .update_status(&deployment, Some("status"))
+                    .await
+                    .map(|_| ())
+            }
             Step::Bind { pod, node } => {
                 // `spec.nodeName` is immutable on a plain update; the bind
                 // endpoint sets it atomically against both objects' revisions.
@@ -312,10 +355,54 @@ mod tests {
             })
             .collect();
         let steps = plan_pass(&state(vec![node("n1", 5)], pods, &[("n1", 0)], 10));
-        assert_eq!(steps.len(), 2);
-        assert!(steps
-            .iter()
-            .all(|s| matches!(s, Step::Bind { node, .. } if node == "n1")));
+        // Both binds land in this pass; the stale status counts (0/0 observed
+        // as 2 live, 0 ready) ride along instead of blocking scheduling.
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| matches!(s, Step::Bind { node, .. } if node == "n1"))
+                .count(),
+            2,
+            "{steps:?}"
+        );
+        assert!(
+            steps.contains(&Step::UpdateDeploymentStatus {
+                name: "web".into(),
+                replicas: 2,
+                ready_replicas: 0,
+            }),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn deployment_status_is_planned_from_ready_pods_and_quiet_when_steady() {
+        // Two Running, Ready Pods but status still 0/0: one status step with
+        // the observed counts, nothing else.
+        let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
+        assert_eq!(
+            plan_pass(&s),
+            vec![Step::UpdateDeploymentStatus {
+                name: "web".into(),
+                replicas: 2,
+                ready_replicas: 2,
+            }]
+        );
+        // Once status matches the observation, a steady pass plans nothing:
+        // no repeated status writes.
+        s.deployments[0].status.replicas = 2;
+        s.deployments[0].status.ready_replicas = 2;
+        assert!(plan_pass(&s).is_empty(), "{:?}", plan_pass(&s));
+        // One Pod not ready: ready_replicas drops, replicas does not.
+        s.pods[0].status.ready = false;
+        assert_eq!(
+            plan_pass(&s),
+            vec![Step::UpdateDeploymentStatus {
+                name: "web".into(),
+                replicas: 2,
+                ready_replicas: 1,
+            }]
+        );
     }
 
     /// The Deployment's two Pods as a pass creates them (owner recorded), then
@@ -530,14 +617,15 @@ mod tests {
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
         assert_eq!(tracker.leases()["n1"], 1_000);
-        // Second pass binds both Pods to n1 in the same pass.
+        // Second pass binds both Pods to n1 in the same pass, and writes the
+        // Deployment status (2 live, 0 ready) alongside the binds.
         let report = rt
             .block_on(run_pass(&client, &mut tracker, &mut own, 1_100, 3_000))
             .unwrap();
         assert_eq!(
             report,
             PassReport {
-                written: 2,
+                written: 3,
                 lost_races: 0
             }
         );
@@ -664,14 +752,108 @@ mod tests {
         }));
 
         // The replacements are the current incarnation's: the next pass binds
-        // them instead of collecting them.
-        assert_eq!(pass(1_400).written, 2);
+        // them instead of collecting them (plus the Deployment status write:
+        // 2 live, 0 ready).
+        assert_eq!(pass(1_400).written, 3);
         let pods = pod_names(&client);
         assert_eq!(pods.len(), 2);
         assert!(
             pods.iter()
                 .all(|p| p.spec.node_name.as_deref() == Some("n1")),
             "replacement Pods are bound, not collected: {pods:?}"
+        );
+    }
+
+    /// End to end through the API (fleetr#28): once the Deployment's Pods are
+    /// Running and Ready, a pass writes status.replicas / status.readyReplicas
+    /// so `ctl get deployment` READY is real, and a steady cluster then
+    /// produces no further status writes (the audit log does not grow).
+    #[test]
+    fn run_pass_writes_deployment_status_once_pods_are_ready() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::{At, AuditFilter, Server};
+        use fleetr_api::types::PodPhase;
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut api = Api::new();
+        let created = api
+            .create(node("n1", 0), Audit::new("admin", None))
+            .unwrap();
+        let mut ready = created;
+        ready.status.ready = true;
+        api.update_status(ready, Audit::new("admin", None)).unwrap();
+        api.create(deployment(2), Audit::new("admin", None))
+            .unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+        let client = Client::new(addr, "node-1", client_tls).unwrap();
+
+        let mut tracker = LeaseTracker::default();
+        let mut own = BTreeSet::new();
+        let mut pass = |now_ms: u64| {
+            rt.block_on(run_pass(&client, &mut tracker, &mut own, now_ms, 3_000))
+                .unwrap()
+        };
+        let get_deployment = |client: &Client| {
+            rt.block_on(client.get::<Deployment>("web", At::Latest))
+                .unwrap()
+        };
+
+        // Create, then bind (+ status 2 live / 0 ready alongside the binds).
+        assert_eq!(pass(1_000).written, 2);
+        assert_eq!(pass(1_100).written, 3);
+        let d = get_deployment(&client);
+        assert_eq!((d.status.replicas, d.status.ready_replicas), (2, 0));
+
+        // The agent reports both Pods Running and Ready.
+        let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
+        for mut pod in pods {
+            pod.status.phase = PodPhase::Running;
+            pod.status.ready = true;
+            rt.block_on(client.update_status(&pod, Some("status")))
+                .unwrap();
+        }
+
+        // One pass writes the ready counts; READY now matches the Pods.
+        assert_eq!(pass(1_200).written, 1);
+        let d = get_deployment(&client);
+        assert_eq!((d.status.replicas, d.status.ready_replicas), (2, 2));
+
+        // Steady state: no write, no new audit entry for the Deployment.
+        let audit_len = |client: &Client| {
+            rt.block_on(client.audit(&AuditFilter {
+                prefix: "Deployment/web".into(),
+                actor: None,
+                from_rev: None,
+                to_rev: None,
+            }))
+            .unwrap()
+            .len()
+        };
+        let before = audit_len(&client);
+        assert_eq!(pass(1_300).written, 0);
+        assert_eq!(audit_len(&client), before, "steady pass must not write");
+        assert_eq!(
+            get_deployment(&client).metadata.resource_version,
+            d.metadata.resource_version
         );
     }
 
