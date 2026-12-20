@@ -256,6 +256,11 @@ struct AgentArgs {
     /// Where the agent keeps per-Pod log segments.
     #[arg(long, default_value = "/var/lib/fleetr/logs")]
     log_dir: PathBuf,
+    /// Address the agent serves Pod logs on for `ctl logs` (registered in the
+    /// Node's status; must be reachable from the API servers). Port 0 picks an
+    /// ephemeral port.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    log_addr: SocketAddr,
     /// Node name; the certificate identity must be the same.
     #[arg(long)]
     node: String,
@@ -367,18 +372,19 @@ async fn main() {
                 tick: Duration::from_millis(200),
                 lease_ttl: Duration::from_secs(3),
                 log_dir: a.log_dir.clone(),
+                log_addr: a.log_addr,
             };
             match a.runtime {
                 RuntimeKind::Fake => {
                     let rt = fleetr_agent::sync::fake::FakeRuntime::default();
-                    agent::run(cfg, tls.client, rt, server::now_ms).await;
+                    agent::run(cfg, tls, rt, server::now_ms).await;
                 }
                 RuntimeKind::Oci => {
                     #[cfg(target_os = "linux")]
                     {
                         let rt = oci_runtime::OciRuntime::new(&a.state_dir)
                             .unwrap_or_else(|e| fail(format!("runtime: {e}")));
-                        agent::run(cfg, tls.client, rt, server::now_ms).await;
+                        agent::run(cfg, tls, rt, server::now_ms).await;
                     }
                     #[cfg(not(target_os = "linux"))]
                     {

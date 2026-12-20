@@ -352,11 +352,12 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 tick: cfg.tick,
                 lease_ttl: Duration::from_secs(3),
                 log_dir: cfg.dir.join("logs"),
+                log_addr: "127.0.0.1:0".parse().unwrap(),
             };
             let (stop, stopped) = oneshot::channel();
             let handle = tokio::spawn(agent::run_until(
                 agent_cfg,
-                tls.client,
+                tls,
                 fleetr_agent::sync::fake::FakeRuntime::default(),
                 server::now_ms,
                 async move {

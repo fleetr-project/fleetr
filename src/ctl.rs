@@ -7,9 +7,8 @@
 //! a closed stdout (`| head`) ends the stream cleanly, and [`wait_idle`] paces the
 //! polls and stops on Ctrl-C or a closed stdout.
 //!
-//! shortcut: `logs` is not served over the network yet (the API has no log route; Pod
-//! logs live in the agent's segments). Adding the route and wiring it here is
-//! fleetr#36.
+//! `logs` is served through the API (`GET /v1/Pod/{name}/logs`), which fetches
+//! the output from the agent of the Node the Pod is bound to.
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
@@ -314,10 +313,21 @@ impl Client for NetClient {
         entries.into_iter().map(event_of).collect()
     }
 
-    fn logs(&self, _pod: &str) -> Result<String, Error> {
-        Err(Error::Manifest(
-            "logs: the API does not serve Pod logs yet".into(),
-        ))
+    fn logs(&self, pod: &str) -> Result<String, Error> {
+        // Not `try_each`: an `Unavailable` here is the route's answer (Pod not
+        // scheduled, agent unreachable, logs reclaimed), and retrying it on the
+        // next server would only repeat the same agent fetch. Only a transport
+        // failure (this server never answered) fails over.
+        let mut last = ClientError::Transport("no API server configured".into());
+        for c in &self.servers {
+            let pod = pod.to_string();
+            match self.handle.block_on(async move { c.pod_logs(&pod).await }) {
+                Err(e @ ClientError::Transport(_)) => last = e,
+                Err(e) => return Err(convert(e)),
+                Ok(v) => return Ok(v),
+            }
+        }
+        Err(convert(last))
     }
 
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {

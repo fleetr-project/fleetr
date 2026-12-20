@@ -1,0 +1,352 @@
+//! Pod log serving: the agent's log listener and the server's fetcher for it.
+//!
+//! `ctl logs` goes through the API (`GET /v1/Pod/{name}/logs`); the API server
+//! resolves Pod -> Node -> `status.logAddress` and calls the [`LogFetcher`]
+//! installed here ([`AgentLogFetcher`]), which dials the agent. The agent
+//! ([`serve`]) answers from its on-disk log segments
+//! ([`fleetr_agent::PodLogs`] under the agent's `--log-dir`).
+//!
+//! The wire is the peer transport's shape: one length-prefixed frame each way
+//! over mutual TLS. The request frame is the Pod name; the response frame is a
+//! JSON [`Response`]. Only a server member certificate (`node-<id>`, as on the
+//! peer port) may fetch: the API route is Admin-only, and the agent does not
+//! serve logs to admin or agent identities directly, so authorization has one
+//! door. The dialing side verifies the agent's certificate against the Node
+//! name, so a stale `logAddress` pointing at another Node's agent fails the
+//! handshake instead of returning the wrong Pod's logs.
+//!
+//! shortcut: whole-log fetch only, capped at [`MAX_LOG_BYTES`] keeping the
+//! tail. Add tail/limit and `logs -f` streaming with the fleetr-logs platform
+//! when a caller needs them.
+
+use crate::agent::LOG_CAPS;
+use crate::peer::{peer_node_id, read_frame};
+use fleetr_agent::{ContainerKey, PodLogs};
+use fleetr_api::http::LogFetcher;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ServerConfig};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+/// Largest log body one fetch returns; older output beyond it is dropped and
+/// the truncation is marked in the text. Per-container retention is already
+/// capped (see `LOG_CAPS`), so this only binds multi-container Pods.
+pub const MAX_LOG_BYTES: usize = 16 << 20;
+/// Bound on one fetch: connect, handshake, request and the whole response.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on the agent side's TLS handshake and request frame.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One response frame from the agent's log listener.
+#[derive(Debug, Serialize, Deserialize)]
+enum Response {
+    Logs { logs: String },
+    Error { error: String },
+}
+
+fn frame(body: &[u8]) -> Vec<u8> {
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+/// The server side: dials the agent at the address its Node registered.
+pub struct AgentLogFetcher {
+    tls: Arc<ClientConfig>,
+}
+
+impl AgentLogFetcher {
+    pub fn new(tls: Arc<ClientConfig>) -> AgentLogFetcher {
+        AgentLogFetcher { tls }
+    }
+
+    async fn fetch_inner(&self, node: &str, address: &str, pod: &str) -> Result<String, String> {
+        let addr: SocketAddr = address
+            .parse()
+            .map_err(|_| format!("registered log address {address:?} is not a socket address"))?;
+        let name = ServerName::try_from(node.to_string())
+            .map_err(|e| format!("Node name {node:?} is not a certificate identity: {e}"))?;
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("agent unreachable: {e}"))?;
+        let mut stream = TlsConnector::from(self.tls.clone())
+            .connect(name, tcp)
+            .await
+            .map_err(|e| format!("agent TLS handshake failed: {e}"))?;
+        stream
+            .write_all(&frame(pod.as_bytes()))
+            .await
+            .map_err(|e| format!("sending the log request failed: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("sending the log request failed: {e}"))?;
+        let body = read_frame(&mut stream)
+            .await
+            .map_err(|e| format!("reading the agent's answer failed: {e}"))?
+            .ok_or_else(|| "agent closed the connection without answering".to_string())?;
+        match serde_json::from_slice::<Response>(&body)
+            .map_err(|e| format!("agent answered with a malformed frame: {e}"))?
+        {
+            Response::Logs { logs } => Ok(logs),
+            Response::Error { error } => Err(error),
+        }
+    }
+}
+
+impl LogFetcher for AgentLogFetcher {
+    fn fetch<'a>(
+        &'a self,
+        node: &'a str,
+        address: &'a str,
+        pod: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::time::timeout(FETCH_TIMEOUT, self.fetch_inner(node, address, pod))
+                .await
+                .map_err(|_| format!("agent did not answer within {FETCH_TIMEOUT:?}"))?
+        })
+    }
+}
+
+/// The agent side: serve Pod logs from `log_dir` on `listener` forever.
+/// Connections without a server member certificate are dropped unanswered.
+pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathBuf) {
+    let acceptor = TlsAcceptor::from(tls);
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let (acceptor, log_dir) = (acceptor.clone(), log_dir.clone());
+        tokio::spawn(async move {
+            let Ok(Ok(mut stream)) =
+                tokio::time::timeout(SERVE_TIMEOUT, acceptor.accept(tcp)).await
+            else {
+                return;
+            };
+            let member = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|leaf| peer_node_id(leaf.as_ref()));
+            if member.is_none() {
+                eprintln!("fleetr agent: dropping log connection without a member certificate");
+                return;
+            }
+            let request = tokio::time::timeout(SERVE_TIMEOUT, read_frame(&mut stream)).await;
+            let Ok(Ok(Some(body))) = request else {
+                return;
+            };
+            let response = match std::str::from_utf8(&body) {
+                Ok(pod) => match read_pod_logs(&log_dir, pod) {
+                    Ok(logs) => Response::Logs { logs },
+                    Err(error) => Response::Error { error },
+                },
+                Err(_) => Response::Error {
+                    error: "log request is not a UTF-8 Pod name".into(),
+                },
+            };
+            let body = serde_json::to_vec(&response).expect("response always serializes");
+            let _ = stream.write_all(&frame(&body)).await;
+            let _ = stream.flush().await;
+        });
+    }
+}
+
+/// The whole captured output of `pod` under `log_dir`: every container's
+/// segments concatenated in container-name order. A Pod with no directory (or
+/// no container directory) has no logs here: they were reclaimed after the Pod
+/// left this Node, or never captured.
+pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
+    if pod.is_empty() || pod == "." || pod == ".." || pod.contains(['/', '\0']) {
+        return Err(format!("invalid Pod name {pod:?}"));
+    }
+    let pod_dir = log_dir.join(pod);
+    let mut containers: Vec<String> = match std::fs::read_dir(&pod_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("reading the log directory failed: {e}")),
+    };
+    if containers.is_empty() {
+        return Err(format!(
+            "logs of Pod {pod} are no longer on this Node: reclaimed after the Pod \
+             left it, or never captured"
+        ));
+    }
+    containers.sort();
+    let logs = PodLogs::new(log_dir, LOG_CAPS);
+    let mut out = Vec::new();
+    for container in &containers {
+        let key = ContainerKey {
+            pod: pod.to_string(),
+            container: container.clone(),
+        };
+        let records = logs
+            .read(&key, 0)
+            .map_err(|e| format!("reading logs of container {container} failed: {e:?}"))?;
+        for (_, record) in records {
+            out.extend(record);
+        }
+    }
+    Ok(cap_tail(String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// Keep at most [`MAX_LOG_BYTES`] of `logs`, dropping the head and marking the
+/// truncation, on a char boundary.
+fn cap_tail(logs: String) -> String {
+    if logs.len() <= MAX_LOG_BYTES {
+        return logs;
+    }
+    let mut cut = logs.len() - MAX_LOG_BYTES;
+    while !logs.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("[fleetr: older log output truncated]\n{}", &logs[cut..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetr_agent::sync::fake::FakeRuntime;
+    use fleetr_agent::ContainerRuntime;
+
+    fn tmp(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("fleetr-logs-{}-{name}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Capture `output` as container `container` of Pod `pod` in real segments.
+    fn capture(root: &Path, pod: &str, container: &str, output: &[u8]) {
+        let mut rt = FakeRuntime::default();
+        let key = ContainerKey {
+            pod: pod.into(),
+            container: container.into(),
+        };
+        let mut logs = PodLogs::new(root, LOG_CAPS);
+        let spec = fleetr_api::types::Container {
+            name: container.into(),
+            image: "img".into(),
+            ..Default::default()
+        };
+        rt.start(&key, &spec).unwrap();
+        rt.emit(&key, output);
+        assert!(logs.pump(&mut rt).is_empty());
+    }
+
+    #[test]
+    fn read_pod_logs_concatenates_containers_in_name_order() {
+        let root = tmp("order");
+        capture(&root, "web-0", "sidecar", b"sidecar line\n");
+        capture(&root, "web-0", "main", b"main line\n");
+        let got = read_pod_logs(&root, "web-0").unwrap();
+        // Each capture also records the fake runtime's "started img" line.
+        assert_eq!(
+            got, "started img\nmain line\nstarted img\nsidecar line\n",
+            "main before sidecar, records in capture order"
+        );
+    }
+
+    #[test]
+    fn read_pod_logs_distinguishes_reclaimed_and_bad_names() {
+        let root = tmp("gone");
+        capture(&root, "web-0", "main", b"hi\n");
+        let err = read_pod_logs(&root, "deleted-0").unwrap_err();
+        assert!(err.contains("no longer on this Node"), "{err}");
+        for bad in ["", ".", "..", "../web-0", "a/b"] {
+            let err = read_pod_logs(&root, bad).unwrap_err();
+            assert!(err.contains("invalid Pod name"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn cap_tail_keeps_the_newest_bytes_and_marks_truncation() {
+        assert_eq!(cap_tail("short\n".into()), "short\n");
+        let big = format!("HEAD{}TAIL", "x".repeat(MAX_LOG_BYTES));
+        let capped = cap_tail(big);
+        assert!(capped.starts_with("[fleetr: older log output truncated]\n"),);
+        assert!(capped.ends_with("TAIL"));
+        assert!(!capped.contains("HEAD"));
+    }
+
+    /// Loopback over real mutual TLS: a `node-1` fetcher gets the segments; an
+    /// `admin` identity is dropped unanswered; a dead address and a wrong Node
+    /// name (certificate mismatch) are distinct errors.
+    #[tokio::test]
+    async fn fetcher_and_listener_over_mutual_tls() {
+        use std::time::SystemTime;
+        let root = tmp("tls");
+        capture(&root, "web-0", "main", b"hello\n");
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &agent_leaf).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, server_tls, root));
+
+        let client = |identity: &str| {
+            let leaf = ca.issue(identity, now, validity).unwrap();
+            Arc::new(fleetr_pki::client_config(ca.cert(), &leaf).unwrap())
+        };
+        let fetcher = AgentLogFetcher::new(client("node-1"));
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", &addr.to_string(), "web-0")
+                .await
+                .unwrap(),
+            "started img\nhello\n"
+        );
+        // Reclaimed Pod: the agent's own error, not a transport failure.
+        let err = fetcher
+            .fetch("agent-a", &addr.to_string(), "gone-0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("no longer on this Node"), "{err}");
+        // Wrong Node name: the certificate does not match, handshake fails.
+        let err = fetcher
+            .fetch("agent-b", &addr.to_string(), "web-0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("TLS handshake"), "{err}");
+        // Admin may not fetch directly from the agent.
+        let admin = AgentLogFetcher::new(client("admin"));
+        let err = admin
+            .fetch("agent-a", &addr.to_string(), "web-0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("without answering"), "{err}");
+        // Dead address and malformed address are distinct.
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let err = fetcher
+            .fetch("agent-a", &dead_addr.to_string(), "web-0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("agent unreachable"), "{err}");
+        let err = fetcher
+            .fetch("agent-a", "not-an-addr", "web-0")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a socket address"), "{err}");
+    }
+}

@@ -33,7 +33,7 @@ struct Cluster {
     apis: BTreeMap<u64, SocketAddr>,
     nodes: BTreeMap<u64, Running>,
     admin: Arc<ClientConfig>,
-    agent_tls: Arc<ClientConfig>,
+    agent_tls: Tls,
 }
 
 fn leaf_tls(dir: &std::path::Path, identity: &str) -> Tls {
@@ -70,7 +70,7 @@ impl Cluster {
                 .map(|i| (*i, leaf_tls(&dir, &peer::node_identity(*i))))
                 .collect(),
             admin: leaf_tls(&dir, "admin").client,
-            agent_tls: leaf_tls(&dir, "agent-a").client,
+            agent_tls: leaf_tls(&dir, "agent-a"),
             dir,
             peers,
             apis,
@@ -124,6 +124,7 @@ impl Cluster {
             tick: Duration::from_millis(100),
             lease_ttl: LEASE_TTL,
             log_dir: self.dir.join("agent-logs"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
         };
         tokio::spawn(agent::run(
             cfg,
@@ -482,5 +483,83 @@ async fn sustained_writes_compact_history_to_the_retention_window() {
             .iter()
             .any(|e| e.revision < compacted && e.reason.as_deref() == Some("compaction-test")),
         "audit records below {compacted} vanished: {entries:?}"
+    );
+}
+
+/// `ctl logs` end to end (fleetr#36): a Running Pod's container output comes
+/// back through the API from the agent's segments; an unknown Pod and a
+/// deleted Pod are NotFound, and an unscheduled Pod says so distinctly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ctl_logs_returns_container_output_through_the_api() {
+    let c = Cluster::start("logs").await;
+    c.wait_leader().await;
+    let _agent = c.start_agent();
+    let api = c.client(1);
+    eventually("deployment create", || async {
+        api.create(&deployment(1), Some("test")).await.ok()
+    })
+    .await;
+    let pods = eventually("1 ready pod", || async { ready_pods(&api, 1).await }).await;
+    let pod = pods[0].metadata.name.clone();
+
+    // The agent registered its log address in the Node status.
+    let node = api.get::<Node>("agent-a", At::Latest).await.unwrap();
+    assert!(
+        node.status.log_address.is_some(),
+        "agent registers status.logAddress"
+    );
+
+    // Through the API client route...
+    let logs = eventually("pod logs", || async {
+        let logs = api.pod_logs(&pod).await.ok()?;
+        logs.contains("started static-test").then_some(logs)
+    })
+    .await;
+    assert!(logs.contains("started static-test"), "{logs:?}");
+
+    // ...and through the ctl NetClient, the path `fleetr ctl logs` takes.
+    let handle = tokio::runtime::Handle::current();
+    let ctl_client = c.client(2);
+    let pod_name = pod.clone();
+    let via_ctl = tokio::task::spawn_blocking(move || {
+        use fleetr_ctl::Client as _;
+        let net = fleetr::ctl::NetClient::new(handle, vec![ctl_client]);
+        net.logs(&pod_name)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(via_ctl.contains("started static-test"), "{via_ctl:?}");
+
+    // Unknown Pod: NotFound. Unscheduled Pod: a distinct Unavailable.
+    assert_eq!(
+        api.pod_logs("ghost").await.unwrap_err(),
+        ClientError::Api(fleetr_api::api::Error::NotFound)
+    );
+    let mut pending = pods[0].clone();
+    pending.metadata.name = "pending".into();
+    pending.metadata.resource_version = 0;
+    pending.spec.node_name = None;
+    api.create(&pending, Some("test")).await.unwrap();
+    let err = api.pod_logs("pending").await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("not scheduled")),
+        "{err:?}"
+    );
+
+    // Deleted Pod: the Deployment and its Pod go away, logs are NotFound.
+    api.delete::<Deployment>("web", None, Some("cleanup"))
+        .await
+        .unwrap();
+    eventually("pod deleted", || async {
+        match api.get::<Pod>(&pod, At::Latest).await {
+            Err(ClientError::Api(fleetr_api::api::Error::NotFound)) => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(
+        api.pod_logs(&pod).await.unwrap_err(),
+        ClientError::Api(fleetr_api::api::Error::NotFound)
     );
 }
