@@ -1,3 +1,5 @@
 [toolchain]
-channel = "stable"
+# Pinned so local runs and CI (which reads this file via rustup) use the
+# same compiler, rustfmt, and clippy. Bump deliberately in its own PR.
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

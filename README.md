@@ -12,6 +12,15 @@ bash scripts/check.sh # fmt --check, clippy -D warnings, test
 The crate repos are git dependencies on their `main` branch (see `Cargo.toml`).
 `Cargo.lock` pins the exact commits; run `cargo update -p <crate>` to pick up new commits.
 
+CI (`.github/workflows/ci.yml`) runs `scripts/check.sh` and
+`scripts/e2e.sh` on every pull request and push to `main`, with the Rust
+toolchain pinned by `rust-toolchain.toml`. The e2e job uses the fake
+runtime (`E2E_RUNTIME=fake`): hosted runners are not root and do not
+guarantee the namespace/cgroup access the OCI runtime needs, so the oci
+path is only exercised by running `scripts/e2e.sh` on a Linux host as
+root. Dependabot (`.github/dependabot.yml`) proposes weekly cargo and
+GitHub Actions updates.
+
 Platforms: only real containers are Linux-only. The OCI runtime
 (`fleetr-runtime`, namespaces/cgroups/pivot_root) is not linked off Linux, and
 `fleetr agent --runtime oci` there exits immediately with an error saying so;

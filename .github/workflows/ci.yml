@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Minimal token: the jobs only read the repository. The fleetr-* crate
+# dependencies are public git dependencies pinned by Cargo.lock, so no
+# extra token or secret is needed to fetch them.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check.sh (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup is preinstalled on the runner image and reads
+      # rust-toolchain.toml (pinned channel + rustfmt/clippy) on first use.
+      - name: Show toolchain
+        run: rustc --version && cargo --version && cargo fmt --version && cargo clippy --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-check-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-check-
+      - name: scripts/check.sh
+        run: bash scripts/check.sh
+      # Build from Cargo.lock as-is: a check run must not silently
+      # re-resolve the fleetr-* git dependencies to newer main commits.
+      # (check.sh itself does not pass --locked because local development
+      # may patch dependencies via .cargo/config.toml, which --locked
+      # rejects; CI has no such patch, so this diff is the gate.)
+      - name: Cargo.lock unchanged
+        run: git diff --exit-code Cargo.lock
+
+  e2e:
+    name: e2e.sh (fake runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-e2e-
+      # The hosted runner is not root and namespace/cgroup access for the
+      # real OCI runtime is not guaranteed there, so CI gates the e2e
+      # script with the fake runtime: it still exercises leader election,
+      # leader kill, Pod replacement, and node catch-up (GOAL.md Phase 1
+      # acceptance steps 1-3). The oci runtime path is not gated here and
+      # must be run on a Linux host as root (see docs/e2e-notes.md).
+      # E2E_SKIP_CHECK=1 because the check job above already runs check.sh.
+      - name: scripts/e2e.sh
+        env:
+          E2E_RUNTIME: fake
+          E2E_SKIP_CHECK: "1"
+        run: bash scripts/e2e.sh
+      - name: Cargo.lock unchanged
+        run: git diff --exit-code Cargo.lock

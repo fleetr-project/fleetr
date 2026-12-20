@@ -1,0 +1,21 @@
+version: 2
+updates:
+  # Cargo dependencies, including the fleetr-* git dependencies whose exact
+  # commits Cargo.lock pins. Security alerts themselves are a repository
+  # setting the owner must enable (Settings > Code security); this file
+  # only schedules version-update pull requests.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  # Keeps the SHA-pinned actions in .github/workflows current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
