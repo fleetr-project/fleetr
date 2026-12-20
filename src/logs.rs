@@ -20,7 +20,7 @@
 //! when a caller needs them.
 
 use crate::agent::LOG_CAPS;
-use crate::peer::{peer_node_id, read_frame};
+use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
 use fleetr_agent::{ContainerKey, PodLogs};
 use fleetr_api::http::LogFetcher;
 use rustls::pki_types::ServerName;
@@ -40,6 +40,14 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 /// the truncation is marked in the text. Per-container retention is already
 /// capped (see `LOG_CAPS`), so this only binds multi-container Pods.
 pub const MAX_LOG_BYTES: usize = 16 << 20;
+/// Largest JSON-escaped log body one fetch returns. The response travels in
+/// one peer frame capped at `MAX_FRAME`, and JSON escaping expands a control
+/// character to `\u00XX` (6 bytes), so a raw-byte cap alone lets a
+/// control-character-heavy body overflow the frame. The 64-byte reserve
+/// covers the `{"Logs":{"logs":""}}` envelope around the escaped body.
+const MAX_ESCAPED_LOG_BYTES: usize = MAX_FRAME - 64;
+/// Marker prepended when older output is dropped; it counts against both caps.
+const TRUNCATION_MARKER: &str = "[fleetr: older log output truncated]\n";
 /// Bound on one fetch: connect, handshake, request and the whole response.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the agent side's TLS handshake and request frame.
@@ -141,6 +149,11 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathB
                 .and_then(|leaf| peer_node_id(leaf.as_ref()));
             if member.is_none() {
                 eprintln!("fleetr agent: dropping log connection without a member certificate");
+                // Drain the request frame before closing: closing with unread
+                // data resets the connection, and the fetcher then reports a
+                // reset instead of a clean unanswered close.
+                let _ = tokio::time::timeout(SERVE_TIMEOUT, read_frame(&mut stream)).await;
+                let _ = stream.shutdown().await;
                 return;
             }
             let request = tokio::time::timeout(SERVE_TIMEOUT, read_frame(&mut stream)).await;
@@ -205,17 +218,40 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
     Ok(cap_tail(String::from_utf8_lossy(&out).into_owned()))
 }
 
-/// Keep at most [`MAX_LOG_BYTES`] of `logs`, dropping the head and marking the
-/// truncation, on a char boundary.
+/// Bytes `c` occupies inside a JSON string as serde_json writes it: quotes,
+/// backslashes and the short escapes take 2, other control characters take
+/// the 6-byte `\u00XX` form, everything else is its UTF-8 length.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Keep the newest output that fits both caps — at most [`MAX_LOG_BYTES`]
+/// raw and at most [`MAX_ESCAPED_LOG_BYTES`] JSON-escaped, so the response
+/// frame always stays under `MAX_FRAME` — dropping the head and marking the
+/// truncation, on a char boundary. Output that fits both caps is unchanged.
 fn cap_tail(logs: String) -> String {
-    if logs.len() <= MAX_LOG_BYTES {
+    if logs.len() <= MAX_LOG_BYTES
+        && logs.chars().map(escaped_len).sum::<usize>() <= MAX_ESCAPED_LOG_BYTES
+    {
         return logs;
     }
-    let mut cut = logs.len() - MAX_LOG_BYTES;
-    while !logs.is_char_boundary(cut) {
-        cut += 1;
+    let raw_budget = MAX_LOG_BYTES - TRUNCATION_MARKER.len();
+    let escaped_budget =
+        MAX_ESCAPED_LOG_BYTES - TRUNCATION_MARKER.chars().map(escaped_len).sum::<usize>();
+    let (mut raw, mut escaped, mut cut) = (0usize, 0usize, logs.len());
+    for (i, c) in logs.char_indices().rev() {
+        if raw + c.len_utf8() > raw_budget || escaped + escaped_len(c) > escaped_budget {
+            break;
+        }
+        raw += c.len_utf8();
+        escaped += escaped_len(c);
+        cut = i;
     }
-    format!("[fleetr: older log output truncated]\n{}", &logs[cut..])
+    format!("{TRUNCATION_MARKER}{}", &logs[cut..])
 }
 
 #[cfg(test)]
@@ -283,6 +319,67 @@ mod tests {
         assert!(capped.starts_with("[fleetr: older log output truncated]\n"),);
         assert!(capped.ends_with("TAIL"));
         assert!(!capped.contains("HEAD"));
+    }
+
+    #[test]
+    fn cap_tail_bounds_the_json_frame_for_control_characters() {
+        // A body at the raw cap, all control characters: unescaped it fits
+        // MAX_LOG_BYTES, but its JSON form is ~6x larger and would overflow
+        // the peer frame. The capped body must serialize under MAX_FRAME.
+        let big = format!("HEAD{}TAIL", "\u{1}".repeat(MAX_LOG_BYTES));
+        let capped = cap_tail(big);
+        assert!(capped.starts_with(TRUNCATION_MARKER));
+        assert!(capped.ends_with("TAIL"));
+        assert!(!capped.contains("HEAD"));
+        assert!(capped.len() <= MAX_LOG_BYTES);
+        let frame = serde_json::to_vec(&Response::Logs { logs: capped }).unwrap();
+        assert!(
+            frame.len() <= MAX_FRAME,
+            "JSON frame {} exceeds MAX_FRAME {MAX_FRAME}",
+            frame.len()
+        );
+        // Escaping math matches serde_json for every escape class.
+        for c in [
+            '"', '\\', '\n', '\r', '\t', '\u{8}', '\u{c}', '\u{1}', '\u{1f}', 'a', 'é',
+        ] {
+            let json = serde_json::to_string(&c.to_string()).unwrap();
+            assert_eq!(json.len() - 2, escaped_len(c), "escaped_len({c:?})");
+        }
+    }
+
+    /// End to end: two containers each near the 10 MiB retention cap, output
+    /// dominated by control characters, fetch through the real listener and
+    /// fetcher instead of failing with a frame-too-large error.
+    #[tokio::test]
+    async fn fetcher_returns_control_character_heavy_multi_container_logs() {
+        use std::time::SystemTime;
+        let root = tmp("ctrl");
+        let chunk = vec![1u8; 9 << 20];
+        capture(&root, "web-0", "main", &chunk);
+        capture(&root, "web-0", "sidecar", &chunk);
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &agent_leaf).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, server_tls, root));
+        let leaf = ca.issue("node-1", now, validity).unwrap();
+        let fetcher = AgentLogFetcher::new(Arc::new(
+            fleetr_pki::client_config(ca.cert(), &leaf).unwrap(),
+        ));
+        let got = fetcher
+            .fetch("agent-a", &addr.to_string(), "web-0")
+            .await
+            .unwrap();
+        assert!(
+            got.starts_with("[fleetr: older log output truncated]\n"),
+            "truncation is marked"
+        );
+        assert!(got.len() <= MAX_LOG_BYTES);
+        assert!(got.contains('\u{1}'), "control-character output survives");
     }
 
     /// Loopback over real mutual TLS: a `node-1` fetcher gets the segments; an
