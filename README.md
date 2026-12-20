@@ -41,6 +41,16 @@ Servers replicate through Raft over mutual TLS and run the controllers and the s
 only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0600,
 unencrypted: keep it on a trusted host only), so `fleetr pki issue --dir pki --identity
 agent-b --usage peer` can add or renew a certificate later without re-running `pki init`.
+History and the Raft log are compacted on a bounded retention window:
+`--retention-revisions N` (default 10000, set the same value on every server; also
+accepted by `fleetr dev`) keeps roughly the newest N revisions of MVCC history
+readable. The leader proposes dropping older history through Raft once the retained
+span exceeds the window by a quarter, and each server snapshots and truncates its
+own `raft.wal` on the same bound, so lease rewrites cannot grow either without
+limit. `ctl get --at-rev` and watches inside the window keep working; older
+revisions fail with an explicit too-old error. Audit records of compacted
+revisions are archived to `audit.log` before the drop, so `ctl audit` still
+answers for them; the audit segment itself is append-only.
 The agent's `--runtime` is required (there is no default): `--runtime oci`
 (fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) runs real
 containers, while the in-memory `--runtime fake` is bookkeeping only and runs nothing,

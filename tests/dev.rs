@@ -58,6 +58,7 @@ async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStat
         seed,
         faults,
         tick: Duration::from_millis(20),
+        retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
     })
     .await
     .unwrap();
@@ -152,6 +153,7 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         seed: 0,
         faults: false,
         tick: Duration::from_millis(20),
+        retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
     })
     .await
     .unwrap();

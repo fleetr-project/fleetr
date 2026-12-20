@@ -106,6 +106,16 @@ struct ServerArgs {
     /// Every voter as ID=ADDR, this node included. Repeatable.
     #[arg(long = "peer", required = true, value_parser = parse_peer)]
     peers: Vec<(u64, SocketAddr)>,
+    /// MVCC history window retained, in revisions: the leader compacts history
+    /// older than this window (plus a quarter-window of batching slack) and each
+    /// server snapshots and truncates its Raft log on the same bound, so the WAL
+    /// and retained history stay bounded under lease rewrites. Time-travel reads
+    /// and watches inside the window keep working; older ones fail with an
+    /// explicit too-old error. Audit records of compacted revisions are archived
+    /// to audit.log first, so `ctl audit` still answers for them. Set the same
+    /// value on every server.
+    #[arg(long, default_value_t = server::DEFAULT_RETENTION_REVISIONS)]
+    retention_revisions: u64,
 }
 
 #[derive(Args)]
@@ -123,6 +133,10 @@ struct DevArgs {
     /// Drop, duplicate and delay peer messages (the simulator's fault model), seeded by --seed.
     #[arg(long)]
     faults: bool,
+    /// MVCC history window each node retains, in revisions (see `fleetr server
+    /// --retention-revisions`).
+    #[arg(long, default_value_t = server::DEFAULT_RETENTION_REVISIONS)]
+    retention_revisions: u64,
 }
 
 #[derive(Args)]
@@ -293,7 +307,8 @@ async fn main() {
             if peers.get(&a.id) != Some(&a.peer_addr) {
                 fail("--peer must list this node's id with its --peer-addr");
             }
-            let cfg = server::NodeConfig::new(a.id, a.data_dir, peers);
+            let mut cfg = server::NodeConfig::new(a.id, a.data_dir, peers);
+            cfg.retention_revisions = a.retention_revisions;
             let running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -431,6 +446,7 @@ async fn main() {
                 seed: a.seed,
                 faults: a.faults,
                 tick: Duration::from_millis(50),
+                retention_revisions: a.retention_revisions,
             };
             let cluster = dev::start(cfg)
                 .await

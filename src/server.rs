@@ -26,6 +26,10 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+/// Default MVCC history window a server retains, in revisions
+/// ([`NodeConfig::retention_revisions`]).
+pub const DEFAULT_RETENTION_REVISIONS: u64 = 10_000;
+
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub id: NodeId,
@@ -40,6 +44,14 @@ pub struct NodeConfig {
     pub lease_ttl: Duration,
     /// Mixed into the Raft PRNG seed ([`raft_seed`]); 0 keeps the default seeds.
     pub seed: u64,
+    /// MVCC history window retained, in revisions: the leader proposes dropping
+    /// history older than `current - retention_revisions` once the retained span
+    /// exceeds the window by a quarter (see [`compaction_target`]), and every
+    /// replica snapshots and truncates its Raft log on the same bound. Reads and
+    /// watches inside the window keep working; older ones fail explicitly
+    /// (`TooOld`). Audit records of dropped revisions are archived to `audit.log`
+    /// before the drop, so `ctl audit` still answers for them.
+    pub retention_revisions: u64,
 }
 
 impl NodeConfig {
@@ -53,6 +65,7 @@ impl NodeConfig {
             heartbeat_ticks: 3,
             lease_ttl: Duration::from_secs(3),
             seed: 0,
+            retention_revisions: DEFAULT_RETENTION_REVISIONS,
         }
     }
 }
@@ -96,6 +109,7 @@ type Disk = Member<FileWal, FileAudit>;
 /// act only on the leader without reaching into the server.
 struct Tracked {
     member: Disk,
+    retention_revisions: u64,
     leader: Arc<AtomicBool>,
     /// Set when the node is dropped. Connection tasks spawned by the API and peer
     /// listeners outlive the listener tasks, so an aborted node would otherwise keep
@@ -116,6 +130,63 @@ impl Tracked {
         let lead = self.member.replica().node().role() == Role::Leader;
         self.leader.store(lead, Ordering::SeqCst);
     }
+
+    /// Bound retained history and the local WAL (fleetr#26). The leader proposes
+    /// the MVCC compaction through Raft, so every replica drops the same history
+    /// and archives the same audit records before applying it; each replica then
+    /// snapshots and truncates its own log once it holds more than the retention
+    /// bound of applied entries past its snapshot. A compaction error is logged
+    /// and retried next tick instead of killing the server from here: a disk
+    /// failure behind it surfaces on the next tick, which stops the node.
+    fn compact(&mut self, out: &mut Out) {
+        let merge = |out: &mut Out, more: Out| {
+            out.messages.extend(more.messages);
+            out.writes.extend(more.writes);
+            out.reads.extend(more.reads);
+        };
+        let store = self.member.store();
+        if self.member.replica().node().role() == Role::Leader {
+            if let Some(rev) = compaction_target(
+                store.current_revision(),
+                store.compacted_revision(),
+                self.retention_revisions,
+            ) {
+                match self.member.compact_history(rev) {
+                    Ok(more) => merge(out, more),
+                    Err(e) => eprintln!("fleetr server: history compaction failed: {e}"),
+                }
+            }
+        }
+        let replica = self.member.replica();
+        let snapshot = replica.node().snapshot().map_or(0, |s| s.index);
+        if log_compaction_due(replica.applied(), snapshot, self.retention_revisions) {
+            match self.member.compact_log() {
+                Ok(more) => merge(out, more),
+                Err(e) => eprintln!("fleetr server: log compaction failed: {e}"),
+            }
+        }
+    }
+}
+
+/// The revision to compact history to, or `None` while the retained span
+/// (`current - compacted`) is within the retention window plus a quarter-window
+/// of slack. The slack batches compactions: without it every write past the
+/// window would propose its own `Compact` entry, doubling the log traffic the
+/// compaction exists to bound. The retained span therefore stays between
+/// `retention` and `retention + retention / 4` revisions (at least one revision
+/// of slack, so a zero retention still batches).
+pub fn compaction_target(current: u64, compacted: u64, retention: u64) -> Option<u64> {
+    let slack = (retention / 4).max(1);
+    (current.saturating_sub(compacted) > retention.saturating_add(slack))
+        .then(|| current.saturating_sub(retention))
+}
+
+/// Whether a replica should snapshot and truncate its log: more applied entries
+/// past its snapshot than the same retention-plus-slack bound as
+/// [`compaction_target`], so the WAL stays within roughly one window of entries.
+pub fn log_compaction_due(applied: u64, snapshot: u64, retention: u64) -> bool {
+    let slack = (retention / 4).max(1);
+    applied.saturating_sub(snapshot) > retention.saturating_add(slack)
 }
 
 impl fleetr_api::cluster::Host for Tracked {
@@ -129,9 +200,10 @@ impl fleetr_api::cluster::Host for Tracked {
     }
     fn tick(&mut self) -> io::Result<Out> {
         self.check()?;
-        let out = self.member.tick();
+        let mut out = self.member.tick()?;
+        self.compact(&mut out);
         self.publish();
-        out
+        Ok(out)
     }
     fn receive(&mut self, env: Envelope) -> io::Result<Out> {
         self.check()?;
@@ -276,6 +348,7 @@ pub async fn start_with(
     let server = Server::replicated(
         Tracked {
             member,
+            retention_revisions: cfg.retention_revisions,
             leader: leader.clone(),
             stopped: stopped.clone(),
         },
@@ -397,6 +470,34 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_target_waits_for_the_slack_then_retains_the_window() {
+        // Retention 100, slack 25: no compaction at or below a span of 125.
+        assert_eq!(compaction_target(100, 0, 100), None);
+        assert_eq!(compaction_target(125, 0, 100), None);
+        assert_eq!(compaction_target(126, 0, 100), Some(26));
+        // After compacting to 26 the span is the window again, not due.
+        assert_eq!(compaction_target(126, 26, 100), None);
+        assert_eq!(compaction_target(151, 26, 100), None);
+        assert_eq!(compaction_target(152, 26, 100), Some(52));
+        // Zero retention keeps only the current revision, still batched by one.
+        assert_eq!(compaction_target(1, 0, 0), None);
+        assert_eq!(compaction_target(2, 0, 0), Some(2));
+        // A compacted revision past current (cannot happen from the store, but
+        // the arithmetic must not wrap) is never due.
+        assert_eq!(compaction_target(5, 9, 100), None);
+    }
+
+    #[test]
+    fn log_compaction_due_uses_the_same_bound_past_the_snapshot() {
+        assert!(!log_compaction_due(125, 0, 100));
+        assert!(log_compaction_due(126, 0, 100));
+        assert!(!log_compaction_due(225, 100, 100));
+        assert!(log_compaction_due(226, 100, 100));
+        assert!(!log_compaction_due(0, 0, 0));
+        assert!(log_compaction_due(2, 0, 0));
+    }
 
     #[test]
     fn node_config_seed_reaches_the_raft_config() {
