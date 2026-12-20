@@ -195,6 +195,9 @@ pub struct DevConfig {
     pub seed: u64,
     pub faults: bool,
     pub tick: Duration,
+    /// MVCC history window each node retains, in revisions
+    /// (`NodeConfig::retention_revisions`).
+    pub retention_revisions: u64,
 }
 
 /// A running dev cluster. Dropping it stops all three nodes.
@@ -258,6 +261,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         node.tick = cfg.tick;
         node.seed = cfg.seed;
         node.lease_ttl = Duration::from_secs(3);
+        node.retention_revisions = cfg.retention_revisions;
         let tls = leaf_tls(&cfg.dir, &node_identity(id))?;
         let r = router.clone();
         let wire = Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));

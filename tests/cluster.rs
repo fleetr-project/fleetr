@@ -26,6 +26,7 @@ const IDS: [u64; 3] = [1, 2, 3];
 const LEASE_TTL: Duration = Duration::from_secs(3);
 
 struct Cluster {
+    retention_revisions: u64,
     dir: PathBuf,
     tls: BTreeMap<u64, Tls>,
     peers: BTreeMap<u64, SocketAddr>,
@@ -42,6 +43,10 @@ fn leaf_tls(dir: &std::path::Path, identity: &str) -> Tls {
 
 impl Cluster {
     async fn start(name: &str) -> Cluster {
+        Cluster::start_with_retention(name, server::DEFAULT_RETENTION_REVISIONS).await
+    }
+
+    async fn start_with_retention(name: &str, retention_revisions: u64) -> Cluster {
         let dir = std::env::temp_dir().join(format!("fleetr-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ids: Vec<String> = IDS.iter().map(|i| peer::node_identity(*i)).collect();
@@ -59,6 +64,7 @@ impl Cluster {
             listeners.insert(id, (api, peer));
         }
         let mut c = Cluster {
+            retention_revisions,
             tls: IDS
                 .iter()
                 .map(|i| (*i, leaf_tls(&dir, &peer::node_identity(*i))))
@@ -85,6 +91,7 @@ impl Cluster {
         cfg.election_ticks = 15;
         cfg.heartbeat_ticks = 2;
         cfg.lease_ttl = LEASE_TTL;
+        cfg.retention_revisions = self.retention_revisions;
         cfg
     }
 
@@ -381,4 +388,88 @@ async fn only_the_leader_runs_the_controllers() {
     for e in controller {
         assert_eq!(e.actor, want, "a non-leader wrote as controller: {e:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_writes_compact_history_to_the_retention_window() {
+    // Retention 5 (slack 1): compaction is due once the retained span passes 6.
+    let c = Cluster::start_with_retention("compaction", 5).await;
+    c.wait_leader().await;
+    let api = c.client(1);
+    // Lease-style rewrites of one object: create, then 30 spec updates.
+    let mut d = deployment(0);
+    eventually("deployment create", || async {
+        api.create(&d, Some("compaction-test")).await.ok()
+    })
+    .await;
+    for i in 0..30 {
+        d = api.get::<Deployment>("web", At::Latest).await.unwrap();
+        d.metadata.labels.insert("rev".into(), i.to_string());
+        api.update(&d, Some("compaction-test")).await.unwrap();
+    }
+    let (_, current) = api.list::<Deployment>(At::Latest).await.unwrap();
+    assert!(current >= 31, "writes landed: current={current}");
+
+    // Compaction advances: an early revision eventually fails explicitly with
+    // TooOld naming the compacted revision, never a silent empty read.
+    let compacted = eventually("history compaction", || async {
+        match api.list::<Deployment>(At::Revision(1)).await {
+            Err(ClientError::Api(fleetr_api::api::Error::TooOld { compacted }))
+                if compacted > 1 =>
+            {
+                Some(compacted)
+            }
+            _ => None,
+        }
+    })
+    .await;
+    // Bounded: the retained span is the window plus at most the slack and the
+    // writes that landed while the compaction proposal replicated.
+    let (_, now) = api.list::<Deployment>(At::Latest).await.unwrap();
+    assert!(
+        now - compacted <= 5 + 1 + 2,
+        "retained span {}..={now} exceeds the retention bound",
+        compacted
+    );
+    // Inside the window, time travel still answers; at the compacted revision
+    // exactly, and at the latest revision.
+    assert!(api
+        .list::<Deployment>(At::Revision(compacted))
+        .await
+        .is_ok());
+    assert!(api.get::<Deployment>("web", At::Latest).await.is_ok());
+    // A watch from inside the window delivers the next write; a watch from
+    // before it ends with the explicit TooOld error.
+    let mut watch = api.watch(Some(Kind::Deployment), compacted).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(10), watch.next())
+        .await
+        .expect("watch inside the window delivers")
+        .expect("watch stream open")
+        .expect("watch event, not an error");
+    assert!(first.rev > compacted);
+    // The refusal may arrive as the watch call's error or as the stream's
+    // first line; either way it is the explicit TooOld, never silent events.
+    let err = match api.watch(Some(Kind::Deployment), 1).await {
+        Err(e) => e,
+        Ok(mut stale) => tokio::time::timeout(Duration::from_secs(10), stale.next())
+            .await
+            .expect("stale watch answers")
+            .expect("watch stream open")
+            .expect_err("stale watch must fail explicitly"),
+    };
+    assert!(
+        matches!(err, ClientError::Api(fleetr_api::api::Error::TooOld { .. })),
+        "{err:?}"
+    );
+    // Audit of the compacted-away create was archived, not dropped.
+    let entries = api
+        .audit(&fleetr_api::http::AuditFilter::default())
+        .await
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.revision < compacted && e.reason.as_deref() == Some("compaction-test")),
+        "audit records below {compacted} vanished: {entries:?}"
+    );
 }
