@@ -1,0 +1,211 @@
+# `fleetr ctl` reference
+
+`fleetr ctl` is the command-line client for a fleetr cluster. This reference
+matches `fleetr ctl --help` and `fleetr ctl <command> --help` as implemented;
+when in doubt, `--help` wins. New here? Start with the
+[quickstart](quickstart.md).
+
+```
+fleetr ctl [connection options] <command> [command options]
+```
+
+## Connection options
+
+These go **before** the subcommand:
+
+| Option | Meaning |
+|---|---|
+| `--server <ADDR=IDENTITY>` | API server to talk to, e.g. `127.0.0.1:7001=node-1`. Repeatable; tried in order until one answers. `IDENTITY` is the certificate identity the server must present. |
+| `--creds <DIR>` | Credentials directory made by `fleetr pki init`; must hold `ca.der` and `<identity>.leaf`. |
+| `--identity <NAME>` | Certificate identity `ctl` presents (default `admin`). The server stamps it as the audit actor of every write; there is no self-declared actor flag. |
+
+These are global and may also appear after the subcommand:
+
+| Option | Meaning |
+|---|---|
+| `--context <NAME>` | Named connection context from the config file. |
+| `--config <PATH>` | Config file path (default `$XDG_CONFIG_HOME/fleetr/config.toml`, else `~/.config/fleetr/config.toml`). |
+| `-o, --output <table\|json>` | Output format (default `table`). Streaming commands print JSON lines with `-o json`. |
+
+Settings resolve **per field**, highest first:
+
+1. Explicit flags (`--server`, `--creds`, `--identity`)
+2. Environment: `FLEETR_SERVER` (comma-separated), `FLEETR_CREDS`,
+   `FLEETR_IDENTITY`, `FLEETR_CONTEXT`, `FLEETR_CONFIG`
+3. The selected context of the config file
+4. Built-in defaults (identity `admin`)
+
+The context is `--context`, else `FLEETR_CONTEXT`, else `current-context` in
+the file. The config file is TOML and holds paths and addresses only, never
+secrets:
+
+```toml
+current-context = "lab"
+
+[contexts.lab]
+server = ["127.0.0.1:7001=node-1", "127.0.0.1:7002=node-2"]
+creds = "./fleetr-dev"
+identity = "admin"
+```
+
+A missing file at the default path is fine; a missing file at an explicit
+`--config` / `FLEETR_CONFIG` path is an error. Every command except the
+offline `validate` and `render` needs at least one server and a credentials
+directory, from flags, environment, or config.
+
+## Kinds
+
+Commands that take a `<KIND>` accept these names (case-insensitive, plurals
+and short forms included):
+
+| Kind | Accepted names |
+|---|---|
+| Node | `node`, `nodes`, `no` |
+| Pod | `pod`, `pods`, `po` |
+| Deployment | `deployment`, `deployments`, `deploy` |
+| Lease | `lease`, `leases` |
+| Volume | `volume`, `volumes`, `vol` |
+| VolumeClaim | `volumeclaim`, `volumeclaims`, `pvc` |
+
+## Manifests: JSON and KCL
+
+`apply`, `validate`, and `render` take `-f <FILE>` (required, repeatable):
+
+- `*.k` files are KCL, evaluated against the generated schema (`Deployment`,
+  `Container`, … are in scope without an import; see `examples/shop.k`).
+  Several `-f` KCL files evaluate as one manifest. `-D NAME=VALUE`
+  (repeatable) sets a KCL option readable with `option("NAME")`.
+- Anything else is JSON: one object, or an array of them, in the canonical
+  resource form plus a top-level `kind` field.
+- `-f -` reads stdin, always as JSON.
+
+The server re-validates everything `apply` sends.
+
+## Commands
+
+### `apply` — create or update objects from a manifest
+
+```
+fleetr ctl apply -f <FILE> [-f <FILE>...] [-D NAME=VALUE...]
+                 [--reason <REASON>] [--dry-run]
+```
+
+Prints one line per object (`deployment/web created`, `... updated`, or
+unchanged). `--reason` is recorded in the audit log. `--dry-run` shows what
+would be created, updated (with a field-level diff), or left unchanged, and
+writes nothing.
+
+```bash
+fleetr ctl apply -f web.json --reason "first deploy"
+fleetr ctl apply -f examples/shop.k -D env=prod --dry-run
+```
+
+### `validate` — check a manifest offline
+
+```
+fleetr ctl validate -f <FILE> [-f <FILE>...] [-D NAME=VALUE...]
+```
+
+No cluster or credentials needed. Evaluates the manifest and applies the
+client-side checks `apply` makes before writing (known kind, known fields,
+the resource's own validation rules), then prints one `kind/name ok` line per
+object; every invalid object is reported. Rules that need the cluster
+(cross-object checks, admission, conflicts) are still enforced by the server
+at `apply` time.
+
+### `render` — print the canonical objects a manifest produces
+
+```
+fleetr ctl render -f <FILE> [-f <FILE>...] [-D NAME=VALUE...]
+```
+
+Offline, like `validate`. Prints the objects exactly as `apply` would send
+them (defaults filled, `kind` included) as one JSON array with sorted keys,
+so the output can be diffed in CI and fed back to `apply -f -`. `-o` has no
+effect; the output is always JSON. Runs the same checks as `validate` first.
+
+### `get` — show one object, or all objects of a kind
+
+```
+fleetr ctl get <KIND> [NAME] [--at-rev <REV> | --at-time <TIME>] [-w]
+```
+
+Without `NAME`, lists every object of the kind. `--at-rev` reads the state as
+of that revision (time travel); `--at-time` takes RFC 3339 with an explicit
+offset (`2026-12-14T03:00:00Z`, `...+09:00`) or epoch milliseconds. The two
+conflict with each other and with `-w`/`--watch`, which after the current
+state keeps printing every change (one line each, tagged with its revision)
+until interrupted.
+
+Revisions are retained for a bounded window (default 10000, set with the
+servers' `--retention-revisions`). Reading a compacted revision fails with
+an explicit "oldest readable revision" error; a revision that does not exist
+yet fails as "in the future". Audit records survive compaction, so `audit`
+still answers for old revisions.
+
+```bash
+fleetr ctl get pod
+fleetr ctl get deployment web --at-rev 5
+fleetr ctl -o json get pod -w
+```
+
+### `delete` — delete an object
+
+```
+fleetr ctl delete <KIND> <NAME> [--reason <REASON>]
+```
+
+Deleting a Deployment also cleans up its Pods. Deleting a Pod of a Deployment
+makes the controller recreate it.
+
+### `scale` — set a Deployment's replica count
+
+```
+fleetr ctl scale deployment/<name> --replicas <N> [--reason <REASON>]
+fleetr ctl scale deployment <name> --replicas <N> [--reason <REASON>]
+```
+
+Only Deployments can be scaled; `0` is allowed.
+
+### `cordon` / `uncordon` — stop / allow scheduling onto a node
+
+```
+fleetr ctl cordon <NODE> [--reason <REASON>]
+fleetr ctl uncordon <NODE> [--reason <REASON>]
+```
+
+Cordoning stops new Pods from being scheduled onto the node; running Pods are
+not evicted.
+
+### `describe` — one object with the audit history that led to its state
+
+```
+fleetr ctl describe <KIND> <NAME> [--events <N> | --all-events]
+                    [--exclude-reason <REASON>...]
+```
+
+Shows the last 20 events by default. `--exclude-reason` (repeatable) hides
+events whose reason matches exactly, e.g. `--exclude-reason lease` to hide
+agent lease renewals.
+
+### `logs` — show a Pod's container output
+
+```
+fleetr ctl logs <POD>
+```
+
+**Not served over the network yet.** Against a real cluster this currently
+fails with `logs: the API does not serve Pod logs yet`; Pod output lives in
+the agent's on-disk log segments (`<log-dir>/<pod>/<container>/`, default
+`/var/lib/fleetr/logs`). Wiring the API route is fleetr#36.
+
+### `audit` — show who changed what and why
+
+```
+fleetr ctl audit [--from-rev <REV>] [--exclude-reason <REASON>...] [--follow]
+```
+
+Lists writes with revision, object, actor (the writer's certificate
+identity), and reason. `--from-rev` shows only writes after that revision.
+`--follow` keeps printing new events until interrupted. Lease renewals are
+writes too; `--exclude-reason lease` hides them.
