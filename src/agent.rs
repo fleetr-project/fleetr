@@ -5,10 +5,13 @@
 //! ([`fleetr_agent::plan_with_backoff`], [`fleetr_agent::LeaseRenewer`]); this module
 //! reads and writes through the API and drives a [`ContainerRuntime`].
 //!
-//! Lease renewal is a status write of the agent's own Node object with `ready = true`
-//! (`update_status`; a plain update keeps the stored status), which
-//! gives it a new resourceVersion; the leader's controller treats that as a renewal (see
-//! [`crate::controller`]).
+//! Lease renewal writes the `Kind::Lease` object named after the Node, with
+//! `renew_time_ms` stamped on the agent's clock; the leader's controller judges
+//! expiry on its own clock from when the Lease's resourceVersion last changed, so
+//! agent clock skew does not matter (see [`crate::controller`]). The Node object
+//! itself is only written to register it, change its capacity, or set
+//! `status.ready = true` when it is not already ready (first registration, or
+//! after the controller marked it NotReady on lease expiry).
 //!
 //! Pod status comes from [`fleetr_agent::ProbeTracker`]: a Pod is Running and ready only
 //! while its containers run and its readiness probes pass, a failing liveness probe or an
@@ -58,7 +61,8 @@ use fleetr_agent::{
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
 use fleetr_api::types::{
-    Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus, Resources,
+    Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus,
+    Resources,
 };
 use rustls::ClientConfig;
 use std::collections::{BTreeMap, BTreeSet};
@@ -259,7 +263,7 @@ impl Servers {
 /// How many times one lease renewal re-reads and retries after a conflict.
 /// The leader's own Node writes (a bind rewrites the Node, marking it not
 /// ready rewrites it too) bump the Node's resourceVersion between the
-/// agent's read and its status write, so a conflict is an expected race,
+/// agent's read and its write, so a conflict is an expected race,
 /// not a failed lease: under CPU starvation the next agent tick can be
 /// seconds away, past the lease TTL, and the controller then replaces the
 /// Node's Pods even though the agent was alive and trying to renew
@@ -290,18 +294,23 @@ where
     }
 }
 
-/// Create the Node if it does not exist, otherwise rewrite it ready. Readiness is
-/// status, so the lease renewal goes through `update_status` (a plain `update` keeps
-/// the stored status); a changed capacity is a spec write first, which keeps the
-/// stored status, and the status write then uses the revision it returns. Create
-/// discards a submitted status, so a fresh Node is marked ready with a status write
-/// right after creation. A conflict with a concurrent Node write is retried from a
-/// fresh read (see [`RENEW_ATTEMPTS`]).
-async fn renew(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> {
-    retry_on_conflict(RENEW_ATTEMPTS, || renew_once(servers, cfg)).await
+/// Register the Node if needed and renew its Lease. The Node write is only
+/// registration, a changed capacity (spec), or `ready = true` when not already
+/// ready (status; a plain update keeps the stored status, and create discards a
+/// submitted one). The renewal itself is the Lease write: create the Lease named
+/// after the Node, or rewrite it with `renew_time_ms` stamped on the agent's
+/// clock (`now_ms`). A conflict with a concurrent write is retried from a fresh
+/// read (see [`RENEW_ATTEMPTS`]).
+async fn renew(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result<(), ClientError> {
+    retry_on_conflict(RENEW_ATTEMPTS, || renew_once(servers, cfg, now_ms)).await
 }
 
-async fn renew_once(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientError> {
+async fn renew_once(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result<(), ClientError> {
+    // Lease first, then the Node: between the two writes the Node is exactly as
+    // live as it was before the renewal (not ready, or ready with the previous
+    // Lease), never ready with an expired Lease, which a controller pass in
+    // that window would mark NotReady and replace its Pods.
+    renew_lease(servers, cfg, now_ms).await?;
     let node = servers
         .try_each(|c| async move { c.get::<Node>(&cfg.node, At::Latest).await })
         .await;
@@ -316,14 +325,15 @@ async fn renew_once(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientEr
                     })
                     .await?;
             }
-            n.status.ready = true;
-            servers
-                .try_each(|c| {
-                    let n = n.clone();
-                    async move { c.update_status(&n, Some("lease")).await }
-                })
-                .await
-                .map(|_| ())
+            if !n.status.ready {
+                n.status.ready = true;
+                servers
+                    .try_each(|c| {
+                        let n = n.clone();
+                        async move { c.update_status(&n, Some("ready")).await }
+                    })
+                    .await?;
+            }
         }
         Err(ClientError::Api(ApiError::NotFound)) => {
             let n = Node {
@@ -347,7 +357,47 @@ async fn renew_once(servers: &Servers, cfg: &AgentConfig) -> Result<(), ClientEr
             servers
                 .try_each(|c| {
                     let n = created.clone();
-                    async move { c.update_status(&n, Some("lease")).await }
+                    async move { c.update_status(&n, Some("ready")).await }
+                })
+                .await?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Create or rewrite this Node's Lease object. Only the agent writes its own
+/// Lease (the API authorizes exactly that), so a conflict means a concurrent
+/// renewal from a restarted agent process; the caller's retry re-reads.
+async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Result<(), ClientError> {
+    let lease = servers
+        .try_each(|c| async move { c.get::<Lease>(&cfg.node, At::Latest).await })
+        .await;
+    match lease {
+        Ok(mut l) => {
+            l.spec.renew_time_ms = now_ms;
+            servers
+                .try_each(|c| {
+                    let l = l.clone();
+                    async move { c.update(&l, Some("lease")).await }
+                })
+                .await
+                .map(|_| ())
+        }
+        Err(ClientError::Api(ApiError::NotFound)) => {
+            let l = Lease {
+                metadata: ObjectMeta {
+                    name: cfg.node.clone(),
+                    ..Default::default()
+                },
+                spec: LeaseSpec {
+                    renew_time_ms: now_ms,
+                },
+            };
+            servers
+                .try_each(|c| {
+                    let l = l.clone();
+                    async move { c.create(&l, Some("lease")).await }
                 })
                 .await
                 .map(|_| ())
@@ -517,7 +567,7 @@ pub async fn run_until<R: ContainerRuntime>(
             // Stamp the renewal with the time the attempt began, not when the response
             // arrived (see fleetr_agent::lease module docs).
             let started = now_ms();
-            match renew(&servers, &cfg).await {
+            match renew(&servers, &cfg, started).await {
                 Ok(()) => lease.renewed(started),
                 Err(e) => eprintln!("fleetr agent: lease renewal failed: {e:?}"),
             }
@@ -1246,13 +1296,16 @@ mod tests {
         );
     }
 
-    /// Lease renewal against a real API server enforcing the spec/status split:
-    /// readiness must land through the status route (a plain update keeps the
-    /// stored status, so `ready` would stay false), a changed capacity through
-    /// the spec route without resetting readiness, and a fresh Node must end up
+    /// Lease renewal against a real API server enforcing the spec/status split
+    /// and identity authorization: renewal writes the Lease object named after
+    /// the Node (created, then rewritten with the new agent-stamped
+    /// `renew_time_ms`) and does not rewrite an already-ready Node; readiness
+    /// must land through the status route (a plain update keeps the stored
+    /// status, so `ready` would stay false), a changed capacity through the
+    /// spec route without resetting readiness, and a fresh Node must end up
     /// ready even though create discards a submitted status.
     #[test]
-    fn renew_writes_ready_as_status_and_capacity_as_spec() {
+    fn renew_writes_the_lease_and_ready_as_status_and_capacity_as_spec() {
         use fleetr_api::api::{Api, Audit};
         use fleetr_api::http::Server;
         use std::time::SystemTime;
@@ -1308,17 +1361,37 @@ mod tests {
             log_dir: log_root("cfg"),
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
-        rt.block_on(renew(&servers, &cfg)).unwrap();
-        // A second renewal with no capacity change still rewrites readiness.
-        rt.block_on(renew(&servers, &cfg)).unwrap();
+        rt.block_on(renew(&servers, &cfg, 1_000)).unwrap();
 
         let get = |name: &'static str| {
             rt.block_on(servers.try_each(|c| async move { c.get::<Node>(name, At::Latest).await }))
                 .unwrap()
         };
+        let get_lease = |name: &'static str| {
+            rt.block_on(servers.try_each(|c| async move { c.get::<Lease>(name, At::Latest).await }))
+                .unwrap()
+        };
         let node = get("agent-a");
         assert!(node.status.ready, "ready must land via update_status");
         assert_eq!(node.spec.capacity, cfg.capacity);
+        let lease = get_lease("agent-a");
+        assert_eq!(lease.spec.renew_time_ms, 1_000, "renewal creates the Lease");
+
+        // A second renewal rewrites only the Lease: the Node object (already
+        // ready, capacity unchanged) keeps its resourceVersion, so Node
+        // rewrites no longer carry the lease.
+        rt.block_on(renew(&servers, &cfg, 2_000)).unwrap();
+        assert_eq!(
+            get("agent-a").metadata.resource_version,
+            node.metadata.resource_version,
+            "renewal must not rewrite an already-ready Node"
+        );
+        let lease2 = get_lease("agent-a");
+        assert_eq!(lease2.spec.renew_time_ms, 2_000);
+        assert_ne!(
+            lease2.metadata.resource_version, lease.metadata.resource_version,
+            "renewal rewrites the Lease"
+        );
 
         // A spec write does not reset the stored status.
         let mut spec_write = node.clone();
@@ -1341,8 +1414,9 @@ mod tests {
         let admin = Client::new(addr, "node-1", admin_tls).unwrap();
         rt.block_on(admin.delete::<Node>("agent-a", None, Some("test")))
             .unwrap();
-        rt.block_on(renew(&servers, &cfg)).unwrap();
+        rt.block_on(renew(&servers, &cfg, 3_000)).unwrap();
         assert!(get("agent-a").status.ready, "fresh Node must end ready");
+        assert_eq!(get_lease("agent-a").spec.renew_time_ms, 3_000);
     }
 
     /// Pod status against a real API server enforcing identity authorization

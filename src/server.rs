@@ -15,7 +15,7 @@ use fleetr_store::replica::{FileWal, Replica};
 use fleetr_store::{AuditQuery, AuditRecord, FileAudit, Store};
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, ServerConfig};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -437,7 +437,6 @@ async fn control_loop(
         return;
     };
     let mut tracker = LeaseTracker::default();
-    let mut own = BTreeSet::new();
     let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_leader = false;
@@ -456,11 +455,10 @@ async fn control_loop(
         }
         if !is_leader {
             tracker.reset();
-            own.clear();
             continue;
         }
         let ttl = lease_ttl.as_millis() as u64;
-        if let Err(e) = controller::run_pass(&client, &mut tracker, &mut own, now_ms(), ttl).await {
+        if let Err(e) = controller::run_pass(&client, &mut tracker, now_ms(), ttl).await {
             // No quorum, a leader change mid-pass: the next pass starts from fresh reads.
             eprintln!("fleetr server: controller pass failed: {e:?}");
         }

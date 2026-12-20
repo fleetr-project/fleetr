@@ -4,24 +4,19 @@
 //! module adds the two things they leave to the host: the lease clock ([`LeaseTracker`])
 //! and the writes ([`run_pass`]).
 //!
-//! Leases. A Node's agent renews its lease by rewriting its Node object, which gives it a
-//! new resourceVersion. The leader notices a changed resourceVersion between passes and
-//! stamps it with the leader's own clock, so clocks of different machines are never
-//! compared. A Node the leader sees for the first time (including every Node right after
-//! a leader change) gets a full TTL of grace. The leader's own writes do not count as
-//! renewals: it records their resourceVersions and skips them.
-//!
-//! shortcut: a lease is inferred from Node rewrites even though fleetr-api has a
-//! `Kind::Lease` (`Lease { metadata, spec.renew_time_ms }`, handled generically by
-//! `ctl`): nothing writes or reads Lease objects for liveness yet. Migrating renewal
-//! and expiry to Lease objects is fleetr#77. A bind also moves the Node's
-//! resourceVersion: the bind transaction rewrites the Node unchanged at the same
-//! revision as the Pod, so
-//! [`run_pass`] records that revision as its own write, or every bind would look like
-//! an agent lease renewal and extend a dead agent's lease.
+//! Leases. A Node's agent renews its lease by writing the `Kind::Lease` object named
+//! after the Node (`Lease { metadata, spec.renew_time_ms }`); `renew_time_ms` is
+//! agent-stamped and only records when the agent believed it renewed. The leader
+//! notices a changed Lease resourceVersion between passes and stamps it with the
+//! leader's own clock, so clocks of different machines are never compared and agent
+//! clock skew cannot extend or shorten a lease. A Node the leader sees for the first
+//! time (including every Node right after a leader change) gets a full TTL of grace,
+//! whether or not a Lease exists yet. Node-object rewrites are not renewals: a bind
+//! rewrites the Node unchanged at the Pod's revision, and neither that nor a capacity
+//! or readiness write extends a dead agent's lease.
 
 use fleetr_api::http::{Client, ClientError};
-use fleetr_api::types::{Deployment, Node, Pod, Volume, VolumeClaim};
+use fleetr_api::types::{Deployment, Lease, Node, Pod, Volume, VolumeClaim};
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,8 +86,9 @@ pub fn plan_pass(s: &State) -> Vec<Step> {
 /// Node lease times on the leader's clock. See the module docs.
 #[derive(Debug, Default)]
 pub struct LeaseTracker {
-    /// Node name -> (last seen resourceVersion, time it last counted as a renewal).
-    seen: BTreeMap<String, (u64, u64)>,
+    /// Node name -> (last seen Lease resourceVersion, time it last counted as a
+    /// renewal). `None` means no Lease object existed at the last observation.
+    seen: BTreeMap<String, (Option<u64>, u64)>,
 }
 
 impl LeaseTracker {
@@ -101,19 +97,26 @@ impl LeaseTracker {
         self.seen.clear();
     }
 
-    /// Record the Nodes as listed at `now_ms`. `own` holds (name, resourceVersion) pairs
-    /// this server wrote itself; they are not renewals.
-    pub fn observe(&mut self, nodes: &[Node], now_ms: u64, own: &BTreeSet<(String, u64)>) {
+    /// Record the Nodes and Leases as listed at `now_ms`. A Lease whose
+    /// resourceVersion changed since the last observation (including one that
+    /// appeared) is a renewal stamped at `now_ms`; a deleted Lease is not, and
+    /// neither is any Node-object rewrite.
+    pub fn observe(&mut self, nodes: &[Node], leases: &[Lease], now_ms: u64) {
         let names: BTreeSet<&str> = nodes.iter().map(|n| n.metadata.name.as_str()).collect();
         self.seen.retain(|k, _| names.contains(k.as_str()));
         for n in nodes {
-            let (name, rv) = (n.metadata.name.clone(), n.metadata.resource_version);
+            let name = n.metadata.name.clone();
+            let rv = leases
+                .iter()
+                .find(|l| l.metadata.name == name)
+                .map(|l| l.metadata.resource_version);
             match self.seen.get_mut(&name) {
+                // First sight: full TTL of grace from now, Lease or not.
                 None => {
                     self.seen.insert(name, (rv, now_ms));
                 }
                 Some(e) if e.0 != rv => {
-                    let renewed = !own.contains(&(name, rv));
+                    let renewed = rv.is_some();
                     *e = (rv, if renewed { now_ms } else { e.1 });
                 }
                 Some(_) => {}
@@ -153,7 +156,6 @@ fn created_revs(deployments: &[Deployment]) -> BTreeMap<String, u64> {
 pub async fn run_pass(
     client: &Client,
     tracker: &mut LeaseTracker,
-    own: &mut BTreeSet<(String, u64)>,
     now_ms: u64,
     lease_ttl_ms: u64,
 ) -> Result<PassReport, ClientError> {
@@ -161,9 +163,10 @@ pub async fn run_pass(
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
     let (pods, _) = client.list::<Pod>(At::Latest).await?;
     let (nodes, _) = client.list::<Node>(At::Latest).await?;
+    let (leases, _) = client.list::<Lease>(At::Latest).await?;
     let (volumes, _) = client.list::<Volume>(At::Latest).await?;
     let (volume_claims, _) = client.list::<VolumeClaim>(At::Latest).await?;
-    tracker.observe(&nodes, now_ms, own);
+    tracker.observe(&nodes, &leases, now_ms);
     let state = State {
         created_revs: created_revs(&deployments),
         deployments,
@@ -188,9 +191,7 @@ pub async fn run_pass(
                 };
                 let mut node = node.clone();
                 node.status.ready = false;
-                client.update_status(&node, reason).await.map(|n| {
-                    own.insert((n.metadata.name, n.metadata.resource_version));
-                })
+                client.update_status(&node, reason).await.map(|_| ())
             }
             Step::DeletePod(name) => {
                 // A Pod already gone (deleted since the list, or its revision
@@ -250,11 +251,10 @@ pub async fn run_pass(
                     .map(|bound| {
                         // The bind transaction rewrites the Node unchanged at the
                         // Pod's revision, so the Node now sits at that revision:
-                        // record it as our own write (not a lease renewal) and as
-                        // the expected version for a further bind to this Node.
-                        let rv = bound.metadata.resource_version;
-                        own.insert((node.clone(), rv));
-                        bound_node_versions.insert(node.clone(), rv);
+                        // record it as the expected version for a further bind to
+                        // this Node. It is not a lease renewal; only a Lease
+                        // write is (see the module docs).
+                        bound_node_versions.insert(node.clone(), bound.metadata.resource_version);
                     })
             }
         };
@@ -567,11 +567,12 @@ mod tests {
     }
 
     /// The bind transaction rewrites the Node unchanged at the Pod's revision, so
-    /// a bind moves the Node's resourceVersion. That move is the controller's own
-    /// write: it must not count as an agent lease renewal, or a dead agent's Node
-    /// would keep its lease as long as Pods keep binding to it. Two binds to the
-    /// same Node in one pass must also both land (the second uses the revision
-    /// the first bind returned as its expected Node version).
+    /// a bind moves the Node's resourceVersion. Only a Lease write is a renewal:
+    /// the bind must not extend a dead agent's lease, a Lease write must renew it
+    /// (stamped on the leader's clock, not the agent-stamped `renew_time_ms`), and
+    /// once that Lease expires the Node is marked NotReady. Two binds to the same
+    /// Node in one pass must also both land (the second uses the revision the
+    /// first bind returned as its expected Node version).
     #[test]
     fn a_bind_does_not_renew_the_node_lease() {
         use fleetr_api::api::{Api, Audit};
@@ -610,17 +611,16 @@ mod tests {
         let client = Client::new(addr, "node-1", client_tls).unwrap();
 
         let mut tracker = LeaseTracker::default();
-        let mut own = BTreeSet::new();
         // First pass creates the Deployment's two Pods; the lease clock starts.
         let report = rt
-            .block_on(run_pass(&client, &mut tracker, &mut own, 1_000, 3_000))
+            .block_on(run_pass(&client, &mut tracker, 1_000, 3_000))
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
         assert_eq!(tracker.leases()["n1"], 1_000);
         // Second pass binds both Pods to n1 in the same pass, and writes the
         // Deployment status (2 live, 0 ready) alongside the binds.
         let report = rt
-            .block_on(run_pass(&client, &mut tracker, &mut own, 1_100, 3_000))
+            .block_on(run_pass(&client, &mut tracker, 1_100, 3_000))
             .unwrap();
         assert_eq!(
             report,
@@ -636,23 +636,45 @@ mod tests {
                 .all(|p| p.spec.node_name.as_deref() == Some("n1")),
             "both Pods bound in one pass: {pods:?}"
         );
-        // The binds moved the Node's resourceVersion; that revision is recorded
-        // as the controller's own write...
-        let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
-        assert!(
-            own.contains(&("n1".to_string(), node.metadata.resource_version)),
-            "bind revision {} must be in own: {own:?}",
-            node.metadata.resource_version
-        );
-        // ...so observing it on the next pass does not renew the lease. Without
-        // the own record this pass would stamp the lease at 2_000.
-        rt.block_on(run_pass(&client, &mut tracker, &mut own, 2_000, 3_000))
+        // The binds moved the Node's resourceVersion, but no Lease was written,
+        // so observing the Node on the next pass does not renew the lease.
+        rt.block_on(run_pass(&client, &mut tracker, 2_000, 3_000))
             .unwrap();
         assert_eq!(
             tracker.leases()["n1"],
             1_000,
             "a bind must not renew the Node lease"
         );
+
+        // The agent renews by writing its Lease. The agent-stamped
+        // renew_time_ms is wildly skewed; the leader stamps the renewal with
+        // its own clock (2_100), so the skew neither extends nor shortens it.
+        let lease = Lease {
+            metadata: fleetr_api::types::ObjectMeta {
+                name: "n1".into(),
+                ..Default::default()
+            },
+            spec: fleetr_api::types::LeaseSpec {
+                renew_time_ms: 999_999_999,
+            },
+        };
+        rt.block_on(client.create(&lease, Some("lease"))).unwrap();
+        rt.block_on(run_pass(&client, &mut tracker, 2_100, 3_000))
+            .unwrap();
+        assert_eq!(tracker.leases()["n1"], 2_100, "Lease write renews");
+
+        // One millisecond before expiry the Node stays Ready...
+        rt.block_on(run_pass(&client, &mut tracker, 5_099, 3_000))
+            .unwrap();
+        let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
+        assert!(node.status.ready, "fresh Lease keeps the Node Ready");
+
+        // ...and at expiry the expired Lease marks it NotReady, even though
+        // binds rewrote the Node object in the meantime.
+        rt.block_on(run_pass(&client, &mut tracker, 5_100, 3_000))
+            .unwrap();
+        let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
+        assert!(!node.status.ready, "expired Lease marks the Node NotReady");
     }
 
     #[test]
@@ -711,9 +733,8 @@ mod tests {
         let client = Client::new(addr, "node-1", client_tls).unwrap();
 
         let mut tracker = LeaseTracker::default();
-        let mut own = BTreeSet::new();
         // First pass creates the Deployment's two Pods.
-        rt.block_on(run_pass(&client, &mut tracker, &mut own, 1_000, 3_000))
+        rt.block_on(run_pass(&client, &mut tracker, 1_000, 3_000))
             .unwrap();
         let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
         let listed = pods.iter().find(|p| p.metadata.name == "web-0").unwrap();
@@ -810,9 +831,8 @@ mod tests {
         let client = Client::new(addr, "node-1", client_tls).unwrap();
 
         let mut tracker = LeaseTracker::default();
-        let mut own = BTreeSet::new();
         let mut pass = |now_ms: u64| {
-            rt.block_on(run_pass(&client, &mut tracker, &mut own, now_ms, 3_000))
+            rt.block_on(run_pass(&client, &mut tracker, now_ms, 3_000))
                 .unwrap()
         };
         let pod_names = |client: &Client| {
@@ -918,9 +938,8 @@ mod tests {
         let client = Client::new(addr, "node-1", client_tls).unwrap();
 
         let mut tracker = LeaseTracker::default();
-        let mut own = BTreeSet::new();
         let mut pass = |now_ms: u64| {
-            rt.block_on(run_pass(&client, &mut tracker, &mut own, now_ms, 3_000))
+            rt.block_on(run_pass(&client, &mut tracker, now_ms, 3_000))
                 .unwrap()
         };
         let get_deployment = |client: &Client| {
@@ -969,27 +988,47 @@ mod tests {
     }
 
     #[test]
-    fn leases_follow_foreign_rewrites_only() {
+    fn leases_follow_lease_rewrites_only() {
+        fn lease(name: &str, rv: u64) -> Lease {
+            Lease {
+                metadata: fleetr_api::types::ObjectMeta {
+                    name: name.into(),
+                    resource_version: rv,
+                    ..Default::default()
+                },
+                spec: fleetr_api::types::LeaseSpec { renew_time_ms: 0 },
+            }
+        }
         let mut t = LeaseTracker::default();
-        let mut own = BTreeSet::new();
-        // First sight starts the clock at `now`: a new leader gives every Node a full TTL.
-        t.observe(&[node("n1", 5)], 100, &own);
+        // First sight starts the clock at `now`, Lease or not: a new leader
+        // gives every Node a full TTL.
+        t.observe(&[node("n1", 5)], &[], 100);
         assert_eq!(t.leases()["n1"], 100);
-        // Unchanged resourceVersion: no renewal.
-        t.observe(&[node("n1", 5)], 200, &own);
+        // A Node rewrite (bind, capacity, readiness) is not a renewal.
+        t.observe(&[node("n1", 6)], &[], 200);
         assert_eq!(t.leases()["n1"], 100);
-        // The agent rewrote the Node: renewal at `now`.
-        t.observe(&[node("n1", 6)], 300, &own);
+        // The agent's first Lease write renews at `now`.
+        t.observe(&[node("n1", 6)], &[lease("n1", 7)], 300);
         assert_eq!(t.leases()["n1"], 300);
-        // The controller's own write (marking NotReady) is not a renewal.
-        own.insert(("n1".into(), 7));
-        t.observe(&[node("n1", 7)], 400, &own);
+        // An unchanged Lease does not renew, even if the Node moves again.
+        t.observe(&[node("n1", 8)], &[lease("n1", 7)], 400);
         assert_eq!(t.leases()["n1"], 300);
+        // A rewritten Lease renews.
+        t.observe(&[node("n1", 8)], &[lease("n1", 9)], 500);
+        assert_eq!(t.leases()["n1"], 500);
+        // A deleted Lease does not renew, and its recreation does.
+        t.observe(&[node("n1", 8)], &[], 600);
+        assert_eq!(t.leases()["n1"], 500);
+        t.observe(&[node("n1", 8)], &[lease("n1", 10)], 700);
+        assert_eq!(t.leases()["n1"], 700);
+        // A Lease for some other name does not renew this Node.
+        t.observe(&[node("n1", 8)], &[lease("other", 11)], 800);
+        assert_eq!(t.leases()["n1"], 700);
         // A deleted Node is forgotten; one that comes back starts fresh.
-        t.observe(&[], 500, &own);
+        t.observe(&[], &[], 900);
         assert!(t.leases().is_empty());
-        t.observe(&[node("n1", 8)], 600, &own);
-        assert_eq!(t.leases()["n1"], 600);
+        t.observe(&[node("n1", 12)], &[lease("n1", 12)], 1_000);
+        assert_eq!(t.leases()["n1"], 1_000);
         t.reset();
         assert!(t.leases().is_empty());
     }
