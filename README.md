@@ -12,6 +12,13 @@ bash scripts/check.sh # fmt --check, clippy -D warnings, test
 The crate repos are git dependencies on their `main` branch (see `Cargo.toml`).
 `Cargo.lock` pins the exact commits; run `cargo update -p <crate>` to pick up new commits.
 
+Platforms: on macOS (and other non-Linux platforms) `fleetr dev`, `fleetr ctl`,
+`fleetr server`, and `fleetr agent --runtime fake` build and run natively, with
+no Docker. Only real containers are Linux-only: the OCI runtime
+(`fleetr-runtime`, namespaces/cgroups/pivot_root) is not linked off Linux, and
+`fleetr agent --runtime oci` there exits immediately with an error saying so.
+Run the oci agent on a Linux host (it also needs root there).
+
 ## Developing against local crate checkouts
 
 Clone the crate repos next to this one (`../fleetr-raft`, `../fleetr-store`, ...) and add a
