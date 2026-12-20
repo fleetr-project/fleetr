@@ -11,6 +11,17 @@
 //! `take_output`, which truncates the file after draining so neither the
 //! segments (capped) nor the runtime log file grows without bound.
 //!
+//! Restart adoption (fleetr#30): `fleetr_runtime::Runtime::new` re-adopts
+//! the containers a previous agent left running (fleetr-runtime#12), but
+//! its `Info` does not expose the spec they were started from, and the
+//! agent's sync plan compares listed specs against wanted ones. The
+//! adapter therefore persists its own spec table as
+//! `<state_dir>/adapter-specs.json` (written before each start, pruned
+//! against the runtime's list on startup), so an adopted container lists
+//! with its real spec and is kept instead of stopped as an unknown orphan.
+//! A missing or corrupt table degrades to that orphan path: unknown
+//! containers are listed exited under a placeholder spec and stopped.
+//!
 //! shortcut: images are plain rootfs directories prepared by the operator; unpacking an
 //! OCI layout (fleetr_runtime::oci writes them) and pulling images come with the
 //! registry client (fleetr-runtime#15); making the shipped examples start Pods is
@@ -21,16 +32,20 @@ use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContai
 use fleetr_api::types::{Container, Resources};
 use fleetr_runtime::{Limits, Runtime, Spec, State};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const IMAGE_PREFIX: &str = "rootfs:";
 
+/// The adapter's persisted spec table, a file (not a directory) at the
+/// state dir root, so the runtime's adoption scan skips it.
+const SPECS_FILE: &str = "adapter-specs.json";
+
 /// The slice of [`Runtime`] the adapter drives. A trait so tests can stub a
 /// runtime whose cleanup fails once (fleetr-runtime keeps such a container
 /// registered as exited so `stop` can be retried).
-trait InnerRuntime {
+pub(crate) trait InnerRuntime {
     fn start(&mut self, id: &str, spec: &Spec) -> std::io::Result<()>;
     fn stop(&mut self, id: &str, grace: Duration) -> std::io::Result<()>;
     /// `(id, state)` of every registered container, running or exited.
@@ -65,6 +80,9 @@ pub struct OciRuntime<R = Runtime> {
     specs: BTreeMap<ContainerKey, Container>,
     /// How much of each container's log file `take_output` already returned.
     read: BTreeMap<ContainerKey, u64>,
+    /// Where `specs` is persisted for restart adoption; `None` in tests
+    /// that stub the inner runtime without a state dir.
+    specs_path: Option<PathBuf>,
 }
 
 /// The runtime id of a container; the runtime allows up to 64 bytes without `/`.
@@ -103,18 +121,103 @@ pub fn rootfs_of(image: &str) -> Result<PathBuf, RuntimeError> {
 
 impl OciRuntime {
     pub fn new(state_dir: impl Into<PathBuf>) -> std::io::Result<OciRuntime> {
-        Ok(OciRuntime::from_inner(Runtime::new(state_dir)?))
+        let state_dir = state_dir.into();
+        // Runtime::new re-adopts containers a previous agent left running
+        // (fleetr-runtime#12); the spec table restored below is what lets
+        // the sync plan recognize and keep them.
+        let rt = Runtime::new(&state_dir)?;
+        Ok(OciRuntime::with_specs_path(rt, state_dir.join(SPECS_FILE)))
     }
 }
 
 impl<R> OciRuntime<R> {
+    /// Restore the persisted spec table at `path`, keeping only entries
+    /// the runtime still lists: an entry without a container is a leftover
+    /// of a crash between persisting and starting (or of a stop whose
+    /// table rewrite failed), and keeping it would block the key's next
+    /// start with `AlreadyExists` forever.
+    fn with_specs_path(rt: R, path: PathBuf) -> OciRuntime<R>
+    where
+        R: InnerRuntime,
+    {
+        let listed: std::collections::BTreeSet<String> =
+            rt.list().into_iter().map(|(cid, _)| cid).collect();
+        let mut specs = load_specs(&path);
+        specs.retain(|key, _| listed.contains(&id(key)));
+        OciRuntime {
+            rt,
+            specs,
+            read: BTreeMap::new(),
+            specs_path: Some(path),
+        }
+    }
+
+    /// Persist the spec table atomically (write-then-rename), so a crash
+    /// mid-write leaves the previous table, never a torn one.
+    fn persist_specs(&self) -> std::io::Result<()> {
+        let Some(path) = &self.specs_path else {
+            return Ok(());
+        };
+        let by_id: BTreeMap<String, &Container> = self
+            .specs
+            .iter()
+            .map(|(key, spec)| (id(key), spec))
+            .collect();
+        let text = serde_json::to_string(&by_id).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+impl<R> OciRuntime<R> {
+    #[cfg(test)]
     fn from_inner(rt: R) -> OciRuntime<R> {
         OciRuntime {
             rt,
             specs: BTreeMap::new(),
             read: BTreeMap::new(),
+            specs_path: None,
         }
     }
+}
+
+/// Read a persisted spec table. Any failure (missing, corrupt, an id that
+/// does not parse back into a key) yields what could be recovered, down
+/// to an empty table; the placeholder path in `list` then stops unknown
+/// containers instead of adopting them, which is safe but not seamless.
+fn load_specs(path: &Path) -> BTreeMap<ContainerKey, Container> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let by_id: BTreeMap<String, Container> = match serde_json::from_str(&text) {
+        Ok(by_id) => by_id,
+        Err(e) => {
+            eprintln!(
+                "fleetr agent: ignoring corrupt spec table {}: {e}",
+                path.display()
+            );
+            return BTreeMap::new();
+        }
+    };
+    by_id
+        .into_iter()
+        .filter_map(|(cid, spec)| {
+            let (pod, container) = cid.rsplit_once('.')?;
+            if pod.is_empty() || container.is_empty() {
+                return None;
+            }
+            Some((
+                ContainerKey {
+                    pod: pod.to_string(),
+                    container: container.to_string(),
+                },
+                spec,
+            ))
+        })
+        .collect()
 }
 
 impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
@@ -129,8 +232,25 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             env: spec.env.clone(),
             limits: limits_of(spec.resources),
         };
-        self.rt.start(&id(key), &run).map_err(other)?;
+        // Persist the spec before starting, mirroring the runtime's
+        // record-before-release: a crash after the start must still find
+        // the spec on restart, or the adopted container looks like an
+        // unknown orphan and gets stopped. If the table cannot be
+        // written, do not start a container we could not adopt back.
         self.specs.insert(key.clone(), spec.clone());
+        if let Err(e) = self.persist_specs() {
+            self.specs.remove(key);
+            return Err(other(format!("persist spec table: {e}")));
+        }
+        if let Err(e) = self.rt.start(&id(key), &run) {
+            self.specs.remove(key);
+            // Best effort: a stale entry is pruned on the next startup
+            // because the runtime does not list the container.
+            if let Err(e) = self.persist_specs() {
+                eprintln!("fleetr agent: spec table rewrite after failed start: {e}");
+            }
+            return Err(other(e));
+        }
         self.read.insert(key.clone(), 0);
         Ok(())
     }
@@ -154,6 +274,12 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
         self.specs.remove(key);
         self.read.remove(key);
+        // Best effort: the container is already stopped, and a stale
+        // entry is pruned on the next startup because the runtime no
+        // longer lists it.
+        if let Err(e) = self.persist_specs() {
+            eprintln!("fleetr agent: spec table rewrite after stop: {e}");
+        }
         Ok(())
     }
 
@@ -174,8 +300,9 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 })
             })
             .collect();
-        // Surface runtime containers with no spec entry as exited under a
-        // placeholder spec, so an adapter/runtime divergence self-heals:
+        // Surface runtime containers with no spec entry (a lost or corrupt
+        // spec table, or a container started outside this adapter) as
+        // exited under a placeholder spec, so the divergence self-heals:
         // the placeholder never equals a wanted spec, so the sync plan
         // stops the orphan (which `stop` accepts) before any `Start`.
         let known: std::collections::BTreeSet<String> = self.specs.keys().map(id).collect();
@@ -471,6 +598,92 @@ mod tests {
         // the truncate above had failed) does not wedge later drains.
         std::fs::write(&log, b"x").unwrap();
         assert_eq!(rt.take_output(&key()).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn specs_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("fleetr-oci-specs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restarted_adapter_adopts_running_container_with_its_spec() {
+        let dir = specs_dir("adopt");
+        let path = dir.join(SPECS_FILE);
+
+        // First agent process: start the container (spec persisted first).
+        let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
+        first.start(&key(), &spec()).unwrap();
+        // The container outlives the agent: the runtime a restarted agent
+        // constructs re-adopts it (fleetr-runtime#12), modeled here by a
+        // fresh fake still listing it as running.
+        let mut surviving = FakeRuntime::default();
+        surviving.containers.insert(id(&key()), State::Running);
+        drop(first);
+
+        let mut restarted = OciRuntime::with_specs_path(surviving, path);
+        let listed = restarted.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, key());
+        // The real spec, not the placeholder: the sync plan sees the
+        // wanted spec already running and issues no Stop or Start.
+        assert_eq!(listed[0].spec, spec());
+        assert_eq!(listed[0].state, ContainerState::Running);
+        assert!(
+            matches!(
+                restarted.start(&key(), &spec()),
+                Err(RuntimeError::AlreadyExists(_))
+            ),
+            "adoption must not duplicate the container"
+        );
+
+        // Stopping the adopted container works and clears the table.
+        restarted.stop(&key()).unwrap();
+        assert!(restarted.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_table_entries_the_runtime_no_longer_lists_are_pruned() {
+        let dir = specs_dir("prune");
+        let path = dir.join(SPECS_FILE);
+        // A leftover entry (crash between persisting and starting, or a
+        // stop whose table rewrite failed) for a container that is gone.
+        let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
+        first.start(&key(), &spec()).unwrap();
+        drop(first);
+
+        // Restarted agent, but the container died while it was down and
+        // the runtime lists nothing: the key must be startable again, not
+        // wedged by the stale entry.
+        let mut restarted = OciRuntime::with_specs_path(FakeRuntime::default(), path);
+        assert!(restarted.list().is_empty());
+        restarted.start(&key(), &spec()).unwrap();
+        assert_eq!(restarted.list()[0].state, ContainerState::Running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_spec_table_falls_back_to_placeholder_stop() {
+        let dir = specs_dir("corrupt");
+        let path = dir.join(SPECS_FILE);
+        std::fs::write(&path, b"not json").unwrap();
+        let mut surviving = FakeRuntime::default();
+        surviving.containers.insert(id(&key()), State::Running);
+
+        // Without the spec the container cannot be recognized, so it is
+        // listed exited under the placeholder and stopped, never kept
+        // running under a guessed spec.
+        let mut rt = OciRuntime::with_specs_path(surviving, path);
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_ne!(listed[0].spec, spec());
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
