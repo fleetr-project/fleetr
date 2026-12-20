@@ -257,8 +257,9 @@ struct AgentArgs {
     #[arg(long, default_value = "/var/lib/fleetr/logs")]
     log_dir: PathBuf,
     /// Address the agent serves Pod logs on for `ctl logs` (registered in the
-    /// Node's status; must be reachable from the API servers). Port 0 picks an
-    /// ephemeral port.
+    /// Node's status; must be reachable from the API servers, so an
+    /// unspecified 0.0.0.0/[::] is refused registration with a warning).
+    /// Port 0 picks an ephemeral port.
     #[arg(long, default_value = "127.0.0.1:0")]
     log_addr: SocketAddr,
     /// Node name; the certificate identity must be the same.

@@ -170,7 +170,10 @@ predating log serving), the agent is unreachable at its registered
 servers), or the logs were already reclaimed after the Pod left the Node.
 
 **Fix.** Check `ctl get node` for `status.logAddress` and that the agent is
-running with a `--log-addr` the servers can dial. The segments themselves
+running with a `--log-addr` the servers can dial. An unspecified
+`--log-addr` (`0.0.0.0` / `[::]`) is never registered -- the agent warns at
+startup and registers nothing -- so set it to the host's routable address.
+The segments themselves
 live on the agent host under `--log-dir` (default `/var/lib/fleetr/logs`,
 layout `<log-dir>/<pod>/<container>/`).
 

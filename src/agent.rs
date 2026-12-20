@@ -87,7 +87,9 @@ pub struct AgentConfig {
     /// Address the Pod log listener binds and registers in the Node's
     /// `status.logAddress`. Port 0 picks an ephemeral port and registers the
     /// bound address; the address must be reachable from the API servers, so
-    /// a multi-host deployment sets it to a routable address.
+    /// a multi-host deployment sets it to a routable address. An unspecified
+    /// address (`0.0.0.0` / `[::]`) is never registered: it is not dialable
+    /// from another host (see [`registered_log_address`]).
     pub log_addr: SocketAddr,
 }
 
@@ -540,6 +542,27 @@ pub async fn run<R: ContainerRuntime>(cfg: AgentConfig, tls: Tls, rt: R, now_ms:
     .await;
 }
 
+/// The address to register in the Node's `status.logAddress` for a log
+/// listener bound at `bound`, or why nothing may be registered.
+///
+/// An unspecified bind address (`0.0.0.0` / `[::]`, the natural bind-all
+/// choice) is not dialable: an API server on another host dialing it reaches
+/// itself, so `ctl logs` would fail even though the agent is up. Refusing to
+/// register makes `ctl logs` report the missing address instead, and the
+/// returned warning tells the operator to set `--log-addr` to a routable
+/// address. The listener itself keeps serving; only registration is refused.
+fn registered_log_address(bound: SocketAddr) -> Result<String, String> {
+    if bound.ip().is_unspecified() {
+        Err(format!(
+            "--log-addr {bound} is unspecified and cannot be dialed from the \
+             API servers; not registering it in status.logAddress, so ctl \
+             logs will not work -- set --log-addr to a routable address"
+        ))
+    } else {
+        Ok(bound.to_string())
+    }
+}
+
 /// Run the agent until `stop` resolves, then shut down gracefully (see
 /// [`shutdown`]) and return. This is [`run`] without the process signal
 /// handlers, for an agent embedded in another process (`fleetr dev
@@ -564,7 +587,14 @@ pub async fn run_until<R: ContainerRuntime>(
                 tls.server.clone(),
                 cfg.log_dir.clone(),
             ));
-            (Some(task), bound.map(|a| a.to_string()))
+            let registered = bound.and_then(|a| match registered_log_address(a) {
+                Ok(addr) => Some(addr),
+                Err(warning) => {
+                    eprintln!("fleetr agent: WARNING: {warning}");
+                    None
+                }
+            });
+            (Some(task), registered)
         }
         Err(e) => {
             eprintln!(
@@ -743,6 +773,33 @@ mod tests {
         ContainerKey {
             pod: "a".into(),
             container: "c".into(),
+        }
+    }
+
+    #[test]
+    fn unspecified_log_addr_is_not_registered() {
+        // Bind-all is not dialable from another host: registering it would
+        // send the API servers to themselves. The refusal must name the
+        // flag and the fix so the operator can act on the warning.
+        for bound in ["0.0.0.0:7443", "[::]:7443"] {
+            let warning = registered_log_address(bound.parse().unwrap())
+                .expect_err("unspecified address must not be registered");
+            assert!(
+                warning.contains("--log-addr") && warning.contains("routable"),
+                "warning names the problem and the fix: {warning}"
+            );
+            assert!(
+                warning.contains(bound),
+                "warning names the offending address: {warning}"
+            );
+        }
+        // Specific addresses register verbatim, loopback included (the
+        // single-host and dev deployments rely on it).
+        for bound in ["127.0.0.1:7443", "192.168.1.10:7443", "[::1]:7443"] {
+            assert_eq!(
+                registered_log_address(bound.parse().unwrap()).unwrap(),
+                bound
+            );
         }
     }
 
