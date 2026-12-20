@@ -24,12 +24,12 @@ GitHub Actions updates.
 Platforms: only real containers are Linux-only. The OCI runtime
 (`fleetr-runtime`, namespaces/cgroups/pivot_root) is not linked off Linux, and
 `fleetr agent --runtime oci` there exits immediately with an error saying so;
-run the oci agent on a Linux host (it also needs root there). Hypothesis:
-on macOS (and other non-Linux platforms) `fleetr dev`, `fleetr ctl`,
-`fleetr server`, and `fleetr agent --runtime fake` build and run natively,
-with no Docker. This is not yet verified on macOS hardware or a macOS CI
-runner; verify with `cargo build`, `bash scripts/check.sh`, and
-`fleetr dev --with-agent` plus `fleetr ctl` on a Mac.
+run the oci agent on a Linux host (it also needs root there). On macOS,
+`fleetr dev`, `fleetr ctl`, `fleetr server`, and `fleetr agent --runtime
+fake` build and run natively, with no Docker: CI's `macos-latest` job runs
+`cargo build`, `bash scripts/check.sh`, and `scripts/native-smoke.sh`
+(`fleetr dev --with-agent`, `fleetr ctl get node`, and the `--runtime oci`
+refusal) on every PR (fleetr#87). Other non-Linux platforms are untested.
 
 ## Developing against local crate checkouts
 
