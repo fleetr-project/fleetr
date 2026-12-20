@@ -77,3 +77,32 @@ jobs:
         run: bash scripts/e2e.sh
       - name: Cargo.lock unchanged
         run: git diff --exit-code Cargo.lock
+
+  macos:
+    # fleetr#87: verify the native-macOS hypothesis (dev/ctl/fake agent
+    # build and run with no Docker; --runtime oci refuses) on a real
+    # macOS runner instead of stating it unverified in the README.
+    name: macOS native build + smoke (fleetr#87)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show toolchain
+        run: rustc --version && cargo --version && cargo fmt --version && cargo clippy --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-macos-
+      - name: cargo build
+        run: cargo build
+      - name: scripts/check.sh
+        run: bash scripts/check.sh
+      - name: scripts/native-smoke.sh (dev --with-agent, ctl, oci refusal)
+        run: bash scripts/native-smoke.sh target/debug/fleetr
+      - name: Cargo.lock unchanged
+        run: git diff --exit-code Cargo.lock
