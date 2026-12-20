@@ -1,4 +1,6 @@
-//! `fleetr dev`: a three-node control plane in one process.
+//! `fleetr dev`: a three-node control plane in one process, optionally with
+//! an in-process fake-runtime agent (`--with-agent`) so an applied Deployment
+//! reaches Running with no separate agent process.
 //!
 //! The nodes are ordinary [`server`] nodes (Raft, store on disk, API over mutual TLS,
 //! controllers on the leader); only the peer transport differs. Envelopes travel through an
@@ -15,6 +17,7 @@
 //! interleaving of real-time tasks does not, so a whole run is not reproducible. Verify by
 //! running twice with `--faults --seed N` and comparing the elected leaders and revisions.
 
+use crate::agent::{self, AgentConfig};
 use crate::creds;
 use crate::peer::node_identity;
 use crate::server::{self, NodeConfig, Running, Tls, Wire};
@@ -30,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// The voters of a dev cluster.
@@ -198,13 +201,37 @@ pub struct DevConfig {
     /// MVCC history window each node retains, in revisions
     /// (`NodeConfig::retention_revisions`).
     pub retention_revisions: u64,
+    /// Run an in-process fake-runtime agent under this Node name (also its
+    /// certificate identity), so applied Deployments reach Running with no
+    /// separate `fleetr agent` process. `None` runs the servers only.
+    pub agent_node: Option<String>,
 }
 
-/// A running dev cluster. Dropping it stops all three nodes.
+/// The in-process agent of a dev cluster started with
+/// `DevConfig::agent_node`. Dropping it asks the agent to stop and aborts
+/// its task; [`Dev::shutdown`] waits for the graceful stop instead.
+pub struct DevAgent {
+    node: String,
+    stop: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for DevAgent {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+/// A running dev cluster. Dropping it stops the agent (if any) and all
+/// three nodes; [`Dev::shutdown`] stops the agent gracefully first.
 pub struct Dev {
     pub dir: PathBuf,
     pub router: Arc<Router>,
     pub nodes: BTreeMap<NodeId, Running>,
+    agent: Option<DevAgent>,
 }
 
 impl Dev {
@@ -218,6 +245,29 @@ impl Dev {
             .find(|(_, n)| n.is_leader())
             .map(|(i, _)| *i)
     }
+
+    /// The Node name of the in-process agent, if one is running.
+    pub fn agent_node(&self) -> Option<&str> {
+        self.agent.as_ref().map(|a| a.node.as_str())
+    }
+
+    /// Stop the in-process agent gracefully (it drains and stops its fake
+    /// containers, as on SIGTERM), then stop the servers by dropping them.
+    pub async fn shutdown(mut self) {
+        if let Some(mut agent) = self.agent.take() {
+            if let Some(stop) = agent.stop.take() {
+                let _ = stop.send(());
+            }
+            // The fake runtime stops instantly; the bound only guards
+            // against a wedged task keeping the process alive.
+            if tokio::time::timeout(Duration::from_secs(10), &mut agent.handle)
+                .await
+                .is_err()
+            {
+                agent.handle.abort();
+            }
+        }
+    }
 }
 
 fn leaf_tls(dir: &Path, identity: &str) -> io::Result<Tls> {
@@ -230,7 +280,23 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
     if !cfg.dir.join("ca.der").exists() {
         let mut ids: Vec<String> = IDS.iter().map(|i| node_identity(*i)).collect();
         ids.extend([ADMIN.to_string(), AGENT.to_string()]);
+        if let Some(node) = &cfg.agent_node {
+            if !ids.contains(node) {
+                ids.push(node.clone());
+            }
+        }
         creds::init(&cfg.dir, &ids, Duration::from_secs(7 * 86_400))?;
+    } else if let Some(node) = &cfg.agent_node {
+        // Resuming a directory created without this agent (or under another
+        // name): mint its leaf from the stored CA instead of failing.
+        if creds::read_leaf(&cfg.dir, node).is_err() {
+            creds::issue(
+                &cfg.dir,
+                node,
+                fleetr_pki::Usage::Peer,
+                Duration::from_secs(7 * 86_400),
+            )?;
+        }
     }
     let mut listeners = BTreeMap::new();
     for id in IDS {
@@ -267,10 +333,48 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         let wire = Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));
         nodes.insert(id, server::start_with(node, tls, api, wire).await?);
     }
+    let agent = match &cfg.agent_node {
+        None => None,
+        Some(node) => {
+            let tls = leaf_tls(&cfg.dir, node)?;
+            let agent_cfg = AgentConfig {
+                node: node.clone(),
+                servers: voters
+                    .iter()
+                    .map(|(id, addr)| (*addr, node_identity(*id)))
+                    .collect(),
+                // The `fleetr agent` defaults, so dev schedules like the
+                // printed separate-agent command would.
+                capacity: fleetr_api::types::Resources {
+                    cpu_millis: 4000,
+                    memory_bytes: 4 << 30,
+                },
+                tick: cfg.tick,
+                lease_ttl: Duration::from_secs(3),
+                log_dir: cfg.dir.join("logs"),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let handle = tokio::spawn(agent::run_until(
+                agent_cfg,
+                tls.client,
+                fleetr_agent::sync::fake::FakeRuntime::default(),
+                server::now_ms,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            Some(DevAgent {
+                node: node.clone(),
+                stop: Some(stop),
+                handle,
+            })
+        }
+    };
     Ok(Dev {
         dir: cfg.dir,
         router,
         nodes,
+        agent,
     })
 }
 
