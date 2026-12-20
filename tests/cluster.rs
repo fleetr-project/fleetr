@@ -412,41 +412,51 @@ async fn sustained_writes_compact_history_to_the_retention_window() {
     assert!(current >= 31, "writes landed: current={current}");
 
     // Compaction advances: an early revision eventually fails explicitly with
-    // TooOld naming the compacted revision, never a silent empty read.
-    let compacted = eventually("history compaction", || async {
-        match api.list::<Deployment>(At::Revision(1)).await {
+    // TooOld naming the compacted revision, never a silent empty read. The
+    // window keeps moving after the writes stop (Node lease renewals are
+    // writes too, and retention is only 5), so a revision observed as
+    // `compacted` can itself be compacted away before the next read; probe
+    // and re-read inside one retry instead of assuming a frozen window
+    // (fleetr#87: this race failed on the macOS CI runner).
+    let (compacted, now) = eventually("history compaction", || async {
+        let compacted = match api.list::<Deployment>(At::Revision(1)).await {
             Err(ClientError::Api(fleetr_api::api::Error::TooOld { compacted }))
                 if compacted > 1 =>
             {
-                Some(compacted)
+                compacted
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        // Inside the window, time travel still answers at the compacted
+        // revision exactly.
+        api.list::<Deployment>(At::Revision(compacted)).await.ok()?;
+        let (_, now) = api.list::<Deployment>(At::Latest).await.ok()?;
+        Some((compacted, now))
     })
     .await;
     // Bounded: the retained span is the window plus at most the slack and the
     // writes that landed while the compaction proposal replicated.
-    let (_, now) = api.list::<Deployment>(At::Latest).await.unwrap();
     assert!(
         now - compacted <= 5 + 1 + 2,
         "retained span {}..={now} exceeds the retention bound",
         compacted
     );
-    // Inside the window, time travel still answers; at the compacted revision
-    // exactly, and at the latest revision.
-    assert!(api
-        .list::<Deployment>(At::Revision(compacted))
-        .await
-        .is_ok());
     assert!(api.get::<Deployment>("web", At::Latest).await.is_ok());
     // A watch from inside the window delivers the next write; a watch from
-    // before it ends with the explicit TooOld error.
-    let mut watch = api.watch(Some(Kind::Deployment), compacted).await.unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(10), watch.next())
-        .await
-        .expect("watch inside the window delivers")
-        .expect("watch stream open")
-        .expect("watch event, not an error");
+    // before it ends with the explicit TooOld error. Same moving-window
+    // race: if `compacted` aged out before the watch opened, re-probe it.
+    let first = eventually("watch inside the window", || async {
+        let compacted = match api.list::<Deployment>(At::Revision(1)).await {
+            Err(ClientError::Api(fleetr_api::api::Error::TooOld { compacted })) => compacted,
+            _ => return None,
+        };
+        let mut watch = api.watch(Some(Kind::Deployment), compacted).await.ok()?;
+        match tokio::time::timeout(Duration::from_secs(10), watch.next()).await {
+            Ok(Some(Ok(event))) if event.rev > compacted => Some(event),
+            _ => None,
+        }
+    })
+    .await;
     assert!(first.rev > compacted);
     // The refusal may arrive as the watch call's error or as the stream's
     // first line; either way it is the explicit TooOld, never silent events.
