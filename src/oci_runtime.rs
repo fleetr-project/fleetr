@@ -6,6 +6,11 @@
 //! path inside the rootfs. The container's `resources` become cgroup CPU/memory
 //! limits (0 means unset, i.e. no limit).
 //!
+//! Container stdout/stderr lands in the runtime's per-container log file;
+//! the agent drains it into per-Pod log segments every tick through
+//! `take_output`, which truncates the file after draining so neither the
+//! segments (capped) nor the runtime log file grows without bound.
+//!
 //! shortcut: images are plain rootfs directories prepared by the operator; unpacking an
 //! OCI layout (fleetr_runtime::oci writes them) and pulling images come with the
 //! registry client (fleetr-runtime#15); making the shipped examples start Pods is
@@ -211,12 +216,33 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             .rt
             .log_path(&id(key))
             .ok_or_else(|| RuntimeError::NotFound(key.clone()))?;
-        let mut f = std::fs::File::open(path).map_err(other)?;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(other)?;
         let done = self.read.entry(key.clone()).or_insert(0);
+        // The file shrank under us (truncated elsewhere): start over rather
+        // than seeking past the end and missing output forever.
+        if f.metadata().map_err(other)?.len() < *done {
+            *done = 0;
+        }
         f.seek(SeekFrom::Start(*done)).map_err(other)?;
         let mut out = Vec::new();
         f.read_to_end(&mut out).map_err(other)?;
         *done += out.len() as u64;
+        // Truncate after draining: the container's stdout is opened in
+        // append mode, so its next write lands at the new end (offset 0)
+        // and the runtime log file stays bounded by one tick of output
+        // instead of growing for the container's whole life. Best effort:
+        // on failure `done` already covers the drained bytes, so the next
+        // drain returns only new output and retries the truncate.
+        // shortcut: output written between the read above and this truncate
+        // is lost (the copytruncate race); a pipe drained by a reader
+        // thread in fleetr-runtime would close it if that ever matters.
+        if f.set_len(0).is_ok() {
+            *done = 0;
+        }
         Ok(out)
     }
 }
@@ -252,6 +278,8 @@ mod tests {
         fail_stops: usize,
         /// Limits of every successful start, in order.
         started_limits: Vec<Limits>,
+        /// Log file reported for every container, if set.
+        log: Option<PathBuf>,
     }
 
     impl InnerRuntime for FakeRuntime {
@@ -291,7 +319,7 @@ mod tests {
         }
 
         fn log_path(&self, _id: &str) -> Option<PathBuf> {
-            None
+            self.log.clone()
         }
     }
 
@@ -406,5 +434,43 @@ mod tests {
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
         rt.start(&key(), &spec()).unwrap();
+    }
+
+    #[test]
+    fn take_output_drains_once_and_truncates_the_runtime_log() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fleetr-oci-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        std::fs::write(&log, b"first\n").unwrap();
+        let mut rt = OciRuntime::from_inner(FakeRuntime {
+            log: Some(log.clone()),
+            ..FakeRuntime::default()
+        });
+        rt.start(&key(), &spec()).unwrap();
+
+        assert_eq!(rt.take_output(&key()).unwrap(), b"first\n");
+        // Drained output is truncated away, so the runtime log file cannot
+        // grow for the container's whole life; nothing is returned twice.
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert!(rt.take_output(&key()).unwrap().is_empty());
+
+        // Append-mode writes after the truncate land at offset 0 and are
+        // drained exactly once.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"second\n")
+            .unwrap();
+        assert_eq!(rt.take_output(&key()).unwrap(), b"second\n");
+        assert!(rt.take_output(&key()).unwrap().is_empty());
+
+        // A file truncated elsewhere (shorter than the drained offset if
+        // the truncate above had failed) does not wedge later drains.
+        std::fs::write(&log, b"x").unwrap();
+        assert_eq!(rt.take_output(&key()).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

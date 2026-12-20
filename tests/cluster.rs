@@ -123,6 +123,7 @@ impl Cluster {
             },
             tick: Duration::from_millis(100),
             lease_ttl: LEASE_TTL,
+            log_dir: self.dir.join("agent-logs"),
         };
         tokio::spawn(agent::run(
             cfg,

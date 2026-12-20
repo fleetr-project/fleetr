@@ -225,6 +225,9 @@ struct AgentArgs {
     /// Where the `oci` runtime keeps per-container files.
     #[arg(long, default_value = "/var/lib/fleetr/containers")]
     state_dir: PathBuf,
+    /// Where the agent keeps per-Pod log segments.
+    #[arg(long, default_value = "/var/lib/fleetr/logs")]
+    log_dir: PathBuf,
     /// Node name; the certificate identity must be the same.
     #[arg(long)]
     node: String,
@@ -332,6 +335,7 @@ async fn main() {
                 },
                 tick: Duration::from_millis(200),
                 lease_ttl: Duration::from_secs(3),
+                log_dir: a.log_dir.clone(),
             };
             match a.runtime {
                 RuntimeKind::Fake => {
@@ -468,8 +472,9 @@ async fn main() {
                 dev::ADMIN
             );
             eprintln!(
-                "  fleetr agent --runtime fake --node {} --creds {}{servers}",
+                "  fleetr agent --runtime fake --node {} --creds {} --log-dir {}/logs{servers}",
                 dev::AGENT,
+                cluster.dir.display(),
                 cluster.dir.display()
             );
             eprintln!("Ctrl-C stops the cluster; --dir keeps its data.");

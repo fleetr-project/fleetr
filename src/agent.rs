@@ -15,6 +15,16 @@
 //! exited container is restarted with CrashLoop backoff, and a Pod whose restart budget is
 //! spent becomes Failed and its containers are stopped.
 //!
+//! Container output is captured into per-Pod log segments
+//! ([`fleetr_agent::PodLogs`] under `AgentConfig::log_dir`, capped by
+//! [`LOG_CAPS`] per container): every tick drains the runtime's output into
+//! the segments before applying stop ops, so a stopping container's final
+//! output is kept and sustained output rotates instead of growing without
+//! bound. Once a Pod is deleted or no longer assigned to this Node and its
+//! containers have stopped, its log directory is removed; directories left
+//! by a previous agent process are reclaimed the same way. A Failed Pod
+//! keeps its logs until it is deleted.
+//!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
 //! none, without needing the API, so a partitioned Node does not keep running Pods the
@@ -33,8 +43,8 @@
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
 use fleetr_agent::{
-    apply, plan_with_backoff, BackoffConfig, ContainerRuntime, LeaseRenewer, NetProbeRunner, Op,
-    ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
+    apply, plan_with_backoff, BackoffConfig, Caps, ContainerRuntime, LeaseRenewer, NetProbeRunner,
+    Op, PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
@@ -42,8 +52,9 @@ use fleetr_api::types::{
     Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus, Resources,
 };
 use rustls::ClientConfig;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +67,17 @@ pub struct AgentConfig {
     pub capacity: Resources,
     pub tick: Duration,
     pub lease_ttl: Duration,
+    /// Root of the per-Pod log segments (`<log_dir>/<pod>/<container>/`).
+    pub log_dir: PathBuf,
 }
+
+/// Log retention per container: 1 MiB segments, 10 MiB in total. The pump
+/// runs every tick, so a container spewing output rotates its oldest
+/// segments away instead of filling the Node's disk.
+pub const LOG_CAPS: Caps = Caps {
+    segment_bytes: 1 << 20,
+    total_bytes: 10 << 20,
+};
 
 /// The agent's in-memory sync state: restart bookkeeping and probe results. Lost on an
 /// agent restart, after which every probe starts again (a Pod is not ready until its
@@ -66,18 +87,21 @@ pub struct AgentConfig {
 /// for, until the API lists that Pod as Failed. Without it a lost status write (conflict,
 /// no leader) would show the Pod as Running again with its containers already stopped, and
 /// the next plan would restart it with a fresh restart budget.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SyncState {
     pub restarts: RestartTracker,
     pub probes: ProbeTracker,
+    /// Per-Pod log segments fed from the runtime's output every tick.
+    pub logs: PodLogs,
     failed: BTreeMap<String, PodSpec>,
 }
 
 impl SyncState {
-    pub fn new(backoff: BackoffConfig, probes: ProbeConfig) -> Self {
+    pub fn new(backoff: BackoffConfig, probes: ProbeConfig, logs: PodLogs) -> Self {
         SyncState {
             restarts: RestartTracker::new(backoff),
             probes: ProbeTracker::new(probes),
+            logs,
             failed: BTreeMap::new(),
         }
     }
@@ -142,10 +166,39 @@ pub fn decide<R: ContainerRuntime>(
             ops.push(op);
         }
     }
+    // Drain output into the log segments before any Stop removes the
+    // container (and with it the runtime's log file), so final output is
+    // kept; then reclaim the logs of Pods that are gone from this Node.
+    pump_logs(state, rt);
     for (op, e) in apply(rt, ops) {
         eprintln!("fleetr agent: {op:?} failed: {e:?}");
     }
+    reclaim_logs(node, pods, rt, state);
     writes
+}
+
+/// Drain every listed container's new output into its log segments.
+fn pump_logs<R: ContainerRuntime>(state: &mut SyncState, rt: &mut R) {
+    for (key, e) in state.logs.pump(rt) {
+        eprintln!("fleetr agent: log pump for {key:?} failed: {e:?}");
+    }
+}
+
+/// Remove the log directory of every Pod no longer assigned to this Node
+/// whose containers have stopped. Pods still assigned (including Failed
+/// ones, whose logs are the debugging record) and Pods with a container
+/// still listed (a Stop that has not succeeded yet) keep theirs; the next
+/// tick retries once the container is gone.
+fn reclaim_logs<R: ContainerRuntime>(node: &str, pods: &[Pod], rt: &R, state: &mut SyncState) {
+    let mut keep: BTreeSet<String> = pods
+        .iter()
+        .filter(|p| p.spec.node_name.as_deref() == Some(node))
+        .map(|p| p.metadata.name.clone())
+        .collect();
+    keep.extend(rt.list().into_iter().map(|c| c.key.pod));
+    for (pod, e) in state.logs.reclaim_except(&keep) {
+        eprintln!("fleetr agent: log reclaim for {pod:?} failed: {e:?}");
+    }
 }
 
 /// One agent tick's decision, including lease self-fencing.
@@ -163,6 +216,9 @@ pub fn decide_tick<R: ContainerRuntime>(
     now_ms: u64,
 ) -> Vec<Pod> {
     if lease.fenced(now_ms) {
+        // Keep the final output of the containers fencing is about to stop.
+        // No log reclaim here: without a Pod list, deletion is unknowable.
+        pump_logs(state, rt);
         for (op, e) in apply(rt, fleetr_agent::sync::plan_fenced(&rt.list())) {
             eprintln!("fleetr agent: {op:?} failed: {e:?}");
         }
@@ -354,7 +410,11 @@ pub async fn run<R: ContainerRuntime>(
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
-    let mut state = SyncState::default();
+    let mut state = SyncState::new(
+        BackoffConfig::default(),
+        ProbeConfig::default(),
+        PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
+    );
     let mut runner = NetProbeRunner::default();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -443,7 +503,23 @@ mod tests {
         }
     }
 
+    /// A fresh, empty log root unique to this call.
+    fn log_root(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "fleetr-agent-logs-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
     fn state() -> SyncState {
+        state_with_logs(log_root("state"), LOG_CAPS)
+    }
+
+    fn state_with_logs(root: PathBuf, caps: Caps) -> SyncState {
         SyncState::new(
             BackoffConfig {
                 base_ms: 1_000,
@@ -456,6 +532,7 @@ mod tests {
                 max_restarts: 1,
                 ..ProbeConfig::default()
             },
+            PodLogs::new(root, caps),
         )
     }
 
@@ -621,6 +698,7 @@ mod tests {
                 max_restarts: 1,
                 ..ProbeConfig::default()
             },
+            PodLogs::new(log_root("liveness"), LOG_CAPS),
         );
         let mut r = Script {
             results: VecDeque::new(),
@@ -699,6 +777,7 @@ mod tests {
                 max_restarts: 100,
                 ..ProbeConfig::default()
             },
+            PodLogs::new(log_root("backoff"), LOG_CAPS),
         );
         let mut r = Script {
             results: VecDeque::new(),
@@ -825,6 +904,7 @@ mod tests {
             },
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("cfg"),
         };
         let mut rt = FakeRuntime::default();
         rt.start(&key(), &pod("a", Some(NODE)).spec.containers[0])
@@ -852,6 +932,140 @@ mod tests {
             rt.list().is_empty(),
             "fenced agent kept a container running"
         );
+    }
+
+    fn script() -> Script {
+        Script {
+            results: VecDeque::new(),
+            default: true,
+        }
+    }
+
+    fn dir_bytes(dir: &std::path::Path) -> u64 {
+        let mut total = 0;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    total += entry.metadata().unwrap().len();
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn container_output_lands_in_segments_and_stays_within_caps() {
+        let root = log_root("caps");
+        let caps = Caps {
+            segment_bytes: 64,
+            total_bytes: 128,
+        };
+        let mut st = state_with_logs(root.clone(), caps);
+        let mut p = pod("a", Some(NODE));
+        p.spec.containers[0].readiness = None;
+        let mut pods = vec![p];
+        let mut rt = FakeRuntime::default();
+        let mut r = script();
+        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        rt.emit(&key(), b"hello\n");
+        pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        assert_eq!(
+            st.logs.read(&key(), 0).unwrap(),
+            vec![(0, b"started img\nhello\n".to_vec())],
+            "output must be readable from the segment store"
+        );
+        // Sustained output far beyond the cap rotates oldest segments away
+        // instead of growing the Pod's log directory without bound.
+        for round in 0..10 {
+            rt.emit(&key(), &vec![b'x'; 1_000]);
+            pass(&mut pods, &mut rt, &mut st, &mut r, 200 + round * 100);
+            let total = dir_bytes(&root.join("a"));
+            assert!(total <= caps.total_bytes, "total {total} in round {round}");
+        }
+        let got = st.logs.read(&key(), 0).unwrap();
+        assert!(!got.is_empty());
+        for pair in got.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0 + 1, "offsets must stay gapless");
+        }
+    }
+
+    #[test]
+    fn deleted_pod_logs_are_reclaimed_and_recreate_starts_fresh() {
+        let root = log_root("delete");
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let mut rt = FakeRuntime::default();
+        let mut r = script();
+        for cycle in 0..3 {
+            let mut p = pod("a", Some(NODE));
+            p.spec.containers[0].readiness = None;
+            let mut pods = vec![p];
+            pass(&mut pods, &mut rt, &mut st, &mut r, cycle * 1_000);
+            rt.emit(&key(), format!("cycle {cycle}\n").as_bytes());
+            pass(&mut pods, &mut rt, &mut st, &mut r, cycle * 1_000 + 100);
+            assert!(root.join("a").is_dir(), "cycle {cycle}: logs captured");
+            assert_eq!(
+                st.logs.read(&key(), 0).unwrap(),
+                vec![(0, format!("started img\ncycle {cycle}\n").into_bytes())],
+                "cycle {cycle}: a recreated Pod must not inherit old records"
+            );
+            // The Pod is deleted: its container stops and, in the same pass,
+            // its log directory is removed. No orphan dirs accumulate.
+            let mut none: Vec<Pod> = Vec::new();
+            pass(&mut none, &mut rt, &mut st, &mut r, cycle * 1_000 + 200);
+            assert!(rt.list().is_empty());
+            assert!(!root.join("a").exists(), "cycle {cycle}: logs reclaimed");
+            assert_eq!(
+                std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0),
+                0,
+                "cycle {cycle}: no orphan log dirs"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_restart_resumes_segments_and_reclaims_orphans() {
+        let root = log_root("restart");
+        let mut rt = FakeRuntime::default();
+        let mut r = script();
+        let mut p = pod("a", Some(NODE));
+        p.spec.containers[0].readiness = None;
+        {
+            let mut st = state_with_logs(root.clone(), LOG_CAPS);
+            let mut pods = vec![p.clone()];
+            pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+            rt.emit(&key(), b"before restart\n");
+            pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+            assert_eq!(st.logs.read(&key(), 0).unwrap().len(), 1);
+        }
+        // Agent restart: fresh sync state and runtime over the same log
+        // root. The Pod is still assigned, so its segments resume: old
+        // records are neither duplicated nor resurrected as new ones, and
+        // new output continues the offset sequence.
+        let mut rt = FakeRuntime::default();
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let mut pods = vec![p];
+        pass(&mut pods, &mut rt, &mut st, &mut r, 200);
+        rt.emit(&key(), b"after restart\n");
+        pass(&mut pods, &mut rt, &mut st, &mut r, 300);
+        assert_eq!(
+            st.logs.read(&key(), 0).unwrap(),
+            vec![
+                (0, b"started img\nbefore restart\n".to_vec()),
+                (1, b"started img\nafter restart\n".to_vec()),
+            ]
+        );
+        // A Pod deleted while the agent was down leaves an orphan directory
+        // (no writer, no container): the first pass that lists Pods without
+        // it reclaims the directory.
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let mut rt = FakeRuntime::default();
+        let mut none: Vec<Pod> = Vec::new();
+        pass(&mut none, &mut rt, &mut st, &mut r, 400);
+        assert!(!root.join("a").exists(), "orphan log dir must be reclaimed");
     }
 
     /// A lease renewal that loses the resourceVersion race to a concurrent
@@ -974,6 +1188,7 @@ mod tests {
             },
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("cfg"),
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         rt.block_on(renew(&servers, &cfg)).unwrap();
@@ -1058,6 +1273,7 @@ mod tests {
             },
             tick: Duration::from_millis(200),
             lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("cfg"),
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
