@@ -655,6 +655,117 @@ mod tests {
         );
     }
 
+    #[test]
+    fn already_bound_pods_are_not_rebound() {
+        // owned_pods() are Running on n1; a pass over them must plan no Bind
+        // step (only the stale Deployment status counts may be written).
+        let steps = plan_pass(&state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10));
+        assert!(
+            !steps.iter().any(|s| matches!(s, Step::Bind { .. })),
+            "already-bound Pods must not be re-bound: {steps:?}"
+        );
+    }
+
+    /// fleetr#29 acceptance: a Pod modified between the controller's list and
+    /// its bind must not be clobbered. `run_pass` binds with the listed
+    /// resourceVersions, so this drives the same `Client::bind` call with a
+    /// stale Pod version after a concurrent update: the bind must conflict
+    /// (counted as a lost race, retried next pass), the concurrent change
+    /// must survive, and a retry at the fresh version must bind without
+    /// losing it. A whole-Pod rewrite bind would silently revert the image.
+    #[test]
+    fn a_bind_conflicts_instead_of_clobbering_a_concurrent_pod_update() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::{At, Server};
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut api = Api::new();
+        let created = api
+            .create(node("n1", 0), Audit::new("admin", None))
+            .unwrap();
+        let mut ready = created;
+        ready.status.ready = true;
+        api.update_status(ready, Audit::new("admin", None)).unwrap();
+        api.create(deployment(2), Audit::new("admin", None))
+            .unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+        let client = Client::new(addr, "node-1", client_tls).unwrap();
+
+        let mut tracker = LeaseTracker::default();
+        let mut own = BTreeSet::new();
+        // First pass creates the Deployment's two Pods.
+        rt.block_on(run_pass(&client, &mut tracker, &mut own, 1_000, 3_000))
+            .unwrap();
+        let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
+        let listed = pods.iter().find(|p| p.metadata.name == "web-0").unwrap();
+        let listed_rv = listed.metadata.resource_version;
+        let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
+
+        // Concurrent writer updates the Pod after the controller listed it.
+        let mut concurrent = listed.clone();
+        concurrent.spec.containers[0].image = "img2".into();
+        let concurrent = rt
+            .block_on(client.update(&concurrent, Some("concurrent")))
+            .unwrap();
+        assert_ne!(concurrent.metadata.resource_version, listed_rv);
+
+        // Binding at the listed (stale) version conflicts instead of
+        // overwriting the concurrent update.
+        let err = rt
+            .block_on(client.bind(
+                "web-0",
+                listed_rv,
+                "n1",
+                node.metadata.resource_version,
+                Some("controller"),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Api(_)),
+            "stale bind must be an Api conflict (lost race), got {err:?}"
+        );
+        let pod = rt.block_on(client.get::<Pod>("web-0", At::Latest)).unwrap();
+        assert_eq!(pod.spec.node_name, None, "conflicted bind must not land");
+        assert_eq!(
+            pod.spec.containers[0].image, "img2",
+            "concurrent update must not be clobbered"
+        );
+
+        // The next pass re-lists and retries at the fresh version: the bind
+        // lands and the concurrent change is still there.
+        let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
+        let bound = rt
+            .block_on(client.bind(
+                "web-0",
+                pod.metadata.resource_version,
+                "n1",
+                node.metadata.resource_version,
+                Some("controller"),
+            ))
+            .unwrap();
+        assert_eq!(bound.spec.node_name.as_deref(), Some("n1"));
+        assert_eq!(bound.spec.containers[0].image, "img2");
+    }
+
     /// End to end through the API: deleting a Deployment garbage-collects its
     /// Pods on the next pass, and deleting + recreating it under the same name
     /// (no pass in between) deletes the previous incarnation's Pods and
