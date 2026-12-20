@@ -34,16 +34,17 @@ fleetr pki init --dir pki --identity node-1 --identity node-2 --identity node-3 
 PEERS="--peer 1=127.0.0.1:7101 --peer 2=127.0.0.1:7102 --peer 3=127.0.0.1:7103"
 fleetr server --id 1 --data-dir n1 --creds pki --api-addr 127.0.0.1:7001 --peer-addr 127.0.0.1:7101 $PEERS
 # ... the same for ids 2 and 3, then:
-fleetr agent --node agent-a --creds pki --server 127.0.0.1:7001=node-1 --server 127.0.0.1:7002=node-2
+fleetr agent --runtime oci --node agent-a --creds pki --server 127.0.0.1:7001=node-1 --server 127.0.0.1:7002=node-2
 ```
 
 Servers replicate through Raft over mutual TLS and run the controllers and the scheduler
 only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0600,
 unencrypted: keep it on a trusted host only), so `fleetr pki issue --dir pki --identity
 agent-b --usage peer` can add or renew a certificate later without re-running `pki init`.
-The agent runs containers with
-`--runtime oci` (fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) or
-the in-memory `--runtime fake` (the default).
+The agent's `--runtime` is required (there is no default): `--runtime oci`
+(fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) runs real
+containers, while the in-memory `--runtime fake` is bookkeeping only and runs nothing,
+so it is for development and tests.
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
 
 Talk to the cluster with `fleetr ctl` (identity `admin` unless `--identity` says otherwise;
