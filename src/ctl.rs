@@ -8,8 +8,8 @@
 //! polls and stops on Ctrl-C or a closed stdout.
 //!
 //! shortcut: `logs` is not served over the network yet (the API has no log route; Pod
-//! logs live in the agent's segments). Add the route and wire it here with the Issue
-//! that first needs `ctl logs` against a real cluster.
+//! logs live in the agent's segments). Adding the route and wiring it here is
+//! fleetr#36.
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};

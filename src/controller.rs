@@ -11,9 +11,12 @@
 //! a leader change) gets a full TTL of grace. The leader's own writes do not count as
 //! renewals: it records their resourceVersions and skips them.
 //!
-//! shortcut: a lease is inferred from Node rewrites because fleetr-api has no Lease kind;
-//! replace it when one exists. A bind also moves the Node's resourceVersion: the bind
-//! transaction rewrites the Node unchanged at the same revision as the Pod, so
+//! shortcut: a lease is inferred from Node rewrites even though fleetr-api has a
+//! `Kind::Lease` (`Lease { metadata, spec.renew_time_ms }`, handled generically by
+//! `ctl`): nothing writes or reads Lease objects for liveness yet. Migrating renewal
+//! and expiry to Lease objects is fleetr#77. A bind also moves the Node's
+//! resourceVersion: the bind transaction rewrites the Node unchanged at the same
+//! revision as the Pod, so
 //! [`run_pass`] records that revision as its own write, or every bind would look like
 //! an agent lease renewal and extend a dead agent's lease.
 

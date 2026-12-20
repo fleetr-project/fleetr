@@ -8,7 +8,8 @@
 //!
 //! shortcut: images are plain rootfs directories prepared by the operator; unpacking an
 //! OCI layout (fleetr_runtime::oci writes them) and pulling images come with the
-//! registry client in Phase 2.
+//! registry client (fleetr-runtime#15); making the shipped examples start Pods is
+//! fleetr#23.
 
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
