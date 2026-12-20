@@ -2,6 +2,12 @@
 
 Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RUNNER.md), and the `fleetr` binary that links the crate repos.
 
+## Documentation
+
+- [docs/quickstart.md](docs/quickstart.md) — from a binary to a running Deployment with `fleetr dev --with-agent`.
+- [docs/ctl.md](docs/ctl.md) — `fleetr ctl` reference: connection settings, manifests, every subcommand.
+- [docs/troubleshooting.md](docs/troubleshooting.md) — symptom → cause → fix for the common failures (Pending Pods, NotReady nodes, cgroup/overlay/root requirements, `rootfs:` images).
+
 ## Install
 
 Tagged releases (`vX.Y.Z`, semantic versioning; see `CHANGELOG.md`) are
