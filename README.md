@@ -2,6 +2,27 @@
 
 Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RUNNER.md), and the `fleetr` binary that links the crate repos.
 
+## Install
+
+Tagged releases (`vX.Y.Z`, semantic versioning; see `CHANGELOG.md`) are
+published on this repo's GitHub Releases page as one tarball per
+platform — Linux (x86_64, aarch64) and macOS (arm64) — plus a
+`SHA256SUMS` checksums file. Download the tarball for your platform and
+`SHA256SUMS`, then verify and unpack:
+
+```bash
+sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
+tar -xzf fleetr-vX.Y.Z-<target>.tar.gz
+./fleetr --version             # reports the release version
+```
+
+To upgrade, download the newer tarball and replace the binary; there is
+no package-manager or crates.io distribution. `--runtime oci` (real
+containers) is Linux-only and needs root there; on macOS, `fleetr dev`,
+`fleetr ctl`, `fleetr server`, and `fleetr agent --runtime fake` run
+natively (see Platforms below). Building from source is the fallback
+for other platforms:
+
 ## Build
 
 ```bash
