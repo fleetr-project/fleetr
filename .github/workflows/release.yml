@@ -1,0 +1,154 @@
+name: Release
+
+# fleetr#34: tagged releases are published to GitHub Releases. Pushing a
+# vX.Y.Z tag builds the CI-verified platforms (Linux x86_64/aarch64,
+# macOS arm64), attaches one tarball per platform plus a SHA256SUMS
+# checksums file, and takes the release notes from CHANGELOG.md.
+# workflow_dispatch is a dry run: it builds and packages the same
+# artifacts but publishes nothing, so the pipeline can be exercised
+# before a tag exists.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Minimal token by default; only the jobs that touch the GitHub Release
+# get contents: write. The fleetr-* crate dependencies are public git
+# dependencies pinned by Cargo.lock, so no extra secret is needed.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: create GitHub Release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag must match the crate version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          tag="${GITHUB_REF_NAME}"
+          if [ "v${version}" != "${tag}" ]; then
+            echo "tag ${tag} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+      - name: Create the release with notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Notes are the CHANGELOG section for this version, plus the
+          # platform caveat the owner asked to state in every release.
+          awk -v ver="${VERSION}" '
+            $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "CHANGELOG.md has no section for ${VERSION}" >&2
+            exit 1
+          fi
+          cat >> release-notes.md <<'NOTES'
+
+          ## Platforms
+
+          Linux (x86_64, aarch64) and macOS (arm64) tarballs are attached,
+          with a `SHA256SUMS` file to verify them (`sha256sum -c SHA256SUMS`).
+          `--runtime oci` (real containers) is Linux-only and needs root
+          there; on macOS use `fleetr dev`, `fleetr ctl`, `fleetr server`,
+          or `fleetr agent --runtime fake`.
+          NOTES
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            echo "release ${GITHUB_REF_NAME} already exists; reusing it"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "fleetr ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          fi
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: prepare
+    # Dry runs (workflow_dispatch) have no prepare job; run anyway.
+    if: ${{ !cancelled() && (needs.prepare.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup is preinstalled on the runner image and reads
+      # rust-toolchain.toml (pinned channel) on first use.
+      - name: Show toolchain and check the runner architecture
+        run: |
+          rustc --version && cargo --version
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "${host}" != "${{ matrix.target }}" ]; then
+            echo "runner host ${host} is not ${{ matrix.target }}" >&2
+            exit 1
+          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-${{ matrix.target }}-
+      - name: Build the release binary from Cargo.lock as-is
+        run: cargo build --release --locked
+      - name: Package the tarball
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${{ github.event_name }}" = "push" ] && [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+          bash scripts/package-release.sh "${version}" "${{ matrix.target }}" \
+            target/release/fleetr dist
+          ls -l dist
+      - name: Upload the tarball to the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz --clobber
+
+  checksums:
+    name: attach SHA256SUMS
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Generate SHA256SUMS over the release tarballs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          gh release download "${GITHUB_REF_NAME}" --pattern '*.tar.gz' --dir dist
+          cd dist
+          sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS --clobber
