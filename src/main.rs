@@ -482,7 +482,7 @@ async fn main() {
             );
             match cluster.agent_node() {
                 Some(node) => eprintln!(
-                    "  agent {node} running in-process (fake runtime); apply a Deployment                      and its Pods reach Running"
+                    "  agent {node} running in-process (fake runtime); apply a Deployment and its Pods reach Running"
                 ),
                 None => eprintln!(
                     "  fleetr agent --runtime fake --node {} --creds {} --log-dir {}/logs{servers}",
