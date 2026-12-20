@@ -443,9 +443,46 @@ async fn stop_signal(
 pub async fn run<R: ContainerRuntime>(
     cfg: AgentConfig,
     tls: Arc<ClientConfig>,
-    mut rt: R,
+    rt: R,
     now_ms: impl Fn() -> u64,
 ) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut sigint, mut sigterm) = match (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
+            (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
+            // Without handlers SIGTERM keeps its default disposition and
+            // orphans containers; refuse to run that way.
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("fleetr agent: cannot install signal handlers: {e}");
+                return;
+            }
+        };
+        run_until(cfg, tls, rt, now_ms, stop_signal(&mut sigint, &mut sigterm)).await;
+    }
+    #[cfg(not(unix))]
+    run_until(cfg, tls, rt, now_ms, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+}
+
+/// Run the agent until `stop` resolves, then shut down gracefully (see
+/// [`shutdown`]) and return. This is [`run`] without the process signal
+/// handlers, for an agent embedded in another process (`fleetr dev
+/// --with-agent`), whose owner decides when to stop it; a signal handler
+/// installed here would also fire for the owner's own shutdown.
+pub async fn run_until<R: ContainerRuntime>(
+    cfg: AgentConfig,
+    tls: Arc<ClientConfig>,
+    mut rt: R,
+    now_ms: impl Fn() -> u64,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(stop);
     let clients: Vec<Client> = cfg
         .servers
         .iter()
@@ -466,37 +503,10 @@ pub async fn run<R: ContainerRuntime>(
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
-    #[cfg(unix)]
-    let (mut sigint, mut sigterm) = {
-        use tokio::signal::unix::{signal, SignalKind};
-        match (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-        ) {
-            (Ok(sigint), Ok(sigterm)) => (sigint, sigterm),
-            // Without handlers SIGTERM keeps its default disposition and
-            // orphans containers; refuse to run that way.
-            (Err(e), _) | (_, Err(e)) => {
-                eprintln!("fleetr agent: cannot install signal handlers: {e}");
-                return;
-            }
-        }
-    };
     loop {
-        #[cfg(unix)]
         tokio::select! {
             _ = every.tick() => {}
-            _ = stop_signal(&mut sigint, &mut sigterm) => {
-                eprintln!("fleetr agent: stop signal; stopping containers");
-                let stopped = shutdown(&mut rt, &mut state);
-                eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
-                return;
-            }
-        }
-        #[cfg(not(unix))]
-        tokio::select! {
-            _ = every.tick() => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut stop => {
                 eprintln!("fleetr agent: stop signal; stopping containers");
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");

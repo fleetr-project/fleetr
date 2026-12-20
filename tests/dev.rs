@@ -59,6 +59,7 @@ async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStat
         faults,
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
+        agent_node: None,
     })
     .await
     .unwrap();
@@ -154,6 +155,7 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         faults: false,
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
+        agent_node: None,
     })
     .await
     .unwrap();
@@ -220,5 +222,102 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         "no self-declared or default actor on the live path: {out}"
     );
     drop(cluster);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_with_agent_runs_pods_without_a_second_process() {
+    let dir = std::env::temp_dir().join(format!("fleetr-dev-it-agent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // A custom agent name also pins the identity minting: no leaf for it
+    // exists before start.
+    let cluster: Dev = dev::start(DevConfig {
+        dir: dir.clone(),
+        port: 0,
+        seed: 0,
+        faults: false,
+        tick: Duration::from_millis(20),
+        retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
+        agent_node: Some("agent-b".to_string()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(cluster.agent_node(), Some("agent-b"));
+    eventually("a leader", Duration::from_secs(30), || async {
+        cluster.leader()
+    })
+    .await;
+
+    let ca = creds::read_ca(&dir).unwrap();
+    let admin = creds::read_leaf(&dir, ADMIN).unwrap();
+    let tls = fleetr::server::Tls::new(&ca, &admin).unwrap().client;
+    let clients: Vec<Client> = cluster
+        .api_addrs()
+        .iter()
+        .map(|(id, addr)| Client::new(*addr, &node_identity(*id), tls.clone()).unwrap())
+        .collect();
+
+    eventually("deployment create", Duration::from_secs(30), || async {
+        match clients[0]
+            .create(&deployment(), Some("dev agent test"))
+            .await
+        {
+            Ok(_) => Some(()),
+            Err(ClientError::Api(fleetr_api::api::Error::AlreadyExists)) => Some(()),
+            Err(_) => None,
+        }
+    })
+    .await;
+    // Without the in-process agent these Pods would stay Pending forever:
+    // bound to agent-b, Running and ready is the whole point of the flag.
+    let ready = |n: usize| {
+        let clients = clients.clone();
+        async move {
+            for c in &clients {
+                if let Ok((pods, _)) = c.list::<Pod>(At::Latest).await {
+                    if pods.len() == n
+                        && pods.iter().all(|p| {
+                            p.spec.node_name.as_deref() == Some("agent-b")
+                                && p.status.phase == PodPhase::Running
+                                && p.status.ready
+                        })
+                    {
+                        return Some(pods);
+                    }
+                }
+            }
+            None
+        }
+    };
+    eventually(
+        "2 pods Running/ready on agent-b",
+        Duration::from_secs(30),
+        || ready(2),
+    )
+    .await;
+
+    // Scale works through the same agent.
+    eventually("scale to 3", Duration::from_secs(30), || async {
+        let mut dep = clients[0].get::<Deployment>("web", At::Latest).await.ok()?;
+        dep.spec.replicas = 3;
+        clients[0]
+            .update(&dep, Some("scale"))
+            .await
+            .ok()
+            .map(|_| ())
+    })
+    .await;
+    eventually(
+        "3 pods Running/ready on agent-b",
+        Duration::from_secs(30),
+        || ready(3),
+    )
+    .await;
+
+    // Graceful shutdown stops the agent task instead of leaving it running
+    // against the stopped servers.
+    tokio::time::timeout(Duration::from_secs(15), cluster.shutdown())
+        .await
+        .expect("dev shutdown hung");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -137,6 +137,14 @@ struct DevArgs {
     /// --retention-revisions`).
     #[arg(long, default_value_t = server::DEFAULT_RETENTION_REVISIONS)]
     retention_revisions: u64,
+    /// Also run an in-process agent with the fake runtime, so an applied
+    /// Deployment reaches Running with no separate `fleetr agent` process.
+    /// The fake runtime runs nothing; it is bookkeeping only.
+    #[arg(long)]
+    with_agent: bool,
+    /// Node name (and certificate identity) of the `--with-agent` agent.
+    #[arg(long, default_value = dev::AGENT, requires = "with_agent")]
+    agent_node: String,
 }
 
 #[derive(Args)]
@@ -451,6 +459,7 @@ async fn main() {
                 faults: a.faults,
                 tick: Duration::from_millis(50),
                 retention_revisions: a.retention_revisions,
+                agent_node: a.with_agent.then_some(a.agent_node.clone()),
             };
             let cluster = dev::start(cfg)
                 .await
@@ -471,15 +480,20 @@ async fn main() {
                 cluster.dir.display(),
                 dev::ADMIN
             );
-            eprintln!(
-                "  fleetr agent --runtime fake --node {} --creds {} --log-dir {}/logs{servers}",
-                dev::AGENT,
-                cluster.dir.display(),
-                cluster.dir.display()
-            );
+            match cluster.agent_node() {
+                Some(node) => eprintln!(
+                    "  agent {node} running in-process (fake runtime); apply a Deployment                      and its Pods reach Running"
+                ),
+                None => eprintln!(
+                    "  fleetr agent --runtime fake --node {} --creds {} --log-dir {}/logs{servers}",
+                    dev::AGENT,
+                    cluster.dir.display(),
+                    cluster.dir.display()
+                ),
+            }
             eprintln!("Ctrl-C stops the cluster; --dir keeps its data.");
             let _ = tokio::signal::ctrl_c().await;
-            drop(cluster);
+            cluster.shutdown().await;
         }
     }
 }
@@ -500,6 +514,28 @@ mod tests {
             panic!("not dev")
         };
         assert_eq!((a.seed, a.faults, a.port), (9, true, 0));
+        assert!(!a.with_agent);
+        assert_eq!(a.agent_node, dev::AGENT);
+    }
+
+    #[test]
+    fn dev_with_agent_flags_parse() {
+        let cli = Cli::try_parse_from(["fleetr", "dev", "--with-agent"])
+            .unwrap_or_else(|e| panic!("dev --with-agent did not parse: {e}"));
+        let Command::Dev(a) = cli.command else {
+            panic!("not dev")
+        };
+        assert!(a.with_agent);
+        assert_eq!(a.agent_node, dev::AGENT);
+        let cli = Cli::try_parse_from(["fleetr", "dev", "--with-agent", "--agent-node", "agent-b"])
+            .unwrap_or_else(|e| panic!("dev --agent-node did not parse: {e}"));
+        let Command::Dev(a) = cli.command else {
+            panic!("not dev")
+        };
+        assert_eq!(a.agent_node, "agent-b");
+        // A node name without the agent it names is a usage error, not a
+        // silently ignored flag.
+        assert!(Cli::try_parse_from(["fleetr", "dev", "--agent-node", "agent-b"]).is_err());
     }
 
     #[test]
