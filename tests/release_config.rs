@@ -64,11 +64,9 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
     for target in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "armv7-unknown-linux-gnueabihf",
-        "riscv64gc-unknown-linux-gnu",
-        "powerpc64le-unknown-linux-gnu",
+        "riscv64gc-unknown-linux-musl",
+        "powerpc64le-unknown-linux-musl",
         "s390x-unknown-linux-gnu",
-        "i686-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
         "aarch64-unknown-linux-musl",
     ] {
@@ -93,13 +91,13 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
         "release must cross-compile with cargo-zigbuild"
     );
     assert!(
-        release.contains("gnu.2.17") || release.contains("gnueabihf.2.17"),
+        release.contains("gnu.2.17"),
         "gnu targets must pin a glibc floor"
     );
     // A missing tarball must fail the checksums job, not publish a
     // partial set: the expected count is guarded explicitly.
     assert!(
-        release.contains("expected 9 tarballs"),
+        release.contains("expected 7 tarballs"),
         "checksums job must guard the tarball count"
     );
     // A tag that disagrees with Cargo.toml must fail, not publish.

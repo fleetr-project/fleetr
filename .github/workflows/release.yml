@@ -61,9 +61,9 @@ jobs:
 
           ## Platforms
 
-          Linux tarballs are attached for x86_64, aarch64, armv7,
-          riscv64gc, powerpc64le, s390x and i686 (glibc 2.17 floor),
-          plus static musl builds for x86_64 and aarch64, with a
+          Linux tarballs are attached for x86_64, aarch64 and s390x
+          (glibc 2.17 floor), plus static musl builds for x86_64,
+          aarch64, riscv64gc and powerpc64le, with a
           `SHA256SUMS` file to verify the one you downloaded:
           `grep 'fleetr-<tag>-<target>.tar.gz' SHA256SUMS | sha256sum -c -`.
           `--runtime oci` (real containers) needs root on Linux.
@@ -110,21 +110,20 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             zigbuild: aarch64-unknown-linux-gnu.2.17
             file: "ARM aarch64"
-          - target: armv7-unknown-linux-gnueabihf
-            zigbuild: armv7-unknown-linux-gnueabihf.2.17
-            file: "ARM, EABI5"
-          - target: riscv64gc-unknown-linux-gnu
-            zigbuild: riscv64gc-unknown-linux-gnu.2.17
+          # riscv64/powerpc64le ship musl only: zig has no glibc
+          # sysroot for them (aws-lc-sys fails on missing stdlib.h,
+          # dry run 50819953162), and static musl is more portable
+          # anyway. armv7/i686 are out: kcl-runner does not compile
+          # on 32-bit targets (transmute size error, same dry run).
+          - target: riscv64gc-unknown-linux-musl
+            zigbuild: riscv64gc-unknown-linux-musl
             file: "RISC-V"
-          - target: powerpc64le-unknown-linux-gnu
-            zigbuild: powerpc64le-unknown-linux-gnu.2.17
+          - target: powerpc64le-unknown-linux-musl
+            zigbuild: powerpc64le-unknown-linux-musl
             file: "64-bit PowerPC"
           - target: s390x-unknown-linux-gnu
             zigbuild: s390x-unknown-linux-gnu.2.17
             file: "IBM S/390"
-          - target: i686-unknown-linux-gnu
-            zigbuild: i686-unknown-linux-gnu.2.17
-            file: "Intel 80386"
           - target: x86_64-unknown-linux-musl
             zigbuild: x86_64-unknown-linux-musl
             file: "x86-64"
@@ -234,8 +233,8 @@ jobs:
           # Every matrix target must be present; a silently missing
           # tarball fails here instead of publishing a partial set.
           count="$(ls ./*.tar.gz | wc -l)"
-          if [ "${count}" -ne 9 ]; then
-            echo "expected 9 tarballs, found ${count}:" >&2
+          if [ "${count}" -ne 7 ]; then
+            echo "expected 7 tarballs, found ${count}:" >&2
             ls -l >&2
             exit 1
           fi
