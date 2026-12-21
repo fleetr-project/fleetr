@@ -181,12 +181,23 @@ not evicted.
 
 ```
 fleetr ctl describe <KIND> <NAME> [--events <N> | --all-events]
-                    [--exclude-reason <REASON>...]
+                    [--exclude-reason <REASON>...] [-w | --watch]
 ```
 
 Shows the last 20 events by default. `--exclude-reason` (repeatable) hides
 events whose reason matches exactly, e.g. `--exclude-reason lease` to hide
 agent lease renewals.
+
+`-w`/`--watch` prints the object and its history as above, then re-prints
+the whole describe on every change to the object, each re-print headed by
+`--- rev <REV> ---` (the revision that caused it), until interrupted
+(Ctrl-C) — the command to stare at while a Pod is crash-looping or a
+Deployment is rolling. `--events`/`--all-events`/`--exclude-reason` apply
+to every re-print. If the object is deleted while watching, the deletion
+is printed (the history form) and the command ends; a same-name recreation
+is a new object and is not watched. `-o json` with `-w` prints one JSON
+object per print (the one-shot fields plus `"type":"describe"` and
+`"rev":<REV>`), like `get -w -o json`.
 
 ### `logs` — show a Pod's container output
 
