@@ -16,8 +16,9 @@
 //! handshake instead of returning the wrong Pod's logs.
 //!
 //! shortcut: whole-log fetch only, capped at [`MAX_LOG_BYTES`] keeping the
-//! tail. Add tail/limit and `logs -f` streaming with the fleetr-logs platform
-//! when a caller needs them.
+//! tail; `ctl logs -f` polls this snapshot from fleetr-ctl. Add tail/limit
+//! and a true streaming route with the fleetr-logs platform when the polling
+//! cost (re-fetching the capped snapshot) starts to matter.
 
 use crate::agent::LOG_CAPS;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
