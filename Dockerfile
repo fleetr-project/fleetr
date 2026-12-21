@@ -69,7 +69,12 @@ LABEL org.opencontainers.image.title="fleetr" \
       org.opencontainers.image.source="https://github.com/fleetr-project/fleetr"
 COPY --from=builder /fleetr /usr/local/bin/fleetr
 COPY --from=builder --chown=65534:65534 /image-data /data
-COPY --from=builder /image-tmp /tmp
+# --chmod on the COPY itself: COPY of a directory copies its
+# *contents*, so the builder-stage chmod on /image-tmp never lands
+# on the destination, and /tmp would be root-owned 0755 -- UID
+# 65534 could not create anything in it (fleetr dev failed with
+# Permission denied in the first Image CI run).
+COPY --from=builder --chmod=1777 /image-tmp /tmp
 # nobody:nogroup, numeric because scratch has no /etc/passwd. The OCI
 # runtime agent needs root (namespaces/cgroups): run that one with
 # --user 0. server/ctl/dev do not.
