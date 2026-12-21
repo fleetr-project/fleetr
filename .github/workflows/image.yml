@@ -1,0 +1,110 @@
+name: Image
+
+# fleetr#102: the FROM scratch container image, published to GHCR as
+# ghcr.io/fleetr-project/fleetr for linux/amd64 and linux/arm64.
+# Pushing a vX.Y.Z tag publishes :X.Y.Z and :latest (the same tag that
+# publishes the GitHub Release tarballs in release.yml). Tags only --
+# no moving :edge from main, so every published image is a release.
+# workflow_dispatch and pull requests are dry runs: both architectures
+# are built and the amd64 image is smoke-tested, but nothing is pushed.
+#
+# The repo is private and the package is public: after the first push
+# a human must set the package visibility to public once (the package
+# settings on GitHub); the org.opencontainers.image.source label in
+# the Dockerfile links the package to this repo.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/image.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - src/**
+
+# Minimal token by default; only the image job gets packages: write,
+# and it pushes only on a tag push.
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    name: build, smoke-test, and (on tags) push the scratch image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve the version and guard the tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+          echo "image version: ${version}"
+      # The runner's Docker ships buildx; no extra action (and no
+      # unpinned action) is needed. The builder stage cross-compiles
+      # from the build platform, so no QEMU emulation is needed either.
+      - name: Set up buildx
+        run: docker buildx create --use --name fleetr-image
+      - name: Build the amd64 image and load it for the smoke test
+        run: |
+          docker buildx build --platform linux/amd64 --load \
+            -t fleetr:smoke .
+      - name: Smoke test --version in the scratch image
+        run: |
+          out="$(docker run --rm fleetr:smoke --version)"
+          echo "${out}"
+          if [ "${out}" != "fleetr ${VERSION}" ]; then
+            echo "expected 'fleetr ${VERSION}'" >&2
+            exit 1
+          fi
+      - name: Smoke test dev + ctl get node in the scratch image
+        run: |
+          docker run -d --name fleetr-smoke fleetr:smoke \
+            dev --with-agent --dir /tmp/dev --port 7001
+          trap 'docker logs fleetr-smoke; docker rm -f fleetr-smoke' EXIT
+          deadline=$((SECONDS + 60))
+          while :; do
+            if out="$(docker exec fleetr-smoke /usr/local/bin/fleetr ctl \
+                  --creds /tmp/dev \
+                  --server 127.0.0.1:7001=node-1 \
+                  --server 127.0.0.1:7002=node-2 \
+                  --server 127.0.0.1:7003=node-3 \
+                  get node 2>&1)" && printf '%s\n' "${out}" | grep -q agent-a; then
+              printf '%s\n' "${out}"
+              break
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "ctl get node never showed agent-a; last output: ${out}" >&2
+              exit 1
+            fi
+            sleep 0.5
+          done
+      # Build (but do not load or push) the arm64 image on every run,
+      # so a broken arm64 cross-build fails here, not at release time.
+      - name: Build the arm64 image
+        run: docker buildx build --platform linux/arm64 .
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+      - name: Push the multi-arch image to GHCR
+        if: github.event_name == 'push'
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            -t "ghcr.io/fleetr-project/fleetr:${VERSION}" \
+            -t "ghcr.io/fleetr-project/fleetr:latest" .
