@@ -9,6 +9,11 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Release tarballs for Linux x86_64, aarch64, armv7, riscv64gc,
+  powerpc64le, s390x and i686 (glibc 2.17 floor), plus static musl
+  builds for x86_64 and aarch64, all cross-compiled on
+  `ubuntu-latest`. No macOS or Windows binaries.
+
 - Container image: `ghcr.io/fleetr-project/fleetr` for linux/amd64
   and linux/arm64, built `FROM scratch` around one static binary and
   published on release tags (`:X.Y.Z` and `:latest`) alongside the
