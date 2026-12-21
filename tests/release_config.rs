@@ -63,9 +63,10 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
     // aarch64 native builds were dropped with the ubuntu-latest-only
     // rule (RULES.md rule 12); Linux architectures return via
     // cross-compilation in fleetr#108, which extends this list.
-    for target in ["x86_64-unknown-linux-gnu"] {
-        assert!(release.contains(target), "release matrix missing {target}");
-    }
+    assert!(
+        release.contains("x86_64-unknown-linux-gnu"),
+        "release matrix missing x86_64-unknown-linux-gnu"
+    );
     // A tag that disagrees with Cargo.toml must fail, not publish.
     assert!(
         release.contains("does not match Cargo.toml version"),
