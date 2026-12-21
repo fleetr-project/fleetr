@@ -86,6 +86,9 @@ fn image_workflow_builds_both_arches_and_pushes_only_on_tags() {
         .expect("workflow must smoke-test --version");
     assert!(image.contains("dev --with-agent"));
     assert!(image.contains("get node"));
+    // The smoke loop fails fast when the container exits instead
+    // of polling ctl until the deadline.
+    assert!(image.contains("State.Running"));
     let push = image
         .find("--push")
         .expect("workflow must push the multi-arch image");
