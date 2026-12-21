@@ -12,9 +12,9 @@ Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RU
 
 Tagged releases (`vX.Y.Z`, semantic versioning; see `CHANGELOG.md`) are
 published on this repo's GitHub Releases page as one tarball per
-Linux architecture — x86_64, aarch64, armv7, riscv64gc, powerpc64le,
-s390x and i686 (glibc 2.17 or newer), plus static musl builds for
-x86_64 and aarch64 — plus a `SHA256SUMS` checksums file. Download the
+Linux architecture — x86_64, aarch64 and s390x (glibc 2.17 or
+newer), plus static musl builds for x86_64, aarch64, riscv64gc and
+powerpc64le — plus a `SHA256SUMS` checksums file. Download the
 tarball for your architecture and
 `SHA256SUMS`, then verify and unpack:
 
