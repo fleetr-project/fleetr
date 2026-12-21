@@ -207,6 +207,9 @@ jobs:
   checksums:
     name: attach SHA256SUMS and publish
     needs: build
+    # Explicit condition: on dry runs prepare is skipped, and without
+    # this the skip propagates through build into this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
