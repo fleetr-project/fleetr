@@ -22,6 +22,6 @@ First public release.
 - Real containers run through the built-in OCI runtime
   (`fleetr agent --runtime oci`, Linux only, needs root); the fake
   runtime is bookkeeping only and runs nothing.
-- Release tarballs for Linux (x86_64, aarch64) with
+- Release tarballs for Linux (x86_64) with
   a `SHA256SUMS` checksums file; no crates.io or package-manager
   publishing.
