@@ -235,5 +235,7 @@ fleetr ctl audit [--from-rev <REV>] [--exclude-reason <REASON>...] [--follow]
 
 Lists writes with revision, object, actor (the writer's certificate
 identity), and reason. `--from-rev` shows only writes after that revision.
-`--follow` keeps printing new events until interrupted. Lease renewals are
+`--follow` keeps printing new events until interrupted, in the same column
+widths as the initial table (a longer object or actor arriving later widens
+its column from that row on). Lease renewals are
 writes too; `--exclude-reason lease` hides them.
