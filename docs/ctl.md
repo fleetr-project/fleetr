@@ -191,7 +191,7 @@ agent lease renewals.
 ### `logs` — show a Pod's container output
 
 ```
-fleetr ctl logs <POD>
+fleetr ctl logs <POD> [-f | --follow]
 ```
 
 Prints the Pod's whole captured container output (all containers, in
@@ -202,7 +202,19 @@ them on its `--log-addr` listener, registered in the Node's
 `status.logAddress`. Errors are distinct: an unknown or deleted Pod is
 not-found; an unscheduled Pod, a Node whose agent registered no log address,
 an unreachable agent, and logs already reclaimed each say so. There is no
-`--tail`/`-f` yet.
+`--tail` yet.
+
+`-f`/`--follow` prints the existing output once, then keeps printing new
+output as the container writes it, until interrupted (Ctrl-C). It polls the
+same bounded snapshot the one-shot form fetches and prints only what extends
+what was already shown, so nothing is repeated in the common case, including
+when the snapshot cap slides forward. If the output stops extending what was
+shown (container restart, rotation), a `[fleetr: ...]` line says so and the
+current output is shown again, which may repeat lines. If the Pod is deleted,
+its logs are reclaimed, or the agent becomes unreachable while following, a
+`[fleetr: ...]` line says which and the command ends. `-o json` with `-f`
+prints one JSON object per line (`{"type":"log","pod":...,"line":...}`, plus
+`resync`/`ended` marker objects), like `get -w -o json`.
 
 ### `audit` — show who changed what and why
 

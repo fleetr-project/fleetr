@@ -2,7 +2,7 @@
 //!
 //! The ctl library is synchronous and the API client async, so every call blocks on a
 //! tokio [`Handle`]; call [`dispatch`] from a thread that is not a runtime worker (for
-//! example inside `spawn_blocking`). Streaming commands (`get -w`, `audit --follow`)
+//! example inside `spawn_blocking`). Streaming commands (`get -w`, `audit --follow`, `logs -f`)
 //! go through [`fleetr_ctl::stream`]: each chunk is written and flushed as it arrives,
 //! a closed stdout (`| head`) ends the stream cleanly, and [`wait_idle`] paces the
 //! polls and stops on Ctrl-C or a closed stdout.
