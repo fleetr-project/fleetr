@@ -54,10 +54,10 @@ Platforms: only real containers are Linux-only. The OCI runtime
 `fleetr agent --runtime oci` there exits immediately with an error saying so;
 run the oci agent on a Linux host (it also needs root there). On macOS,
 `fleetr dev`, `fleetr ctl`, `fleetr server`, and `fleetr agent --runtime
-fake` build and run natively, with no Docker: CI's `macos-latest` job runs
-`cargo build`, `bash scripts/check.sh`, and `scripts/native-smoke.sh`
-(`fleetr dev --with-agent`, `fleetr ctl get node`, and the `--runtime oci`
-refusal) on every PR (fleetr#87). Other non-Linux platforms are untested.
+fake` build and run natively, with no Docker (verified by
+`scripts/native-smoke.sh`: `fleetr dev --with-agent`, `fleetr ctl get node`,
+and the `--runtime oci` refusal; CI runs on `ubuntu-latest` only, so macOS
+is not gated per-PR). Other non-Linux platforms are untested.
 
 ## Developing against local crate checkouts
 
