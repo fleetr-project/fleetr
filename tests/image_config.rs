@@ -34,6 +34,19 @@ fn dockerfile_is_scratch_around_a_static_musl_binary() {
     // Runs as a numeric non-root UID (scratch has no /etc/passwd);
     // the OCI agent opts into root explicitly with --user 0.
     assert!(dockerfile.contains("USER 65534:65534"));
+    // /tmp must be writable scratch space for that UID. COPY of a
+    // directory copies its contents, so a builder-stage chmod on
+    // the source directory does not reach the destination; the
+    // mode has to be set on the COPY itself (1777 = sticky
+    // world-writable, the usual /tmp mode). Without it the image
+    // built fine but `dev` died with Permission denied.
+    assert!(
+        dockerfile.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("COPY") && l.contains("--chmod=1777") && l.ends_with("/tmp")
+        }),
+        "Dockerfile must COPY /tmp with --chmod=1777:\n{dockerfile}"
+    );
     assert!(dockerfile.contains("ENTRYPOINT [\"/usr/local/bin/fleetr\"]"));
     // The source label is what links the GHCR package to this repo.
     assert!(dockerfile
