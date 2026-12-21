@@ -59,13 +59,48 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
         release.contains("workflow_dispatch:"),
         "release needs a dry-run trigger"
     );
-    // The platforms currently shipped: Linux x86_64 only. macOS and
-    // aarch64 native builds were dropped with the ubuntu-latest-only
-    // rule (RULES.md rule 12); Linux architectures return via
-    // cross-compilation in fleetr#108, which extends this list.
+    // The platforms shipped (fleetr#108): Linux architectures
+    // cross-compiled on ubuntu-latest. No macOS/Windows targets.
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "armv7-unknown-linux-gnueabihf",
+        "riscv64gc-unknown-linux-gnu",
+        "powerpc64le-unknown-linux-gnu",
+        "s390x-unknown-linux-gnu",
+        "i686-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ] {
+        assert!(release.contains(target), "release matrix missing {target}");
+    }
+    for banned in ["apple-darwin", "windows", "macos-", "ubuntu-24.04-arm"] {
+        assert!(
+            !release.contains(banned),
+            "release workflow must not use {banned} (RULES.md rule 12)"
+        );
+    }
+    // Every job runs on ubuntu-latest; cross-compilation via
+    // cargo-zigbuild with a stated glibc floor for gnu targets.
+    for line in release.lines().filter(|l| l.contains("runs-on:")) {
+        assert!(
+            line.contains("ubuntu-latest"),
+            "release job not on ubuntu-latest: {line}"
+        );
+    }
     assert!(
-        release.contains("x86_64-unknown-linux-gnu"),
-        "release matrix missing x86_64-unknown-linux-gnu"
+        release.contains("cargo zigbuild"),
+        "release must cross-compile with cargo-zigbuild"
+    );
+    assert!(
+        release.contains("gnu.2.17") || release.contains("gnueabihf.2.17"),
+        "gnu targets must pin a glibc floor"
+    );
+    // A missing tarball must fail the checksums job, not publish a
+    // partial set: the expected count is guarded explicitly.
+    assert!(
+        release.contains("expected 9 tarballs"),
+        "checksums job must guard the tarball count"
     );
     // A tag that disagrees with Cargo.toml must fail, not publish.
     assert!(
@@ -144,4 +179,54 @@ fn readme_documents_install_and_oci_platform_limit() {
         !readme.contains("sha256sum -c SHA256SUMS"),
         "install docs must not check SHA256SUMS entries for absent tarballs"
     );
+}
+
+#[test]
+fn package_script_version_check_can_be_skipped_for_cross_binaries() {
+    // A cross-compiled binary cannot run on the build host, so
+    // package-release.sh must package it only when the workflow
+    // explicitly skips the --version check (fleetr#108); without the
+    // skip, a binary that does not report the version is refused.
+    let dir = std::env::temp_dir().join(format!("fleetr-package-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("fleetr");
+    std::fs::write(&fake, "#!/bin/sh\necho not-fleetr\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = format!("{}/scripts/package-release.sh", env!("CARGO_MANIFEST_DIR"));
+    let version = env!("CARGO_PKG_VERSION");
+    let out = dir.join("dist");
+    let refused = std::process::Command::new("bash")
+        .arg(&script)
+        .args([version, "aarch64-unknown-linux-gnu"])
+        .arg(&fake)
+        .arg(&out)
+        .output()
+        .expect("run package-release.sh without skip");
+    assert!(
+        !refused.status.success(),
+        "package script must refuse a binary reporting the wrong version"
+    );
+    let packaged = std::process::Command::new("bash")
+        .arg(&script)
+        .args([version, "aarch64-unknown-linux-gnu"])
+        .arg(&fake)
+        .arg(&out)
+        .env("FLEETR_PACKAGE_SKIP_VERSION_CHECK", "1")
+        .output()
+        .expect("run package-release.sh with skip");
+    assert!(
+        packaged.status.success(),
+        "package script with skip failed: {}",
+        String::from_utf8_lossy(&packaged.stderr)
+    );
+    let archive = out.join(format!(
+        "fleetr-v{version}-aarch64-unknown-linux-gnu.tar.gz"
+    ));
+    assert!(archive.exists(), "tarball not created: {archive:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

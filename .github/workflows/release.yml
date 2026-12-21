@@ -1,9 +1,10 @@
 name: Release
 
 # fleetr#34: tagged releases are published to GitHub Releases. Pushing a
-# vX.Y.Z tag builds the CI-verified platforms (Linux x86_64/aarch64,
-# macOS arm64), attaches one tarball per platform plus a SHA256SUMS
-# checksums file, and takes the release notes from CHANGELOG.md.
+# vX.Y.Z tag builds the Linux architecture tarballs (fleetr#108: every
+# target cross-compiled on ubuntu-latest, RULES.md rule 12), attaches
+# one tarball per target plus a SHA256SUMS checksums file, and takes
+# the release notes from CHANGELOG.md.
 # workflow_dispatch is a dry run: it builds and packages the same
 # artifacts but publishes nothing, so the pipeline can be exercised
 # before a tag exists.
@@ -60,13 +61,12 @@ jobs:
 
           ## Platforms
 
-          Linux (x86_64, aarch64) and macOS (arm64) tarballs are attached,
-          with a `SHA256SUMS` file to verify the one you downloaded:
-          `grep 'fleetr-<tag>-<target>.tar.gz' SHA256SUMS | sha256sum -c -`
-          (macOS: `... | shasum -a 256 -c -`).
-          `--runtime oci` (real containers) is Linux-only and needs root
-          there; on macOS use `fleetr dev`, `fleetr ctl`, `fleetr server`,
-          or `fleetr agent --runtime fake`.
+          Linux tarballs are attached for x86_64, aarch64, armv7,
+          riscv64gc, powerpc64le, s390x and i686 (glibc 2.17 floor),
+          plus static musl builds for x86_64 and aarch64, with a
+          `SHA256SUMS` file to verify the one you downloaded:
+          `grep 'fleetr-<tag>-<target>.tar.gz' SHA256SUMS | sha256sum -c -`.
+          `--runtime oci` (real containers) needs root on Linux.
           NOTES
           # Draft until every tarball and SHA256SUMS are attached (the
           # checksums job publishes): a failed build must not leave a
@@ -88,28 +88,65 @@ jobs:
     needs: prepare
     # Dry runs (workflow_dispatch) have no prepare job; run anyway.
     if: ${{ !cancelled() && (needs.prepare.result == 'success' || github.event_name == 'workflow_dispatch') }}
-    runs-on: ${{ matrix.os }}
+    # RULES.md rule 12: ubuntu-latest only. Every target below is
+    # cross-compiled with cargo-zigbuild (zig cc), the same pinned
+    # setup the scratch image uses (Dockerfile, fleetr#102); gnu
+    # targets pin a glibc 2.17 floor so the binaries run on old
+    # distros, musl targets are static.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: write
     strategy:
+      # A failed target must fail the release loudly (the checksums
+      # job needs every build), but let the other targets finish so
+      # one run shows every broken architecture.
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
+            zigbuild: x86_64-unknown-linux-gnu.2.17
+            file: "x86-64"
+          - target: aarch64-unknown-linux-gnu
+            zigbuild: aarch64-unknown-linux-gnu.2.17
+            file: "ARM aarch64"
+          - target: armv7-unknown-linux-gnueabihf
+            zigbuild: armv7-unknown-linux-gnueabihf.2.17
+            file: "ARM, EABI5"
+          - target: riscv64gc-unknown-linux-gnu
+            zigbuild: riscv64gc-unknown-linux-gnu.2.17
+            file: "RISC-V"
+          - target: powerpc64le-unknown-linux-gnu
+            zigbuild: powerpc64le-unknown-linux-gnu.2.17
+            file: "64-bit PowerPC"
+          - target: s390x-unknown-linux-gnu
+            zigbuild: s390x-unknown-linux-gnu.2.17
+            file: "IBM S/390"
+          - target: i686-unknown-linux-gnu
+            zigbuild: i686-unknown-linux-gnu.2.17
+            file: "Intel 80386"
+          - target: x86_64-unknown-linux-musl
+            zigbuild: x86_64-unknown-linux-musl
+            file: "x86-64"
+          - target: aarch64-unknown-linux-musl
+            zigbuild: aarch64-unknown-linux-musl
+            file: "ARM aarch64"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustup is preinstalled on the runner image and reads
       # rust-toolchain.toml (pinned channel) on first use.
-      - name: Show toolchain and check the runner architecture
+      - name: Show toolchain and add the cross target
         run: |
           rustc --version && cargo --version
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          if [ "${host}" != "${{ matrix.target }}" ]; then
-            echo "runner host ${host} is not ${{ matrix.target }}" >&2
-            exit 1
-          fi
+          rustup target add "${{ matrix.target }}"
+      # cmake + perl: aws-lc-sys's build. zig + cargo-zigbuild pinned
+      # to the same versions as the Dockerfile; bump deliberately.
+      - name: Install cross toolchain (zig, cargo-zigbuild)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake perl
+          pip install --break-system-packages --no-cache-dir \
+            ziglang==0.17.1 cargo-zigbuild==0.25.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -120,8 +157,31 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-release-${{ matrix.target }}-
       - name: Build the release binary from Cargo.lock as-is
-        run: cargo build --release --locked
+        run: cargo zigbuild --release --locked --target "${{ matrix.zigbuild }}"
+      # Architecture smoke check for every target; the x86_64 gnu
+      # binary also runs natively. Other targets are build-verified
+      # only (no native runners, rule 12).
+      - name: Verify binary architecture
+        run: |
+          bin="target/${{ matrix.target }}/release/fleetr"
+          file "${bin}"
+          file "${bin}" | grep -q "${{ matrix.file }}"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            "./${bin}" --version
+          fi
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            "./${bin}" --version
+            if ldd "${bin}" 2>&1 | grep -qv 'not a dynamic executable'; then
+              echo "musl binary is dynamically linked" >&2
+              exit 1
+            fi
+          fi
       - name: Package the tarball
+        env:
+          # Cross binaries cannot run on the build host, so the
+          # package script cannot ask them for --version; the tag
+          # guard below plus the architecture check above cover it.
+          FLEETR_PACKAGE_SKIP_VERSION_CHECK: "1"
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           if [ "${{ github.event_name }}" = "push" ] && [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -129,8 +189,16 @@ jobs:
             exit 1
           fi
           bash scripts/package-release.sh "${version}" "${{ matrix.target }}" \
-            target/release/fleetr dist
+            "target/${{ matrix.target }}/release/fleetr" dist
           ls -l dist
+      # Dry runs keep the tarballs as workflow artifacts so the
+      # checksums job can prove SHA256SUMS covers every target.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: tarball-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
       - name: Upload the tarball to the release
         if: github.event_name == 'push'
         env:
@@ -140,24 +208,44 @@ jobs:
   checksums:
     name: attach SHA256SUMS and publish
     needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Dry run: collect the build artifacts instead of a release,
+      # so SHA256SUMS coverage is proven before any tag exists.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          pattern: tarball-*
+          path: dist
+          merge-multiple: true
       - name: Generate SHA256SUMS over the release tarballs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir dist
-          gh release download "${GITHUB_REF_NAME}" --pattern '*.tar.gz' --dir dist
+          mkdir -p dist
+          if [ "${{ github.event_name }}" = "push" ]; then
+            gh release download "${GITHUB_REF_NAME}" --pattern '*.tar.gz' --dir dist
+          fi
           cd dist
+          # Every matrix target must be present; a silently missing
+          # tarball fails here instead of publishing a partial set.
+          count="$(ls ./*.tar.gz | wc -l)"
+          if [ "${count}" -ne 9 ]; then
+            echo "expected 9 tarballs, found ${count}:" >&2
+            ls -l >&2
+            exit 1
+          fi
           sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS --clobber
+          if [ "${{ github.event_name }}" = "push" ]; then
+            gh release upload "${GITHUB_REF_NAME}" SHA256SUMS --clobber
+          fi
       - name: Publish the release now that all artifacts are attached
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

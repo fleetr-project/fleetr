@@ -19,11 +19,18 @@ if [ ! -x "${binary}" ]; then
 fi
 
 # The binary must report the version being packaged, so a stale build
-# cannot ship under a new version's name.
-reported="$("${binary}" --version)"
-if [ "${reported}" != "fleetr ${version}" ]; then
-  echo "binary reports '${reported}', expected 'fleetr ${version}'" >&2
-  exit 1
+# cannot ship under a new version's name. Cross-compiled release
+# binaries (fleetr#108) cannot run on the build host, so the release
+# workflow sets FLEETR_PACKAGE_SKIP_VERSION_CHECK=1 and covers the
+# version with its tag guard plus a `file` architecture check.
+if [ "${FLEETR_PACKAGE_SKIP_VERSION_CHECK:-}" = "1" ]; then
+  echo "skipping --version check (cross-compiled binary)"
+else
+  reported="$("${binary}" --version)"
+  if [ "${reported}" != "fleetr ${version}" ]; then
+    echo "binary reports '${reported}', expected 'fleetr ${version}'" >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "${outdir}"
