@@ -59,13 +59,11 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
         release.contains("workflow_dispatch:"),
         "release needs a dry-run trigger"
     );
-    // The platforms the owner decided on (fleetr#34): Linux x86_64 and
-    // aarch64, macOS arm64.
-    for target in [
-        "x86_64-unknown-linux-gnu",
-        "aarch64-unknown-linux-gnu",
-        "aarch64-apple-darwin",
-    ] {
+    // The platforms currently shipped: Linux x86_64 only. macOS and
+    // aarch64 native builds were dropped with the ubuntu-latest-only
+    // rule (RULES.md rule 12); Linux architectures return via
+    // cross-compilation in fleetr#108, which extends this list.
+    for target in ["x86_64-unknown-linux-gnu"] {
         assert!(release.contains(target), "release matrix missing {target}");
     }
     // A tag that disagrees with Cargo.toml must fail, not publish.
