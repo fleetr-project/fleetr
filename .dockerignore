@@ -1,0 +1,10 @@
+# The image build only needs Cargo.toml, Cargo.lock, rust-toolchain.toml
+# and src/ (see Dockerfile). Keep everything else -- above all a local
+# .cargo/config.toml with [patch] path overrides, which would break or
+# silently change the image build -- out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src
+!src/**

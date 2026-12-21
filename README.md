@@ -23,7 +23,20 @@ tar -xzf fleetr-vX.Y.Z-<target>.tar.gz
 ```
 
 To upgrade, download the newer tarball and replace the binary; there is
-no package-manager or crates.io distribution. `--runtime oci` (real
+no package-manager or crates.io distribution.
+
+A container image is published to GHCR for linux/amd64 and linux/arm64
+on the same release tags (`:X.Y.Z` and `:latest`). It is built
+`FROM scratch` around one static binary — no shell, no libc — and runs
+as a non-root UID by default:
+
+```bash
+docker run --rm ghcr.io/fleetr-project/fleetr:latest --version
+docker run --rm ghcr.io/fleetr-project/fleetr:latest dev --with-agent
+```
+
+The OCI runtime agent needs root (namespaces/cgroups), so run that one
+with `--user 0`; `server`, `ctl`, and `dev` do not. `--runtime oci` (real
 containers) is Linux-only and needs root there; on macOS, `fleetr dev`,
 `fleetr ctl`, `fleetr server`, and `fleetr agent --runtime fake` run
 natively (see Platforms below). Building from source is the fallback

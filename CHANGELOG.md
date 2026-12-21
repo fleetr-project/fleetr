@@ -9,6 +9,12 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Container image: `ghcr.io/fleetr-project/fleetr` for linux/amd64
+  and linux/arm64, built `FROM scratch` around one static binary and
+  published on release tags (`:X.Y.Z` and `:latest`) alongside the
+  tarballs. Runs as a non-root UID by default; the OCI runtime agent
+  needs `--user 0`.
+
 ## [0.1.0]
 
 First public release.
