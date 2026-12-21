@@ -87,6 +87,13 @@ jobs:
               printf '%s\n' "${out}"
               break
             fi
+            # Fail fast if the container already exited (e.g. a
+            # permission error at startup): polling ctl for the
+            # full minute only delays the docker logs in the trap.
+            if [ "$(docker inspect -f '{{.State.Running}}' fleetr-smoke)" != "true" ]; then
+              echo "fleetr-smoke container exited before ctl get node showed agent-a" >&2
+              exit 1
+            fi
             if [ "${SECONDS}" -ge "${deadline}" ]; then
               echo "ctl get node never showed agent-a; last output: ${out}" >&2
               exit 1
