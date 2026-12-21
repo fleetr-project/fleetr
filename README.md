@@ -12,13 +12,12 @@ Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RU
 
 Tagged releases (`vX.Y.Z`, semantic versioning; see `CHANGELOG.md`) are
 published on this repo's GitHub Releases page as one tarball per
-platform — Linux (x86_64, aarch64) and macOS (arm64) — plus a
+platform — Linux (x86_64, aarch64) — plus a
 `SHA256SUMS` checksums file. Download the tarball for your platform and
 `SHA256SUMS`, then verify and unpack:
 
 ```bash
 grep 'fleetr-vX.Y.Z-<target>.tar.gz' SHA256SUMS | sha256sum -c -
-# macOS instead: grep 'fleetr-vX.Y.Z-<target>.tar.gz' SHA256SUMS | shasum -a 256 -c -
 tar -xzf fleetr-vX.Y.Z-<target>.tar.gz
 ./fleetr --version             # reports the release version
 ```
