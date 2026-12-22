@@ -11,7 +11,7 @@ Knobs: `E2E_RUNTIME=fake|oci` (default: `oci` when root and `unshare --pid --mou
 
 ## Environment limits and degradations
 - **Runtime**: with `oci` the Pods run the static workload from fleetr-runtime in real namespaces and cgroups (verified on the cloud VM that ran this script, cgroup v1, root). Without root the `fake` runtime is used and only the control plane is checked; the script prints which one ran.
-- **Images** are plain rootfs directories (`rootfs:<dir>`), not OCI layouts: the adapter does not unpack layouts yet (`shortcut:` in `src/oci_runtime.rs`).
+- **Images** in this script are plain rootfs directories (`rootfs:<dir>`); the adapter also accepts `oci-layout:<dir>` (fleetr#115), which the script does not exercise.
 - **Manifest** is JSON on stdin, not KCL. Hypothesis: `ctl apply -f x.k` evaluates to *no objects* (and silently applies nothing, even for a file with type errors) whenever a file of that name exists on disk, because the KCL evaluator then reads the file from disk instead of the code passed in. Verify: copy a manifest with a type error to the current directory and run `fleetr ctl ... apply -f <file>.k`; it exits 0 with no output, while the same text under a name that does not exist reports the errors. Tracked in fleetr-project/fleetr-ctl#7.
 - **Networking**: the workload binds port 0 and nothing connects to it; Pod networking is Phase 2.
 - **Timing**: the script waits up to 15 s for a new leader and 30–60 s for the other steps; a leader change was observed in 2–4 s with the default timers (tick 50 ms, election 20–40 ticks).

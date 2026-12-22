@@ -1,10 +1,24 @@
 //! Adapter from [`fleetr_runtime::Runtime`] to the agent's [`ContainerRuntime`].
 //!
 //! A container is identified to the runtime as `<pod>.<container>`. The image of a
-//! container is `rootfs:<dir>`: `<dir>` is an unpacked root filesystem used read-only as
-//! the lower layer. The container's `command` is the process to run, `args[0]` being a
-//! path inside the rootfs. The container's `resources` become cgroup CPU/memory
-//! limits (0 means unset, i.e. no limit).
+//! container is `rootfs:<dir>` (an unpacked root filesystem used read-only as
+//! the lower layer) or `oci-layout:<dir>` (a local OCI image layout, unpacked
+//! per container under `<state_dir>/.images/` via
+//! `fleetr_runtime::oci::unpack_layout`, fleetr#115). For `rootfs:` the
+//! container's `command` is the process to run, `args[0]` being a path inside
+//! the rootfs. For `oci-layout:` a non-empty `command` replaces the image
+//! config's Entrypoint+Cmd; otherwise Entrypoint+Cmd runs, config `Env` is
+//! the base environment (the container's `env` overrides it), and config
+//! `WorkingDir` becomes the process working directory. The container's
+//! `resources` become cgroup CPU/memory limits (0 means unset, i.e. no
+//! limit).
+//!
+//! An image that cannot be prepared (bad form, corrupt layout, no
+//! Entrypoint/Cmd and no `command`) is not a silent retry loop: the failure
+//! is recorded, `list` reports the container exited under its wanted spec
+//! (so the agent's CrashLoop backoff and restart count apply), and
+//! `take_output` returns the error once, so it lands in the Pod logs. The
+//! next backoff-delayed start retries the unpack from scratch.
 //!
 //! Container stdout/stderr lands in the runtime's per-container log file;
 //! the agent drains it into per-Pod log segments every tick through
@@ -22,10 +36,10 @@
 //! A missing or corrupt table degrades to that orphan path: unknown
 //! containers are listed exited under a placeholder spec and stopped.
 //!
-//! shortcut: images are plain rootfs directories prepared by the operator; unpacking an
-//! OCI layout (fleetr_runtime::oci writes them) and pulling images come with the
-//! registry client (fleetr-runtime#15); making the shipped examples start Pods is
-//! fleetr#23.
+//! shortcut: no registry pull or image cache yet (fleetr-runtime#22/#23);
+//! every start re-unpacks its layout, and the unpacked tree is removed on
+//! stop. This closes the fleetr#23 (b) path: the shipped examples use
+//! `oci-layout:` and start Pods once the operator places layouts there.
 
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
@@ -36,7 +50,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const IMAGE_PREFIX: &str = "rootfs:";
+const ROOTFS_PREFIX: &str = "rootfs:";
+const OCI_LAYOUT_PREFIX: &str = "oci-layout:";
+
+/// Unpacked `oci-layout:` images live under `<state_dir>/.images/<id>/`.
+/// The leading dot keeps the runtime's adoption scan (which skips ids
+/// starting with `.`) from mistaking the directory for a container.
+const IMAGES_DIR: &str = ".images";
 
 /// The adapter's persisted spec table, a file (not a directory) at the
 /// state dir root, so the runtime's adoption scan skips it.
@@ -83,6 +103,20 @@ pub struct OciRuntime<R = Runtime> {
     /// Where `specs` is persisted for restart adoption; `None` in tests
     /// that stub the inner runtime without a state dir.
     specs_path: Option<PathBuf>,
+    /// The agent state dir, parent of `specs_path`; `oci-layout:` images
+    /// unpack under it. `None` exactly when `specs_path` is.
+    state_dir: Option<PathBuf>,
+    /// Image-preparation failures, listed as exited so backoff applies
+    /// (see the module docs). In-memory only: an agent restart retries.
+    failed: BTreeMap<ContainerKey, FailedStart>,
+}
+
+/// A container whose image could not be prepared; never reached the runtime.
+struct FailedStart {
+    spec: Container,
+    error: String,
+    /// Whether `take_output` already returned the error into the Pod logs.
+    reported: bool,
 }
 
 /// The runtime id of a container; the runtime allows up to 64 bytes without `/`.
@@ -106,17 +140,109 @@ fn other(e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Other(e.to_string())
 }
 
-/// `rootfs:<dir>` -> the directory.
-pub fn rootfs_of(image: &str) -> Result<PathBuf, RuntimeError> {
-    image
-        .strip_prefix(IMAGE_PREFIX)
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            other(format!(
-                "image {image:?} must look like {IMAGE_PREFIX}<dir>"
-            ))
-        })
+/// The two image forms the adapter accepts.
+#[derive(Debug, PartialEq, Eq)]
+enum Image {
+    /// `rootfs:<dir>`: an unpacked root filesystem, used as-is.
+    Rootfs(PathBuf),
+    /// `oci-layout:<dir>`: a local OCI image layout, unpacked per start.
+    OciLayout(PathBuf),
+}
+
+fn parse_image(image: &str) -> Result<Image, String> {
+    for (prefix, make) in [
+        (ROOTFS_PREFIX, Image::Rootfs as fn(PathBuf) -> Image),
+        (OCI_LAYOUT_PREFIX, Image::OciLayout),
+    ] {
+        if let Some(dir) = image.strip_prefix(prefix).filter(|d| !d.is_empty()) {
+            return Ok(make(PathBuf::from(dir)));
+        }
+    }
+    Err(format!(
+        "image {image:?} must look like {ROOTFS_PREFIX}<dir> or {OCI_LAYOUT_PREFIX}<dir>"
+    ))
+}
+
+/// Resolve a container spec to the runtime [`Spec`] to start: parse the
+/// image form and, for `oci-layout:`, unpack the layout into
+/// `<state_dir>/.images/<id>/rootfs` (fresh every start, so a fixed layout
+/// or a changed spec never runs a stale tree) and apply the image config
+/// the spec omits. Every error is an image-preparation failure the caller
+/// records as a visible exited container.
+fn resolve_spec(
+    state_dir: Option<&Path>,
+    key: &ContainerKey,
+    spec: &Container,
+) -> Result<Spec, String> {
+    let limits = limits_of(spec.resources);
+    match parse_image(&spec.image)? {
+        Image::Rootfs(rootfs) => Ok(Spec {
+            rootfs,
+            args: spec.command.clone(),
+            env: spec.env.clone(),
+            working_dir: PathBuf::new(),
+            limits,
+        }),
+        Image::OciLayout(layout) => {
+            let state_dir = state_dir.ok_or_else(|| {
+                "oci-layout: image needs an agent state dir to unpack into".to_string()
+            })?;
+            let dir = state_dir.join(IMAGES_DIR).join(id(key));
+            // Fresh unpack: drop whatever a previous start of this key left.
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("clear unpacked image {}: {e}", dir.display())),
+            }
+            let unpacked = fleetr_runtime::oci::unpack_layout(&layout, &dir.join("rootfs"))
+                .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+            if unpacked.skipped_special_files > 0 {
+                eprintln!(
+                    "fleetr agent: {}: skipped {} device/fifo entries in the image layers",
+                    id(key),
+                    unpacked.skipped_special_files
+                );
+            }
+            let cfg = unpacked.config;
+            let args = if !spec.command.is_empty() {
+                spec.command.clone()
+            } else {
+                let mut args = cfg.entrypoint;
+                args.extend(cfg.cmd);
+                args
+            };
+            if args.is_empty() {
+                return Err(format!(
+                    "image {:?} has no Entrypoint/Cmd and the container command is empty",
+                    spec.image
+                ));
+            }
+            let mut env = BTreeMap::new();
+            for entry in &cfg.env {
+                let (name, value) = entry.split_once('=').ok_or_else(|| {
+                    format!(
+                        "image {:?} config Env entry {entry:?} is not NAME=value",
+                        spec.image
+                    )
+                })?;
+                env.insert(name.to_string(), value.to_string());
+            }
+            env.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if !cfg.working_dir.is_empty() && !Path::new(&cfg.working_dir).is_absolute() {
+                return Err(format!(
+                    "image {:?} config WorkingDir {:?} is not absolute",
+                    spec.image, cfg.working_dir
+                ));
+            }
+            Ok(Spec {
+                rootfs: unpacked.rootfs,
+                args,
+                env,
+                working_dir: PathBuf::from(cfg.working_dir),
+                limits,
+            })
+        }
+    }
 }
 
 impl OciRuntime {
@@ -144,16 +270,40 @@ impl<R> OciRuntime<R> {
             rt.list().into_iter().map(|(cid, _)| cid).collect();
         let mut specs = load_specs(&path);
         specs.retain(|key, _| listed.contains(&id(key)));
+        let state_dir = path.parent().map(Path::to_path_buf);
+        // Prune unpacked images of containers the runtime no longer lists
+        // (stopped while the agent was down, or a crash before start); an
+        // adopted container's tree must stay, it is its rootfs lower layer.
+        if let Some(dir) = &state_dir {
+            if let Ok(entries) = std::fs::read_dir(dir.join(IMAGES_DIR)) {
+                for entry in entries.flatten() {
+                    if !listed.contains(&entry.file_name().to_string_lossy().into_owned()) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
         OciRuntime {
             rt,
             specs,
             read: BTreeMap::new(),
             specs_path: Some(path),
+            state_dir,
+            failed: BTreeMap::new(),
         }
     }
 
     /// Persist the spec table atomically (write-then-rename), so a crash
     /// mid-write leaves the previous table, never a torn one.
+    /// Best-effort removal of a key's unpacked `oci-layout:` tree. The
+    /// container is already stopped (or never started), so a leftover is
+    /// pruned on the next startup or cleared by the next start.
+    fn remove_unpacked(&self, key: &ContainerKey) {
+        if let Some(dir) = &self.state_dir {
+            let _ = std::fs::remove_dir_all(dir.join(IMAGES_DIR).join(id(key)));
+        }
+    }
+
     fn persist_specs(&self) -> std::io::Result<()> {
         let Some(path) = &self.specs_path else {
             return Ok(());
@@ -180,6 +330,8 @@ impl<R> OciRuntime<R> {
             specs: BTreeMap::new(),
             read: BTreeMap::new(),
             specs_path: None,
+            state_dir: None,
+            failed: BTreeMap::new(),
         }
     }
 }
@@ -222,15 +374,26 @@ fn load_specs(path: &Path) -> BTreeMap<ContainerKey, Container> {
 
 impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
     fn start(&mut self, key: &ContainerKey, spec: &Container) -> Result<(), RuntimeError> {
-        if self.specs.contains_key(key) {
+        if self.specs.contains_key(key) || self.failed.contains_key(key) {
             return Err(RuntimeError::AlreadyExists(key.clone()));
         }
-        let rootfs = rootfs_of(&spec.image)?;
-        let run = Spec {
-            rootfs,
-            args: spec.command.clone(),
-            env: spec.env.clone(),
-            limits: limits_of(spec.resources),
+        let run = match resolve_spec(self.state_dir.as_deref(), key, spec) {
+            Ok(run) => run,
+            Err(error) => {
+                // Visible failure, not a silent retry loop: `list` reports
+                // the key exited under this spec, so CrashLoop backoff
+                // delays the retry and the restart count moves, and
+                // `take_output` puts the error in the Pod logs.
+                self.failed.insert(
+                    key.clone(),
+                    FailedStart {
+                        spec: spec.clone(),
+                        error: error.clone(),
+                        reported: false,
+                    },
+                );
+                return Err(other(error));
+            }
         };
         // Persist the spec before starting, mirroring the runtime's
         // record-before-release: a crash after the start must still find
@@ -256,6 +419,13 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
     }
 
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError> {
+        // A failed image preparation never reached the runtime; stopping
+        // just forgets it (the plan stops the exited listing before the
+        // backoff-delayed retry starts it again).
+        if self.failed.remove(key).is_some() {
+            self.remove_unpacked(key);
+            return Ok(());
+        }
         // A container the runtime still registers but we hold no spec for
         // (adapter/runtime divergence, surfaced by `list`) is stoppable too.
         let registered = self.rt.list().iter().any(|(cid, _)| cid == &id(key));
@@ -274,6 +444,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
         self.specs.remove(key);
         self.read.remove(key);
+        self.remove_unpacked(key);
         // Best effort: the container is already stopped, and a stale
         // entry is pruned on the next startup because the runtime no
         // longer lists it.
@@ -334,11 +505,30 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 state: ContainerState::Exited { code },
             });
         }
+        // Image-preparation failures list as exited under the wanted spec
+        // (code -1: no process ever ran), so backoff, restart counting and
+        // Pod status treat them like a crash instead of a tight retry.
+        for (key, failed) in &self.failed {
+            out.push(RunningContainer {
+                key: key.clone(),
+                spec: failed.spec.clone(),
+                state: ContainerState::Exited { code: -1 },
+            });
+        }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         out
     }
 
     fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
+        if let Some(failed) = self.failed.get_mut(key) {
+            if failed.reported {
+                return Ok(Vec::new());
+            }
+            failed.reported = true;
+            return Ok(
+                format!("fleetr agent: image preparation failed: {}\n", failed.error).into_bytes(),
+            );
+        }
         let path = self
             .rt
             .log_path(&id(key))
@@ -379,13 +569,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn image_must_name_a_rootfs_directory() {
+    fn image_forms_parse_and_others_are_rejected() {
         assert_eq!(
-            rootfs_of("rootfs:/var/img/a").unwrap(),
-            PathBuf::from("/var/img/a")
+            parse_image("rootfs:/var/img/a").unwrap(),
+            Image::Rootfs(PathBuf::from("/var/img/a"))
         );
-        assert!(rootfs_of("rootfs:").is_err());
-        assert!(rootfs_of("docker.io/library/nginx").is_err());
+        assert_eq!(
+            parse_image("oci-layout:/var/img/a").unwrap(),
+            Image::OciLayout(PathBuf::from("/var/img/a"))
+        );
+        for bad in [
+            "rootfs:",
+            "oci-layout:",
+            "oci:/var/img/a",
+            "docker.io/library/nginx",
+        ] {
+            let err = parse_image(bad).unwrap_err();
+            assert!(err.contains("rootfs:<dir>"), "{err}");
+            assert!(err.contains("oci-layout:<dir>"), "{err}");
+        }
     }
 
     #[test]
@@ -405,6 +607,8 @@ mod tests {
         fail_stops: usize,
         /// Limits of every successful start, in order.
         started_limits: Vec<Limits>,
+        /// The full spec of every successful start, in order.
+        started: Vec<Spec>,
         /// Log file reported for every container, if set.
         log: Option<PathBuf>,
     }
@@ -419,6 +623,7 @@ mod tests {
             }
             self.containers.insert(id.to_string(), State::Running);
             self.started_limits.push(spec.limits);
+            self.started.push(spec.clone());
             Ok(())
         }
 
@@ -684,6 +889,164 @@ mod tests {
         assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write a one-layer OCI layout whose config is `config` (the inner
+    /// `config` object) and whose layer holds `/w`.
+    fn layout_fixture(dir: &Path, config: serde_json::Value) -> PathBuf {
+        use fleetr_runtime::oci::{
+            digest, single_file_tar, CONFIG_MEDIA_TYPE, LAYER_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
+        };
+        let layout = dir.join("layout");
+        let layer = single_file_tar("w", b"binary-bytes").unwrap();
+        let layer_digest = digest(&layer);
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": config,
+            "rootfs": { "type": "layers", "diff_ids": [layer_digest] },
+        }))
+        .unwrap();
+        let config_digest = digest(&config);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_MEDIA_TYPE,
+            "config": { "mediaType": CONFIG_MEDIA_TYPE, "digest": config_digest, "size": config.len() },
+            "layers": [{ "mediaType": LAYER_MEDIA_TYPE, "digest": layer_digest, "size": layer.len() }],
+        }))
+        .unwrap();
+        let manifest_digest = digest(&manifest);
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{ "mediaType": MANIFEST_MEDIA_TYPE, "digest": manifest_digest, "size": manifest.len() }],
+        }))
+        .unwrap();
+        let blobs = layout.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for blob in [&layer, &config, &manifest] {
+            std::fs::write(blobs.join(&digest(blob)["sha256:".len()..]), blob).unwrap();
+        }
+        std::fs::write(
+            layout.join("oci-layout"),
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(layout.join("index.json"), index).unwrap();
+        layout
+    }
+
+    fn oci_spec(layout: &Path) -> Container {
+        Container {
+            name: "main".into(),
+            image: format!("oci-layout:{}", layout.display()),
+            ..Container::default()
+        }
+    }
+
+    #[test]
+    fn oci_layout_unpacks_and_applies_image_config() {
+        let dir = specs_dir("oci-config");
+        let layout = layout_fixture(
+            &dir,
+            serde_json::json!({
+                "Entrypoint": ["/w"],
+                "Cmd": ["serve"],
+                "Env": ["GREETING=from-image", "PATH=/usr/bin"],
+                "WorkingDir": "/srv",
+            }),
+        );
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        // The spec omits command and overrides one config env var.
+        let mut wanted = oci_spec(&layout);
+        wanted.env = [("GREETING".to_string(), "from-spec".to_string())].into();
+        rt.start(&key(), &wanted).unwrap();
+
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        assert_eq!(rt.list()[0].spec, wanted, "listed under the wanted spec");
+        let started = &rt.rt.started[0];
+        assert_eq!(started.args, ["/w", "serve"], "Entrypoint+Cmd runs");
+        assert_eq!(started.env["GREETING"], "from-spec", "spec env wins");
+        assert_eq!(started.env["PATH"], "/usr/bin", "config env is the base");
+        assert_eq!(started.working_dir, PathBuf::from("/srv"));
+        // Unpacked per container under the state dir, layer content present.
+        assert_eq!(
+            started.rootfs,
+            dir.join(IMAGES_DIR).join(id(&key())).join("rootfs")
+        );
+        assert_eq!(
+            std::fs::read(started.rootfs.join("w")).unwrap(),
+            b"binary-bytes"
+        );
+
+        // Stop removes the unpacked tree.
+        rt.stop(&key()).unwrap();
+        assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_command_overrides_entrypoint_and_cmd() {
+        let dir = specs_dir("oci-override");
+        let layout = layout_fixture(
+            &dir,
+            serde_json::json!({ "Entrypoint": ["/w"], "Cmd": ["serve"] }),
+        );
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        let mut wanted = oci_spec(&layout);
+        wanted.command = vec!["/w".into(), "debug".into()];
+        rt.start(&key(), &wanted).unwrap();
+        assert_eq!(rt.rt.started[0].args, ["/w", "debug"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_layout_lists_exited_with_the_error_in_output() {
+        let dir = specs_dir("oci-corrupt");
+        let layout = dir.join("layout");
+        std::fs::create_dir_all(&layout).unwrap();
+        std::fs::write(layout.join("index.json"), b"not json").unwrap();
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+
+        let wanted = oci_spec(&layout);
+        let err = rt.start(&key(), &wanted).unwrap_err();
+        assert!(format!("{err:?}").contains("unpack oci-layout"), "{err:?}");
+        // Visible state: listed exited under the wanted spec (backoff and
+        // restart counting key off exactly this), not absent.
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].spec, wanted);
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        // The error reaches the Pod logs once.
+        let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
+        assert!(out.contains("image preparation failed"), "{out}");
+        assert!(out.contains("unpack oci-layout"), "{out}");
+        assert!(rt.take_output(&key()).unwrap().is_empty());
+        // A second start without a stop is refused, like a real container.
+        assert!(matches!(
+            rt.start(&key(), &wanted),
+            Err(RuntimeError::AlreadyExists(_))
+        ));
+
+        // The plan's stop clears the failure; fixing the layout and
+        // starting again (the backoff-delayed retry) succeeds.
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
+        let fixed = layout_fixture(&dir, serde_json::json!({ "Entrypoint": ["/w"] }));
+        rt.start(&key(), &oci_spec(&fixed)).unwrap();
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_without_entrypoint_or_command_fails_visibly() {
+        let dir = specs_dir("oci-noentry");
+        let layout = layout_fixture(&dir, serde_json::json!({}));
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        assert!(rt.start(&key(), &oci_spec(&layout)).is_err());
+        assert_eq!(rt.list()[0].state, ContainerState::Exited { code: -1 });
+        let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
+        assert!(out.contains("no Entrypoint/Cmd"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

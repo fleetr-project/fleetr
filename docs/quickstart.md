@@ -88,9 +88,11 @@ deployment/web created
 ```
 
 The `image` is just a name here because the fake runtime runs nothing. With
-the `oci` runtime the image must be `rootfs:<dir>`, an unpacked root
-filesystem directory (see
-[troubleshooting.md](troubleshooting.md#image-must-look-like-rootfsdir)).
+the `oci` runtime the image must be `rootfs:<dir>` (an unpacked root
+filesystem directory) or `oci-layout:<dir>` (a local OCI image layout the
+agent unpacks, applying the image config's Entrypoint/Cmd/Env/WorkingDir
+where the spec omits them); see
+[troubleshooting.md](troubleshooting.md#image-must-look-like-rootfsdir-or-oci-layoutdir).
 
 ## 4. Watch the Pods reach Running
 
@@ -146,7 +148,9 @@ delete the directory to start over.
   processes plus a real `fleetr agent`, with `fleetr pki init` credentials.
 - `examples/shop.k` — a two-Deployment KCL manifest with `dependsOn`
   ordering. It evaluates and validates today
-  (`./fleetr ctl validate -f examples/shop.k -D env=prod`), but its `oci:`
-  images do not start Pods yet (fleetr#23).
+  (`./fleetr ctl validate -f examples/shop.k -D env=prod`). Its
+  `oci-layout:` images start Pods once layouts exist at those paths on the
+  agent host (fleetr#115); there is no registry pull yet
+  (fleetr-runtime#22).
 - `bash scripts/e2e.sh` — the Phase 1 acceptance test with real processes,
   including killing the leader (see [e2e-notes.md](e2e-notes.md)).

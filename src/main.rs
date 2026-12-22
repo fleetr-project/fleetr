@@ -247,7 +247,7 @@ fn oci_unsupported_error(kind: RuntimeKind, os: &str) -> Option<String> {
 struct AgentArgs {
     /// Container runtime (required; there is no default, so an agent never
     /// silently runs the bookkeeping-only fake). With `oci`, a container's
-    /// image must be `rootfs:<dir>`.
+    /// image must be `rootfs:<dir>` or `oci-layout:<dir>`.
     #[arg(long, value_enum, required = true)]
     runtime: RuntimeKind,
     /// Where the `oci` runtime keeps per-container files.
