@@ -94,10 +94,11 @@ on macOS the agent exits immediately saying so.
 **Fix.** Use `fake` for control-plane work anywhere; run the `oci` agent on a
 Linux host as root for real containers.
 
-## Image must look like `rootfs:<dir>` or `oci-layout:<dir>`
+## Image must look like `rootfs:<dir>`, `oci-layout:<dir>`, or a registry reference
 
-**Cause.** With `--runtime oci`, a container's `image` is one of two forms,
-both paths on the **agent's** filesystem, not the machine running `ctl`:
+**Cause.** With `--runtime oci`, a container's `image` is one of three forms.
+The first two are paths on the **agent's** filesystem, not the machine
+running `ctl`:
 
 - `rootfs:<dir>` — `<dir>` is an unpacked root filesystem directory, used
   read-only as the overlay lower layer; the container's `command` is a path
@@ -107,14 +108,22 @@ both paths on the **agent's** filesystem, not the machine running `ctl`:
   config's Entrypoint/Cmd/Env/WorkingDir where the spec omits them; a
   non-empty `command` replaces Entrypoint+Cmd.
 
-Anything else is rejected with
-`image "..." must look like rootfs:<dir> or oci-layout:<dir>`. There is no
-registry pull yet (fleetr-runtime#22), so a bare name like `nginx` does not
-work. A corrupt or missing layout does not retry silently: the container
-lists as exited (CrashLoop backoff applies) and the unpack error is in the
-Pod logs (`ctl logs <pod>`).
+- A registry reference — `ghcr.io/owner/app:1.2`, or a bare name like
+  `nginx` for Docker Hub. The agent pulls it through its
+  content-addressed cache (`<state-dir>/.image-cache/`) and applies the
+  image config like `oci-layout:`. `$FLEETR_IMAGE_PULL_POLICY` is
+  `always`, `if-not-present` (default), or `never`;
+  `$FLEETR_IMAGE_CACHE_MAX_BYTES` caps the blob store (unreferenced
+  images are evicted LRU-first); private registries use credentials
+  from a docker-style config (`$FLEETR_REGISTRY_CONFIG`, else
+  `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`).
 
-**Fix.** Either prepare a rootfs directory yourself (for example unpack a
+Anything else is rejected at start. A corrupt or missing layout, and a
+failed pull (not found, auth, network), do not retry silently: the
+container lists as exited (CrashLoop backoff applies) and the error is
+in the Pod logs (`ctl logs <pod>`).
+
+**Fix.** Use a registry reference if the image is published; or prepare a rootfs directory yourself (for example unpack a
 static binary plus whatever it needs into `/srv/images/web`, with the
 binary at `/srv/images/web/app`), then set `"image": "rootfs:/srv/images/web"`
 and `"command": ["/app"]`; or place an OCI layout at e.g.

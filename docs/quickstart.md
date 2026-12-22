@@ -89,10 +89,12 @@ deployment/web created
 
 The `image` is just a name here because the fake runtime runs nothing. With
 the `oci` runtime the image must be `rootfs:<dir>` (an unpacked root
-filesystem directory) or `oci-layout:<dir>` (a local OCI image layout the
-agent unpacks, applying the image config's Entrypoint/Cmd/Env/WorkingDir
-where the spec omits them); see
-[troubleshooting.md](troubleshooting.md#image-must-look-like-rootfsdir-or-oci-layoutdir).
+filesystem directory), `oci-layout:<dir>` (a local OCI image layout the
+agent unpacks), or a registry reference (`ghcr.io/owner/app:1.2`,
+`nginx`) the agent pulls through its image cache — the latter two apply
+the image config's Entrypoint/Cmd/Env/WorkingDir where the spec omits
+them; see
+[troubleshooting.md](troubleshooting.md#image-must-look-like-rootfsdir-oci-layoutdir-or-a-registry-reference).
 
 ## 4. Watch the Pods reach Running
 
@@ -150,7 +152,7 @@ delete the directory to start over.
   ordering. It evaluates and validates today
   (`./fleetr ctl validate -f examples/shop.k -D env=prod`). Its
   `oci-layout:` images start Pods once layouts exist at those paths on the
-  agent host (fleetr#115); there is no registry pull yet
-  (fleetr-runtime#22).
+  agent host (fleetr#115); registry references also work and pull through
+  the agent's image cache (fleetr-runtime#23).
 - `bash scripts/e2e.sh` — the Phase 1 acceptance test with real processes,
   including killing the leader (see [e2e-notes.md](e2e-notes.md)).
