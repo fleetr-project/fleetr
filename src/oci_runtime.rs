@@ -2,11 +2,14 @@
 //!
 //! A container is identified to the runtime as `<pod>.<container>`. The image of a
 //! container is `rootfs:<dir>` (an unpacked root filesystem used read-only as
-//! the lower layer) or `oci-layout:<dir>` (a local OCI image layout, unpacked
+//! the lower layer), `oci-layout:<dir>` (a local OCI image layout, unpacked
 //! per container under `<state_dir>/.images/` via
-//! `fleetr_runtime::oci::unpack_layout`, fleetr#115). For `rootfs:` the
+//! `fleetr_runtime::oci::unpack_layout`, fleetr#115), or a registry
+//! reference (`ghcr.io/owner/app:1.2`, `nginx` for Docker Hub) pulled
+//! through the content-addressed cache in `<state_dir>/.image-cache/`
+//! (fleetr-runtime#23). For `rootfs:` the
 //! container's `command` is the process to run, `args[0]` being a path inside
-//! the rootfs. For `oci-layout:` a non-empty `command` replaces the image
+//! the rootfs. For `oci-layout:` and registry images a non-empty `command` replaces the image
 //! config's Entrypoint+Cmd; otherwise Entrypoint+Cmd runs, config `Env` is
 //! the base environment (the container's `env` overrides it), and config
 //! `WorkingDir` becomes the process working directory. The container's
@@ -39,18 +42,29 @@
 //! A missing or corrupt table degrades to that orphan path: unknown
 //! containers are listed exited under a placeholder spec and stopped.
 //!
-//! shortcut: no registry pull or image cache yet (fleetr-runtime#22/#23);
-//! every start re-unpacks its layout, and the unpacked tree is removed on
-//! stop. This closes the fleetr#23 (b) path: the shipped examples use
-//! `oci-layout:` and start Pods once the operator places layouts there.
+//! Registry pulls honor `$FLEETR_IMAGE_PULL_POLICY`
+//! (`always` / `if-not-present` (default) / `never`),
+//! `$FLEETR_IMAGE_CACHE_MAX_BYTES` (blob-store cap; eviction never
+//! removes an image a listed container uses), and credentials from a
+//! docker-style config (`$FLEETR_REGISTRY_CONFIG`, else
+//! `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`). A pull
+//! failure is a start failure like any other below: visible exited
+//! listing plus the error in the Pod logs, retried after backoff.
+//!
+//! shortcut: `oci-layout:` starts still re-unpack per container and the
+//! tree is removed on stop; only registry images go through the cache.
 
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
 use fleetr_api::types::{Container, Resources};
+use fleetr_runtime::cache::{DockerConfig, ImageCache, PullPolicy, RegistryCredentials};
+use fleetr_runtime::oci::ImageConfig;
+use fleetr_runtime::registry::{HttpTransport, ImageReference, Transport};
 use fleetr_runtime::{Limits, Runtime, Spec, State};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const ROOTFS_PREFIX: &str = "rootfs:";
@@ -60,6 +74,10 @@ const OCI_LAYOUT_PREFIX: &str = "oci-layout:";
 /// The leading dot keeps the runtime's adoption scan (which skips ids
 /// starting with `.`) from mistaking the directory for a container.
 const IMAGES_DIR: &str = ".images";
+
+/// The registry image cache lives under `<state_dir>/.image-cache/`
+/// (dot-prefixed like `.images`, so the adoption scan skips it).
+const IMAGE_CACHE_DIR: &str = ".image-cache";
 
 /// The adapter's persisted spec table, a file (not a directory) at the
 /// state dir root, so the runtime's adoption scan skips it.
@@ -113,6 +131,46 @@ pub struct OciRuntime<R = Runtime> {
     /// exited so backoff applies (see the module docs). In-memory only:
     /// an agent restart retries.
     failed: BTreeMap<ContainerKey, FailedStart>,
+    /// Registry transport for image pulls; tests inject a fixture.
+    transport: Arc<dyn Transport + Send + Sync>,
+    /// Pull settings override; `None` reads the environment per start.
+    pull: Option<PullSettings>,
+}
+
+/// How registry images are pulled: policy, credentials for the image's
+/// registry, and the cache size cap.
+#[derive(Clone)]
+struct PullSettings {
+    policy: PullPolicy,
+    credentials: Option<RegistryCredentials>,
+    max_bytes: Option<u64>,
+}
+
+impl PullSettings {
+    /// From the environment (see the module docs). Credentials are
+    /// looked up per registry, so this takes the reference being pulled.
+    fn from_env(reference: &ImageReference) -> Result<Self, String> {
+        let policy = match std::env::var("FLEETR_IMAGE_PULL_POLICY") {
+            Ok(value) => PullPolicy::parse(&value).map_err(|e| e.to_string())?,
+            Err(_) => PullPolicy::default(),
+        };
+        let max_bytes = match std::env::var("FLEETR_IMAGE_CACHE_MAX_BYTES") {
+            Ok(value) => Some(value.trim().parse::<u64>().map_err(|_| {
+                format!("FLEETR_IMAGE_CACHE_MAX_BYTES {value:?} is not a byte count")
+            })?),
+            Err(_) => None,
+        };
+        let config = DockerConfig::load_default().map_err(|e| e.to_string())?;
+        let credentials = config
+            .as_ref()
+            .and_then(|c| c.credentials_for(&reference.registry))
+            .cloned();
+        Ok(PullSettings {
+            policy,
+            credentials,
+            max_bytes,
+        })
+    }
 }
 
 /// A container whose start failed before it ran (image preparation, spec
@@ -145,13 +203,16 @@ fn other(e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Other(e.to_string())
 }
 
-/// The two image forms the adapter accepts.
+/// The image forms the adapter accepts.
 #[derive(Debug, PartialEq, Eq)]
 enum Image {
     /// `rootfs:<dir>`: an unpacked root filesystem, used as-is.
     Rootfs(PathBuf),
     /// `oci-layout:<dir>`: a local OCI image layout, unpacked per start.
     OciLayout(PathBuf),
+    /// A registry reference (`ghcr.io/owner/app:1.2`, `nginx`), pulled
+    /// through the image cache.
+    Registry(ImageReference),
 }
 
 fn parse_image(image: &str) -> Result<Image, String> {
@@ -163,9 +224,14 @@ fn parse_image(image: &str) -> Result<Image, String> {
             return Ok(make(PathBuf::from(dir)));
         }
     }
-    Err(format!(
-        "image {image:?} must look like {ROOTFS_PREFIX}<dir> or {OCI_LAYOUT_PREFIX}<dir>"
-    ))
+    ImageReference::parse(image)
+        .map(Image::Registry)
+        .map_err(|e| {
+            format!(
+                "image {image:?} must look like {ROOTFS_PREFIX}<dir>, \
+             {OCI_LAYOUT_PREFIX}<dir>, or a registry reference ({e})"
+            )
+        })
 }
 
 /// Resolve a container spec to the runtime [`Spec`] to start: parse the
@@ -178,6 +244,9 @@ fn resolve_spec(
     state_dir: Option<&Path>,
     key: &ContainerKey,
     spec: &Container,
+    transport: &dyn Transport,
+    pull: Option<&PullSettings>,
+    referenced: &BTreeSet<String>,
 ) -> Result<Spec, String> {
     let limits = limits_of(spec.resources);
     match parse_image(&spec.image)? {
@@ -208,46 +277,110 @@ fn resolve_spec(
                     unpacked.skipped_special_files
                 );
             }
-            let cfg = unpacked.config;
-            let args = if !spec.command.is_empty() {
-                spec.command.clone()
-            } else {
-                let mut args = cfg.entrypoint;
-                args.extend(cfg.cmd);
-                args
+            spec_from_image_config(spec, unpacked.rootfs, unpacked.config, limits)
+        }
+        Image::Registry(reference) => {
+            let state_dir = state_dir.ok_or_else(|| {
+                "registry image needs an agent state dir for the image cache".to_string()
+            })?;
+            let settings = match pull {
+                Some(settings) => settings.clone(),
+                None => PullSettings::from_env(&reference)?,
             };
-            if args.is_empty() {
-                return Err(format!(
-                    "image {:?} has no Entrypoint/Cmd and the container command is empty",
-                    spec.image
-                ));
+            let cache =
+                ImageCache::new(state_dir.join(IMAGE_CACHE_DIR)).with_max_bytes(settings.max_bytes);
+            // A pull failure (not found, auth, network, not-in-cache
+            // under policy never) is an image-preparation failure: the
+            // caller records it as a visible exited container with this
+            // message in the Pod logs, and backoff delays the retry.
+            let image = cache
+                .ensure(
+                    transport,
+                    &reference,
+                    settings.policy,
+                    settings.credentials.as_ref(),
+                    referenced,
+                )
+                .map_err(|e| format!("pull image {reference}: {e}"))?;
+            if image.skipped_special_files > 0 {
+                eprintln!(
+                    "fleetr agent: {}: skipped {} device/fifo entries in the image layers",
+                    id(key),
+                    image.skipped_special_files
+                );
             }
-            let mut env = BTreeMap::new();
-            for entry in &cfg.env {
-                let (name, value) = entry.split_once('=').ok_or_else(|| {
-                    format!(
-                        "image {:?} config Env entry {entry:?} is not NAME=value",
-                        spec.image
-                    )
-                })?;
-                env.insert(name.to_string(), value.to_string());
-            }
-            env.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-            if !cfg.working_dir.is_empty() && !Path::new(&cfg.working_dir).is_absolute() {
-                return Err(format!(
-                    "image {:?} config WorkingDir {:?} is not absolute",
-                    spec.image, cfg.working_dir
-                ));
-            }
-            Ok(Spec {
-                rootfs: unpacked.rootfs,
-                args,
-                env,
-                working_dir: PathBuf::from(cfg.working_dir),
-                limits,
-            })
+            spec_from_image_config(spec, image.rootfs, image.config, limits)
         }
     }
+}
+
+/// Apply an image config (Entrypoint/Cmd, Env, WorkingDir) under the
+/// container spec's overrides, for both `oci-layout:` and registry
+/// images.
+fn spec_from_image_config(
+    spec: &Container,
+    rootfs: PathBuf,
+    cfg: ImageConfig,
+    limits: Limits,
+) -> Result<Spec, String> {
+    let args = if !spec.command.is_empty() {
+        spec.command.clone()
+    } else {
+        let mut args = cfg.entrypoint;
+        args.extend(cfg.cmd);
+        args
+    };
+    if args.is_empty() {
+        return Err(format!(
+            "image {:?} has no Entrypoint/Cmd and the container command is empty",
+            spec.image
+        ));
+    }
+    let mut env = BTreeMap::new();
+    for entry in &cfg.env {
+        let (name, value) = entry.split_once('=').ok_or_else(|| {
+            format!(
+                "image {:?} config Env entry {entry:?} is not NAME=value",
+                spec.image
+            )
+        })?;
+        env.insert(name.to_string(), value.to_string());
+    }
+    env.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if !cfg.working_dir.is_empty() && !Path::new(&cfg.working_dir).is_absolute() {
+        return Err(format!(
+            "image {:?} config WorkingDir {:?} is not absolute",
+            spec.image, cfg.working_dir
+        ));
+    }
+    Ok(Spec {
+        rootfs,
+        args,
+        env,
+        working_dir: PathBuf::from(cfg.working_dir),
+        limits,
+    })
+}
+
+/// Manifest digests of the registry images listed containers use, so
+/// cache eviction never removes a running container's rootfs.
+fn referenced_manifests(
+    state_dir: Option<&Path>,
+    specs: &BTreeMap<ContainerKey, Container>,
+) -> BTreeSet<String> {
+    let Some(state_dir) = state_dir else {
+        return BTreeSet::new();
+    };
+    let cache = ImageCache::new(state_dir.join(IMAGE_CACHE_DIR));
+    specs
+        .values()
+        .filter_map(|spec| match parse_image(&spec.image) {
+            Ok(Image::Registry(reference)) => {
+                cache.lookup(&reference).map(|image| image.manifest_digest)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 impl OciRuntime {
@@ -295,6 +428,8 @@ impl<R> OciRuntime<R> {
             specs_path: Some(path),
             state_dir,
             failed: BTreeMap::new(),
+            transport: Arc::new(HttpTransport),
+            pull: None,
         }
     }
 
@@ -337,6 +472,8 @@ impl<R> OciRuntime<R> {
             specs_path: None,
             state_dir: None,
             failed: BTreeMap::new(),
+            transport: Arc::new(HttpTransport),
+            pull: None,
         }
     }
 }
@@ -398,7 +535,15 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             );
             Err(other(error))
         };
-        let run = match resolve_spec(self.state_dir.as_deref(), key, spec) {
+        let referenced = referenced_manifests(self.state_dir.as_deref(), &self.specs);
+        let run = match resolve_spec(
+            self.state_dir.as_deref(),
+            key,
+            spec,
+            &*self.transport,
+            self.pull.as_ref(),
+            &referenced,
+        ) {
             Ok(run) => run,
             Err(error) => return fail(self, error),
         };
@@ -591,15 +736,20 @@ mod tests {
             parse_image("oci-layout:/var/img/a").unwrap(),
             Image::OciLayout(PathBuf::from("/var/img/a"))
         );
-        for bad in [
-            "rootfs:",
-            "oci-layout:",
-            "oci:/var/img/a",
-            "docker.io/library/nginx",
-        ] {
+        // A bare registry reference is the third form (fleetr-runtime#23).
+        assert_eq!(
+            parse_image("docker.io/library/nginx").unwrap(),
+            Image::Registry(ImageReference::parse("docker.io/library/nginx").unwrap())
+        );
+        assert_eq!(
+            parse_image("nginx:1.27").unwrap(),
+            Image::Registry(ImageReference::parse("nginx:1.27").unwrap())
+        );
+        for bad in ["rootfs:", "oci-layout:", "oci:/var/img/a", "UPPER/Case"] {
             let err = parse_image(bad).unwrap_err();
             assert!(err.contains("rootfs:<dir>"), "{err}");
             assert!(err.contains("oci-layout:<dir>"), "{err}");
+            assert!(err.contains("registry reference"), "{err}");
         }
     }
 
@@ -987,7 +1137,7 @@ mod tests {
 
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         assert_eq!(rt.list()[0].spec, wanted, "listed under the wanted spec");
-        let started = &rt.rt.started[0];
+        let started = rt.rt.started[0].clone();
         assert_eq!(started.args, ["/w", "serve"], "Entrypoint+Cmd runs");
         assert_eq!(started.env["GREETING"], "from-spec", "spec env wins");
         assert_eq!(started.env["PATH"], "/usr/bin", "config env is the base");
@@ -1140,6 +1290,167 @@ mod tests {
         ));
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fixture registry transport: canned routes, request counting.
+    struct FixtureTransport {
+        routes: std::sync::Mutex<
+            BTreeMap<String, std::collections::VecDeque<fleetr_runtime::registry::Response>>,
+        >,
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FixtureTransport {
+        fn new() -> Self {
+            FixtureTransport {
+                routes: std::sync::Mutex::new(BTreeMap::new()),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn route(&self, url: &str, body: Vec<u8>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .entry(url.to_owned())
+                .or_default()
+                .push_back(fleetr_runtime::registry::Response {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                });
+        }
+        fn count(&self, part: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.contains(part))
+                .count()
+        }
+    }
+
+    impl Transport for FixtureTransport {
+        fn get(
+            &self,
+            url: &str,
+            _headers: &[(String, String)],
+        ) -> Result<fleetr_runtime::registry::Response, fleetr_runtime::registry::PullError>
+        {
+            self.requests.lock().unwrap().push(url.to_owned());
+            self.routes
+                .lock()
+                .unwrap()
+                .get_mut(url)
+                .and_then(std::collections::VecDeque::pop_front)
+                .ok_or_else(|| {
+                    fleetr_runtime::registry::PullError::NotFound(format!("fixture: {url}"))
+                })
+        }
+    }
+
+    fn registry_fixture() -> Arc<FixtureTransport> {
+        use fleetr_runtime::oci::{
+            digest, single_file_tar, CONFIG_MEDIA_TYPE, LAYER_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
+        };
+        let fixture = Arc::new(FixtureTransport::new());
+        let layer = single_file_tar("w", b"binary-bytes").unwrap();
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "Entrypoint": ["/w"], "Env": ["GREETING=from-image"] },
+            "rootfs": { "type": "layers", "diff_ids": [digest(&layer)] },
+        }))
+        .unwrap();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_MEDIA_TYPE,
+            "config": { "mediaType": CONFIG_MEDIA_TYPE, "digest": digest(&config), "size": config.len() },
+            "layers": [{ "mediaType": LAYER_MEDIA_TYPE, "digest": digest(&layer), "size": layer.len() }],
+        }))
+        .unwrap();
+        let base = "https://ghcr.io/v2/owner/app";
+        fixture.route(&format!("{base}/manifests/latest"), manifest);
+        fixture.route(&format!("{base}/blobs/{}", digest(&config)), config);
+        fixture.route(&format!("{base}/blobs/{}", digest(&layer)), layer);
+        fixture
+    }
+
+    fn registry_runtime(dir: &Path, fixture: Arc<FixtureTransport>) -> OciRuntime<FakeRuntime> {
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        rt.transport = fixture;
+        rt.pull = Some(PullSettings {
+            policy: PullPolicy::IfNotPresent,
+            credentials: None,
+            max_bytes: None,
+        });
+        rt
+    }
+
+    #[test]
+    fn registry_image_pulls_through_cache_and_second_start_hits_it() {
+        let dir = specs_dir("registry-pull");
+        let fixture = registry_fixture();
+        let mut rt = registry_runtime(&dir, fixture.clone());
+        let wanted = Container {
+            name: "main".into(),
+            image: "ghcr.io/owner/app".into(),
+            ..Container::default()
+        };
+        rt.start(&key(), &wanted).unwrap();
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        let started = rt.rt.started[0].clone();
+        assert_eq!(started.args, vec!["/w".to_owned()], "image Entrypoint runs");
+        assert_eq!(
+            started.env.get("GREETING").map(String::as_str),
+            Some("from-image")
+        );
+        assert!(
+            started.rootfs.join("w").exists(),
+            "cached rootfs is the lower layer"
+        );
+        assert!(started.rootfs.starts_with(dir.join(IMAGE_CACHE_DIR)));
+        assert_eq!(fixture.count("/manifests/"), 1);
+
+        // A second container of the same image is a cache hit: no fetch.
+        let other = ContainerKey {
+            pod: "web-1".into(),
+            container: "main".into(),
+        };
+        rt.start(&other, &wanted).unwrap();
+        assert_eq!(
+            fixture.count("/manifests/"),
+            1,
+            "second start served from cache"
+        );
+        assert_eq!(
+            rt.rt.started[1].rootfs, started.rootfs,
+            "shared cached rootfs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_pull_failure_is_a_visible_exited_container() {
+        let dir = specs_dir("registry-fail");
+        // No routes: the pull 404s.
+        let fixture = Arc::new(FixtureTransport::new());
+        let mut rt = registry_runtime(&dir, fixture);
+        let wanted = Container {
+            name: "main".into(),
+            image: "ghcr.io/owner/missing".into(),
+            ..Container::default()
+        };
+        let err = rt.start(&key(), &wanted).unwrap_err();
+        assert!(format!("{err:?}").contains("pull image"), "{err:?}");
+        assert!(rt.rt.containers.is_empty(), "nothing registered inside");
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].spec, wanted);
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
+        assert!(out.contains("pull image ghcr.io/owner/missing"), "{out}");
+        assert!(out.contains("not found"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
