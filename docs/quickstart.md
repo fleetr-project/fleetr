@@ -148,11 +148,14 @@ delete the directory to start over.
   file, JSON vs KCL manifests, `--at-rev` time travel.
 - The README's "Running a cluster" section — three separate `fleetr server`
   processes plus a real `fleetr agent`, with `fleetr pki init` credentials.
+- `examples/real-image.k` — a Deployment running a real registry image
+  (`docker.io/library/nginx:1.27`); [images.md](images.md) has the exact
+  commands for a real `--runtime oci` agent, the image cache, pull
+  policy and registry credentials.
 - `examples/shop.k` — a two-Deployment KCL manifest with `dependsOn`
   ordering. It evaluates and validates today
   (`./fleetr ctl validate -f examples/shop.k -D env=prod`). Its
   `oci-layout:` images start Pods once layouts exist at those paths on the
-  agent host (fleetr#115); registry references also work and pull through
-  the agent's image cache (fleetr-runtime#23).
+  agent host (fleetr#115).
 - `bash scripts/e2e.sh` — the Phase 1 acceptance test with real processes,
   including killing the leader (see [e2e-notes.md](e2e-notes.md)).

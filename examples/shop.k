@@ -3,6 +3,9 @@
 # (fleetr-schema) and are in scope without an import. Every top-level object with
 # a `kind` (or list of them) is applied; names starting with `_` are private.
 # Not in the schema yet (later phases): volumes, rollout analysis, scale-to-zero.
+# The oci-layout: paths below are placeholders for layouts you place on the
+# agent host; for a published image that needs no local files, see
+# examples/real-image.k and docs/images.md.
 
 _env = option("env") or "dev"
 

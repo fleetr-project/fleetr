@@ -118,7 +118,8 @@ running `ctl`:
   from a docker-style config (`$FLEETR_REGISTRY_CONFIG`, else
   `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`).
 
-Anything else is rejected at start. A corrupt or missing layout, and a
+The full story (exact commands, cache and credential details) is in
+[images.md](images.md). Anything else is rejected at start. A corrupt or missing layout, and a
 failed pull (not found, auth, network), do not retry silently: the
 container lists as exited (CrashLoop backoff applies) and the error is
 in the Pod logs (`ctl logs <pod>`).
