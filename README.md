@@ -6,6 +6,7 @@ Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RU
 
 - [docs/quickstart.md](docs/quickstart.md) — from a binary to a running Deployment with `fleetr dev --with-agent`.
 - [docs/ctl.md](docs/ctl.md) — `fleetr ctl` reference: connection settings, manifests, every subcommand.
+- [docs/images.md](docs/images.md) — the three container image forms (`rootfs:`, `oci-layout:`, registry reference), the image cache, pull policy and registry credentials, and running a real registry image (`examples/real-image.k`).
 - [docs/troubleshooting.md](docs/troubleshooting.md) — symptom → cause → fix for the common failures (Pending Pods, NotReady nodes, cgroup/overlay/root requirements, `rootfs:` images).
 
 ## Install
@@ -113,8 +114,9 @@ revisions fail with an explicit too-old error. Audit records of compacted
 revisions are archived to `audit.log` before the drop, so `ctl audit` still
 answers for them; the audit segment itself is append-only.
 The agent's `--runtime` is required (there is no default): `--runtime oci`
-(fleetr-runtime, needs root; the image of a container is `rootfs:<dir>` or
-`oci-layout:<dir>`) runs real
+(fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`,
+`oci-layout:<dir>`, or a registry reference pulled through the image
+cache — see [docs/images.md](docs/images.md)) runs real
 containers, while the in-memory `--runtime fake` is bookkeeping only and runs nothing,
 so it is for development and tests.
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
