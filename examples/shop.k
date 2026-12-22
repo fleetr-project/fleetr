@@ -17,7 +17,7 @@ db = Deployment {
             labels = _db_labels
             spec.containers = [Container {
                 name = "db"
-                image = "oci:/var/lib/fleetr/images/db"
+                image = "oci-layout:/var/lib/fleetr/images/db"
                 resources = {cpuMillis = 500, memoryBytes = 512 * 1024 * 1024}
                 readiness = {tcp.port = 5432}
             }]
@@ -40,7 +40,7 @@ api = Deployment {
             labels = _api_labels
             spec.containers = [Container {
                 name = "api"
-                image = "oci:/var/lib/fleetr/images/api"
+                image = "oci-layout:/var/lib/fleetr/images/api"
                 env = {DB_URL = "tcp://${db.metadata.name}:5432"}
                 resources = {cpuMillis = 250, memoryBytes = 256 * 1024 * 1024}
                 readiness = {http = {path = "/healthz", port = 8080}}

@@ -94,22 +94,33 @@ on macOS the agent exits immediately saying so.
 **Fix.** Use `fake` for control-plane work anywhere; run the `oci` agent on a
 Linux host as root for real containers.
 
-## Image must look like `rootfs:<dir>`
+## Image must look like `rootfs:<dir>` or `oci-layout:<dir>`
 
-**Cause.** With `--runtime oci`, a container's `image` is `rootfs:<dir>`:
-`<dir>` is an unpacked root filesystem directory on the agent host, used
-read-only as the overlay lower layer, and the container's `command` is a path
-inside it. Anything else — including the `oci:` images in
-`examples/shop.k` — is rejected by the agent with
-`image "..." must look like rootfs:<dir>`. There is no registry pull and no
-OCI layout unpacking yet (fleetr-runtime#15; making the shipped examples
-start Pods is fleetr#23).
+**Cause.** With `--runtime oci`, a container's `image` is one of two forms,
+both paths on the **agent's** filesystem, not the machine running `ctl`:
 
-**Fix.** Prepare a rootfs directory yourself (for example unpack a static
-binary plus whatever it needs into `/srv/images/web`, with the binary at
-`/srv/images/web/app`), then set `"image": "rootfs:/srv/images/web"` and
-`"command": ["/app"]`. The path is on the **agent's** filesystem, not the
-machine running `ctl`.
+- `rootfs:<dir>` — `<dir>` is an unpacked root filesystem directory, used
+  read-only as the overlay lower layer; the container's `command` is a path
+  inside it.
+- `oci-layout:<dir>` — `<dir>` is a local OCI image layout. The agent
+  unpacks it per container (digest-verified) and applies the image
+  config's Entrypoint/Cmd/Env/WorkingDir where the spec omits them; a
+  non-empty `command` replaces Entrypoint+Cmd.
+
+Anything else is rejected with
+`image "..." must look like rootfs:<dir> or oci-layout:<dir>`. There is no
+registry pull yet (fleetr-runtime#22), so a bare name like `nginx` does not
+work. A corrupt or missing layout does not retry silently: the container
+lists as exited (CrashLoop backoff applies) and the unpack error is in the
+Pod logs (`ctl logs <pod>`).
+
+**Fix.** Either prepare a rootfs directory yourself (for example unpack a
+static binary plus whatever it needs into `/srv/images/web`, with the
+binary at `/srv/images/web/app`), then set `"image": "rootfs:/srv/images/web"`
+and `"command": ["/app"]`; or place an OCI layout at e.g.
+`/var/lib/fleetr/images/web` and set
+`"image": "oci-layout:/var/lib/fleetr/images/web"` (no `command` needed if
+the image config has an Entrypoint).
 
 ## Real containers need Linux, root, and a rootfs image
 

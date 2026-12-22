@@ -113,7 +113,8 @@ revisions fail with an explicit too-old error. Audit records of compacted
 revisions are archived to `audit.log` before the drop, so `ctl audit` still
 answers for them; the audit segment itself is append-only.
 The agent's `--runtime` is required (there is no default): `--runtime oci`
-(fleetr-runtime, needs root; the image of a container is `rootfs:<dir>`) runs real
+(fleetr-runtime, needs root; the image of a container is `rootfs:<dir>` or
+`oci-layout:<dir>`) runs real
 containers, while the in-memory `--runtime fake` is bookkeeping only and runs nothing,
 so it is for development and tests.
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.

@@ -108,7 +108,7 @@ fn quickstart_reaches_running_pods_and_troubleshooting_covers_the_traps() {
         .collect();
     for anchor in [
         "real-containers-need-linux-root-and-a-rootfs-image",
-        "image-must-look-like-rootfsdir",
+        "image-must-look-like-rootfsdir-or-oci-layoutdir",
     ] {
         assert!(
             headings.iter().any(|h| h == anchor),
