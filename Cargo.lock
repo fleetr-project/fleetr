@@ -1057,13 +1057,15 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#4e2a30c5
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#cf4d39ec4587ebb5d2ea603fd092caa1acd5dd40"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#4a5be188485c2a7cc9f7875d05743d8eafaadfa6"
 dependencies = [
  "flate2",
  "libc",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -5642,3 +5644,4 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
