@@ -45,7 +45,10 @@
 //! Registry pulls honor `$FLEETR_IMAGE_PULL_POLICY`
 //! (`always` / `if-not-present` (default) / `never`),
 //! `$FLEETR_IMAGE_CACHE_MAX_BYTES` (blob-store cap; eviction never
-//! removes an image a listed container uses), and credentials from a
+//! removes an image a listed container uses — the manifest digest each
+//! container started with is persisted in the spec table, so a tag
+//! moving after the start, or an agent restart, cannot unprotect its
+//! rootfs), and credentials from a
 //! docker-style config (`$FLEETR_REGISTRY_CONFIG`, else
 //! `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`). A pull
 //! failure is a start failure like any other below: visible exited
@@ -119,6 +122,13 @@ pub struct OciRuntime<R = Runtime> {
     rt: R,
     /// What each running container was started from, as the agent compares specs.
     specs: BTreeMap<ContainerKey, Container>,
+    /// Manifest digest of the registry image each container actually
+    /// started with (absent for `rootfs:`/`oci-layout:` and for entries
+    /// persisted before digests were recorded). Eviction protects
+    /// these, not whatever the reference resolves to now: a tag can
+    /// move after a container starts, and its rootfs is the digest it
+    /// started with. Persisted with the spec table for adoption.
+    digests: BTreeMap<ContainerKey, String>,
     /// How much of each container's log file `take_output` already returned.
     read: BTreeMap<ContainerKey, u64>,
     /// Where `specs` is persisted for restart adoption; `None` in tests
@@ -234,7 +244,9 @@ fn parse_image(image: &str) -> Result<Image, String> {
         })
 }
 
-/// Resolve a container spec to the runtime [`Spec`] to start: parse the
+/// Resolve a container spec to the runtime [`Spec`] to start, plus the
+/// manifest digest of the registry image it resolved to (`None` for
+/// the local image forms): parse the
 /// image form and, for `oci-layout:`, unpack the layout into
 /// `<state_dir>/.images/<id>/rootfs` (fresh every start, so a fixed layout
 /// or a changed spec never runs a stale tree) and apply the image config
@@ -247,16 +259,19 @@ fn resolve_spec(
     transport: &dyn Transport,
     pull: Option<&PullSettings>,
     referenced: &BTreeSet<String>,
-) -> Result<Spec, String> {
+) -> Result<(Spec, Option<String>), String> {
     let limits = limits_of(spec.resources);
     match parse_image(&spec.image)? {
-        Image::Rootfs(rootfs) => Ok(Spec {
-            rootfs,
-            args: spec.command.clone(),
-            env: spec.env.clone(),
-            working_dir: PathBuf::new(),
-            limits,
-        }),
+        Image::Rootfs(rootfs) => Ok((
+            Spec {
+                rootfs,
+                args: spec.command.clone(),
+                env: spec.env.clone(),
+                working_dir: PathBuf::new(),
+                limits,
+            },
+            None,
+        )),
         Image::OciLayout(layout) => {
             let state_dir = state_dir.ok_or_else(|| {
                 "oci-layout: image needs an agent state dir to unpack into".to_string()
@@ -277,7 +292,10 @@ fn resolve_spec(
                     unpacked.skipped_special_files
                 );
             }
-            spec_from_image_config(spec, unpacked.rootfs, unpacked.config, limits)
+            Ok((
+                spec_from_image_config(spec, unpacked.rootfs, unpacked.config, limits)?,
+                None,
+            ))
         }
         Image::Registry(reference) => {
             let state_dir = state_dir.ok_or_else(|| {
@@ -309,7 +327,11 @@ fn resolve_spec(
                     image.skipped_special_files
                 );
             }
-            spec_from_image_config(spec, image.rootfs, image.config, limits)
+            let digest = image.manifest_digest.clone();
+            Ok((
+                spec_from_image_config(spec, image.rootfs, image.config, limits)?,
+                Some(digest),
+            ))
         }
     }
 }
@@ -363,24 +385,31 @@ fn spec_from_image_config(
 }
 
 /// Manifest digests of the registry images listed containers use, so
-/// cache eviction never removes a running container's rootfs.
+/// cache eviction never removes a running container's rootfs. The
+/// digest a container started with wins; only entries persisted before
+/// digests were recorded fall back to what the reference resolves to
+/// now (best effort for those adopted containers).
 fn referenced_manifests(
     state_dir: Option<&Path>,
     specs: &BTreeMap<ContainerKey, Container>,
+    digests: &BTreeMap<ContainerKey, String>,
 ) -> BTreeSet<String> {
+    let mut referenced: BTreeSet<String> = digests.values().cloned().collect();
     let Some(state_dir) = state_dir else {
-        return BTreeSet::new();
+        return referenced;
     };
     let cache = ImageCache::new(state_dir.join(IMAGE_CACHE_DIR));
-    specs
-        .values()
-        .filter_map(|spec| match parse_image(&spec.image) {
-            Ok(Image::Registry(reference)) => {
-                cache.lookup(&reference).map(|image| image.manifest_digest)
+    for (key, spec) in specs {
+        if digests.contains_key(key) {
+            continue;
+        }
+        if let Ok(Image::Registry(reference)) = parse_image(&spec.image) {
+            if let Some(image) = cache.lookup(&reference) {
+                referenced.insert(image.manifest_digest);
             }
-            _ => None,
-        })
-        .collect()
+        }
+    }
+    referenced
 }
 
 impl OciRuntime {
@@ -406,8 +435,9 @@ impl<R> OciRuntime<R> {
     {
         let listed: std::collections::BTreeSet<String> =
             rt.list().into_iter().map(|(cid, _)| cid).collect();
-        let mut specs = load_specs(&path);
+        let (mut specs, mut digests) = load_specs(&path);
         specs.retain(|key, _| listed.contains(&id(key)));
+        digests.retain(|key, _| specs.contains_key(key));
         let state_dir = path.parent().map(Path::to_path_buf);
         // Prune unpacked images of containers the runtime no longer lists
         // (stopped while the agent was down, or a crash before start); an
@@ -424,6 +454,7 @@ impl<R> OciRuntime<R> {
         OciRuntime {
             rt,
             specs,
+            digests,
             read: BTreeMap::new(),
             specs_path: Some(path),
             state_dir,
@@ -448,10 +479,18 @@ impl<R> OciRuntime<R> {
         let Some(path) = &self.specs_path else {
             return Ok(());
         };
-        let by_id: BTreeMap<String, &Container> = self
+        let by_id: BTreeMap<String, PersistedSpec<'_>> = self
             .specs
             .iter()
-            .map(|(key, spec)| (id(key), spec))
+            .map(|(key, spec)| {
+                (
+                    id(key),
+                    PersistedSpec {
+                        spec,
+                        manifest_digest: self.digests.get(key).map(String::as_str),
+                    },
+                )
+            })
             .collect();
         let text = serde_json::to_string(&by_id).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
@@ -468,6 +507,7 @@ impl<R> OciRuntime<R> {
         OciRuntime {
             rt,
             specs: BTreeMap::new(),
+            digests: BTreeMap::new(),
             read: BTreeMap::new(),
             specs_path: None,
             state_dir: None,
@@ -478,40 +518,75 @@ impl<R> OciRuntime<R> {
     }
 }
 
-/// Read a persisted spec table. Any failure (missing, corrupt, an id that
-/// does not parse back into a key) yields what could be recovered, down
-/// to an empty table; the placeholder path in `list` then stops unknown
-/// containers instead of adopting them, which is safe but not seamless.
-fn load_specs(path: &Path) -> BTreeMap<ContainerKey, Container> {
+/// One spec-table entry on disk: the container spec plus, for registry
+/// images, the manifest digest it started with.
+#[derive(serde::Serialize)]
+struct PersistedSpec<'a> {
+    spec: &'a Container,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_digest: Option<&'a str>,
+}
+
+/// Read a persisted spec table, returning the specs and the started-with
+/// manifest digests. Entries written before digests were recorded are
+/// bare container specs and load with no digest. Any failure (missing,
+/// corrupt, an id that does not parse back into a key) yields what
+/// could be recovered, down to an empty table; the placeholder path in
+/// `list` then stops unknown containers instead of adopting them, which
+/// is safe but not seamless.
+fn load_specs(
+    path: &Path,
+) -> (
+    BTreeMap<ContainerKey, Container>,
+    BTreeMap<ContainerKey, String>,
+) {
+    let empty = (BTreeMap::new(), BTreeMap::new());
     let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
+        return empty;
     };
-    let by_id: BTreeMap<String, Container> = match serde_json::from_str(&text) {
+    let by_id: BTreeMap<String, serde_json::Value> = match serde_json::from_str(&text) {
         Ok(by_id) => by_id,
         Err(e) => {
             eprintln!(
                 "fleetr agent: ignoring corrupt spec table {}: {e}",
                 path.display()
             );
-            return BTreeMap::new();
+            return empty;
         }
     };
-    by_id
-        .into_iter()
-        .filter_map(|(cid, spec)| {
-            let (pod, container) = cid.rsplit_once('.')?;
-            if pod.is_empty() || container.is_empty() {
-                return None;
-            }
-            Some((
-                ContainerKey {
-                    pod: pod.to_string(),
-                    container: container.to_string(),
-                },
-                spec,
-            ))
-        })
-        .collect()
+    let mut specs = BTreeMap::new();
+    let mut digests = BTreeMap::new();
+    for (cid, entry) in by_id {
+        let Some((pod, container)) = cid.rsplit_once('.') else {
+            continue;
+        };
+        if pod.is_empty() || container.is_empty() {
+            continue;
+        }
+        let key = ContainerKey {
+            pod: pod.to_string(),
+            container: container.to_string(),
+        };
+        // New entries wrap the spec; old entries are the spec itself.
+        let (spec_value, digest) = match entry.get("spec") {
+            Some(spec) => (
+                spec.clone(),
+                entry
+                    .get("manifest_digest")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_string),
+            ),
+            None => (entry, None),
+        };
+        let Ok(spec) = serde_json::from_value::<Container>(spec_value) else {
+            continue;
+        };
+        if let Some(digest) = digest {
+            digests.insert(key.clone(), digest);
+        }
+        specs.insert(key, spec);
+    }
+    (specs, digests)
 }
 
 impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
@@ -535,8 +610,9 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             );
             Err(other(error))
         };
-        let referenced = referenced_manifests(self.state_dir.as_deref(), &self.specs);
-        let run = match resolve_spec(
+        let referenced =
+            referenced_manifests(self.state_dir.as_deref(), &self.specs, &self.digests);
+        let (run, digest) = match resolve_spec(
             self.state_dir.as_deref(),
             key,
             spec,
@@ -553,8 +629,12 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         // unknown orphan and gets stopped. If the table cannot be
         // written, do not start a container we could not adopt back.
         self.specs.insert(key.clone(), spec.clone());
+        if let Some(digest) = digest {
+            self.digests.insert(key.clone(), digest);
+        }
         if let Err(e) = self.persist_specs() {
             self.specs.remove(key);
+            self.digests.remove(key);
             return fail(self, format!("persist spec table: {e}"));
         }
         if let Err(e) = self.rt.start(&id(key), &run) {
@@ -567,6 +647,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 return Err(other(e));
             }
             self.specs.remove(key);
+            self.digests.remove(key);
             // Best effort: a stale entry is pruned on the next startup
             // because the runtime does not list the container.
             if let Err(e) = self.persist_specs() {
@@ -603,6 +684,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             Err(e) => return Err(other(e)),
         }
         self.specs.remove(key);
+        self.digests.remove(key);
         self.read.remove(key);
         self.remove_unpacked(key);
         // Best effort: the container is already stopped, and a stale
@@ -1349,12 +1431,14 @@ mod tests {
         }
     }
 
-    fn registry_fixture() -> Arc<FixtureTransport> {
+    /// Queue one image version for `owner/<repo>`:latest` on the
+    /// fixture; queueing a second version for the same repo models the
+    /// tag moving. Returns the manifest digest.
+    fn route_registry_image(fixture: &FixtureTransport, repo: &str, content: &[u8]) -> String {
         use fleetr_runtime::oci::{
             digest, single_file_tar, CONFIG_MEDIA_TYPE, LAYER_MEDIA_TYPE, MANIFEST_MEDIA_TYPE,
         };
-        let fixture = Arc::new(FixtureTransport::new());
-        let layer = single_file_tar("w", b"binary-bytes").unwrap();
+        let layer = single_file_tar("w", content).unwrap();
         let config = serde_json::to_vec(&serde_json::json!({
             "architecture": "amd64",
             "os": "linux",
@@ -1369,10 +1453,16 @@ mod tests {
             "layers": [{ "mediaType": LAYER_MEDIA_TYPE, "digest": digest(&layer), "size": layer.len() }],
         }))
         .unwrap();
-        let base = "https://ghcr.io/v2/owner/app";
-        fixture.route(&format!("{base}/manifests/latest"), manifest);
+        let base = format!("https://ghcr.io/v2/owner/{repo}");
+        fixture.route(&format!("{base}/manifests/latest"), manifest.clone());
         fixture.route(&format!("{base}/blobs/{}", digest(&config)), config);
         fixture.route(&format!("{base}/blobs/{}", digest(&layer)), layer);
+        digest(&manifest)
+    }
+
+    fn registry_fixture() -> Arc<FixtureTransport> {
+        let fixture = Arc::new(FixtureTransport::new());
+        route_registry_image(&fixture, "app", b"binary-bytes");
         fixture
     }
 
@@ -1451,6 +1541,78 @@ mod tests {
         let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
         assert!(out.contains("pull image ghcr.io/owner/missing"), "{out}");
         assert!(out.contains("not found"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_keeps_rootfs_of_container_started_before_tag_moved() {
+        let dir = specs_dir("tag-move");
+        let fixture = Arc::new(FixtureTransport::new());
+        // v1, then the tag moves to v2; a third image forces an
+        // eviction pass after the move.
+        route_registry_image(&fixture, "app", b"v1-bytes");
+        route_registry_image(&fixture, "app", b"v2-bytes-longer");
+        route_registry_image(&fixture, "other", b"other-bytes");
+        let wanted = Container {
+            name: "main".into(),
+            image: "ghcr.io/owner/app".into(),
+            ..Container::default()
+        };
+        let mut rt = registry_runtime(&dir, fixture.clone());
+        rt.pull.as_mut().unwrap().policy = PullPolicy::Always;
+        // A starts on v1.
+        rt.start(&key(), &wanted).unwrap();
+        let v1_rootfs = rt.rt.started[0].rootfs.clone();
+        assert_eq!(std::fs::read(v1_rootfs.join("w")).unwrap(), b"v1-bytes");
+        // B starts after the tag moved: v2, and the ref index now
+        // points at v2. Protecting only the reference's current digest
+        // would leave A's v1 rootfs evictable from here on.
+        let other_key = ContainerKey {
+            pod: "web-1".into(),
+            container: "main".into(),
+        };
+        rt.start(&other_key, &wanted).unwrap();
+        let v2_rootfs = rt.rt.started[1].rootfs.clone();
+        assert_ne!(v1_rootfs, v2_rootfs);
+        assert_eq!(
+            std::fs::read(v2_rootfs.join("w")).unwrap(),
+            b"v2-bytes-longer"
+        );
+
+        // Agent restart: A and B are adopted from the persisted spec
+        // table, started-with digests included.
+        let mut fake = FakeRuntime::default();
+        fake.containers.insert(id(&key()), State::Running);
+        fake.containers.insert(id(&other_key), State::Running);
+        let mut rt = OciRuntime::with_specs_path(fake, dir.join(SPECS_FILE));
+        rt.transport = fixture;
+        rt.pull = Some(PullSettings {
+            policy: PullPolicy::Always,
+            credentials: None,
+            // One byte: eviction must remove everything it may.
+            max_bytes: Some(1),
+        });
+        assert_eq!(rt.list().len(), 2, "both containers adopted");
+        // C's pull runs eviction under the tight cap. A (v1) and B (v2)
+        // are listed, so both rootfs trees must survive.
+        let third_key = ContainerKey {
+            pod: "web-2".into(),
+            container: "main".into(),
+        };
+        let third = Container {
+            name: "main".into(),
+            image: "ghcr.io/owner/other".into(),
+            ..Container::default()
+        };
+        rt.start(&third_key, &third).unwrap();
+        assert!(
+            v1_rootfs.join("w").exists(),
+            "v1 rootfs of adopted container A survives eviction"
+        );
+        assert!(
+            v2_rootfs.join("w").exists(),
+            "v2 rootfs of adopted container B survives eviction"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
