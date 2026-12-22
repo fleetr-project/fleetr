@@ -13,8 +13,11 @@
 //! `resources` become cgroup CPU/memory limits (0 means unset, i.e. no
 //! limit).
 //!
-//! An image that cannot be prepared (bad form, corrupt layout, no
-//! Entrypoint/Cmd and no `command`) is not a silent retry loop: the failure
+//! A start that fails before the container runs (bad image form, corrupt
+//! layout, no Entrypoint/Cmd and no `command`, an unwritable spec table,
+//! or the inner runtime refusing the resolved spec — a missing Entrypoint
+//! binary or config `WorkingDir`, exec format, cgroup errors) is not a
+//! silent retry loop: the failure
 //! is recorded, `list` reports the container exited under its wanted spec
 //! (so the agent's CrashLoop backoff and restart count apply), and
 //! `take_output` returns the error once, so it lands in the Pod logs. The
@@ -106,12 +109,14 @@ pub struct OciRuntime<R = Runtime> {
     /// The agent state dir, parent of `specs_path`; `oci-layout:` images
     /// unpack under it. `None` exactly when `specs_path` is.
     state_dir: Option<PathBuf>,
-    /// Image-preparation failures, listed as exited so backoff applies
-    /// (see the module docs). In-memory only: an agent restart retries.
+    /// Start failures that never produced a running container, listed as
+    /// exited so backoff applies (see the module docs). In-memory only:
+    /// an agent restart retries.
     failed: BTreeMap<ContainerKey, FailedStart>,
 }
 
-/// A container whose image could not be prepared; never reached the runtime.
+/// A container whose start failed before it ran (image preparation, spec
+/// table persistence, or the inner runtime refusing the resolved spec).
 struct FailedStart {
     spec: Container,
     error: String,
@@ -377,23 +382,25 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         if self.specs.contains_key(key) || self.failed.contains_key(key) {
             return Err(RuntimeError::AlreadyExists(key.clone()));
         }
+        // Every failure below is recorded the same way: a visible exited
+        // listing under the wanted spec (CrashLoop backoff delays the
+        // retry, the restart count moves) with the error returned once by
+        // `take_output` into the Pod logs — never an absent container the
+        // plan would retry every tick, re-unpacking the layout each time.
+        let fail = |this: &mut Self, error: String| {
+            this.failed.insert(
+                key.clone(),
+                FailedStart {
+                    spec: spec.clone(),
+                    error: error.clone(),
+                    reported: false,
+                },
+            );
+            Err(other(error))
+        };
         let run = match resolve_spec(self.state_dir.as_deref(), key, spec) {
             Ok(run) => run,
-            Err(error) => {
-                // Visible failure, not a silent retry loop: `list` reports
-                // the key exited under this spec, so CrashLoop backoff
-                // delays the retry and the restart count moves, and
-                // `take_output` puts the error in the Pod logs.
-                self.failed.insert(
-                    key.clone(),
-                    FailedStart {
-                        spec: spec.clone(),
-                        error: error.clone(),
-                        reported: false,
-                    },
-                );
-                return Err(other(error));
-            }
+            Err(error) => return fail(self, error),
         };
         // Persist the spec before starting, mirroring the runtime's
         // record-before-release: a crash after the start must still find
@@ -403,23 +410,31 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         self.specs.insert(key.clone(), spec.clone());
         if let Err(e) = self.persist_specs() {
             self.specs.remove(key);
-            return Err(other(format!("persist spec table: {e}")));
+            return fail(self, format!("persist spec table: {e}"));
         }
         if let Err(e) = self.rt.start(&id(key), &run) {
+            // fleetr-runtime registers a container only after setup
+            // succeeds, so a refused start lists nothing there; record
+            // the failure here instead. If some runtime did register it
+            // despite the error, keep the spec so `list` reports that
+            // container once, under its real spec, not twice.
+            if self.rt.list().iter().any(|(cid, _)| cid == &id(key)) {
+                return Err(other(e));
+            }
             self.specs.remove(key);
             // Best effort: a stale entry is pruned on the next startup
             // because the runtime does not list the container.
             if let Err(e) = self.persist_specs() {
                 eprintln!("fleetr agent: spec table rewrite after failed start: {e}");
             }
-            return Err(other(e));
+            return fail(self, format!("start container: {e}"));
         }
         self.read.insert(key.clone(), 0);
         Ok(())
     }
 
     fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError> {
-        // A failed image preparation never reached the runtime; stopping
+        // A failed start never produced a container; stopping
         // just forgets it (the plan stops the exited listing before the
         // backoff-delayed retry starts it again).
         if self.failed.remove(key).is_some() {
@@ -505,7 +520,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 state: ContainerState::Exited { code },
             });
         }
-        // Image-preparation failures list as exited under the wanted spec
+        // Start failures list as exited under the wanted spec
         // (code -1: no process ever ran), so backoff, restart counting and
         // Pod status treat them like a crash instead of a tight retry.
         for (key, failed) in &self.failed {
@@ -525,9 +540,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 return Ok(Vec::new());
             }
             failed.reported = true;
-            return Ok(
-                format!("fleetr agent: image preparation failed: {}\n", failed.error).into_bytes(),
-            );
+            return Ok(format!("fleetr agent: start failed: {}\n", failed.error).into_bytes());
         }
         let path = self
             .rt
@@ -605,6 +618,9 @@ mod tests {
     struct FakeRuntime {
         containers: BTreeMap<String, State>,
         fail_stops: usize,
+        /// Starts to refuse (without registering, like fleetr-runtime)
+        /// before succeeding.
+        fail_starts: usize,
         /// Limits of every successful start, in order.
         started_limits: Vec<Limits>,
         /// The full spec of every successful start, in order.
@@ -619,6 +635,13 @@ mod tests {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     id.to_string(),
+                ));
+            }
+            if self.fail_starts > 0 {
+                self.fail_starts -= 1;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "exec /missing: no such file or directory",
                 ));
             }
             self.containers.insert(id.to_string(), State::Running);
@@ -1019,7 +1042,7 @@ mod tests {
         assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
         // The error reaches the Pod logs once.
         let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
-        assert!(out.contains("image preparation failed"), "{out}");
+        assert!(out.contains("start failed"), "{out}");
         assert!(out.contains("unpack oci-layout"), "{out}");
         assert!(rt.take_output(&key()).unwrap().is_empty());
         // A second start without a stop is refused, like a real container.
@@ -1047,6 +1070,76 @@ mod tests {
         assert_eq!(rt.list()[0].state, ContainerState::Exited { code: -1 });
         let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
         assert!(out.contains("no Entrypoint/Cmd"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inner_runtime_start_failure_lists_exited_with_the_error_in_output() {
+        let dir = specs_dir("oci-inner-fail");
+        let layout = layout_fixture(&dir, serde_json::json!({ "Entrypoint": ["/missing"] }));
+        // The unpack succeeds; the inner runtime then refuses the start
+        // (missing Entrypoint binary) without registering anything.
+        let mut rt = OciRuntime::with_specs_path(
+            FakeRuntime {
+                fail_starts: 1,
+                ..FakeRuntime::default()
+            },
+            dir.join(SPECS_FILE),
+        );
+        let wanted = oci_spec(&layout);
+        let err = rt.start(&key(), &wanted).unwrap_err();
+        assert!(format!("{err:?}").contains("exec /missing"), "{err:?}");
+        assert!(rt.rt.containers.is_empty(), "nothing registered inside");
+        // Visible state, exactly once: listed exited under the wanted
+        // spec so backoff applies, instead of absent (which the plan
+        // would retry every tick, re-unpacking the layout each time).
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].spec, wanted);
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
+        assert!(out.contains("start failed"), "{out}");
+        assert!(out.contains("exec /missing"), "{out}");
+        assert!(rt.take_output(&key()).unwrap().is_empty());
+        assert!(matches!(
+            rt.start(&key(), &wanted),
+            Err(RuntimeError::AlreadyExists(_))
+        ));
+
+        // The plan's stop clears the failure (and the unpacked tree);
+        // the backoff-delayed retry then succeeds.
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
+        assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
+        rt.start(&key(), &wanted).unwrap();
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        assert_eq!(rt.rt.started.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_table_persist_failure_lists_exited_with_the_error_in_output() {
+        let dir = specs_dir("persist-fail");
+        // A regular file where the state dir should be: the spec table
+        // cannot be written, so the container must not start unadoptable
+        // — and must not vanish into a per-tick retry either.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), blocker.join(SPECS_FILE));
+        let err = rt.start(&key(), &spec()).unwrap_err();
+        assert!(format!("{err:?}").contains("persist spec table"), "{err:?}");
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].spec, spec());
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
+        assert!(out.contains("persist spec table"), "{out}");
+        assert!(matches!(
+            rt.start(&key(), &spec()),
+            Err(RuntimeError::AlreadyExists(_))
+        ));
+        rt.stop(&key()).unwrap();
+        assert!(rt.list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
