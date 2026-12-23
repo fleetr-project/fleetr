@@ -124,7 +124,7 @@ fn run_sandbox() {
         ..Default::default()
     };
 
-    if let Err(e) = rt.start(&key, &spec) {
+    if let Err(e) = rt.start(&key, &spec, true) {
         let message = format!("{e:?}");
         if mount_denied_by_host(&message) {
             eprintln!(
@@ -136,7 +136,7 @@ fn run_sandbox() {
         panic!("start failed: {message}");
     }
     assert!(
-        rt.start(&key, &spec).is_err(),
+        rt.start(&key, &spec, true).is_err(),
         "a second start of the same key must fail"
     );
     let listed = rt.list();
@@ -193,7 +193,7 @@ fn run_sandbox() {
     );
     assert_eq!(listed[0].state, ContainerState::Running);
     assert!(
-        rt.start(&key, &spec).is_err(),
+        rt.start(&key, &spec, true).is_err(),
         "adoption must not duplicate the container"
     );
 
@@ -209,7 +209,8 @@ fn run_sandbox() {
             &Container {
                 image: "nginx".into(),
                 ..spec
-            }
+            },
+            true,
         )
         .is_err());
 }

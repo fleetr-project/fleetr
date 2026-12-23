@@ -18,6 +18,7 @@
 //! running twice with `--faults --seed N` and comparing the elected leaders and revisions.
 
 use crate::agent::{self, AgentConfig};
+use crate::controller::PodCidrConfig;
 use crate::creds;
 use crate::peer::node_identity;
 use crate::server::{self, NodeConfig, Running, Tls, Wire};
@@ -205,6 +206,9 @@ pub struct DevConfig {
     /// certificate identity), so applied Deployments reach Running with no
     /// separate `fleetr agent` process. `None` runs the servers only.
     pub agent_node: Option<String>,
+    /// Cluster Pod CIDR and per-Node slice mask every dev node assigns
+    /// Node slices from (`fleetr dev --pod-cidr` / `--node-cidr-mask`).
+    pub pod_network: PodCidrConfig,
 }
 
 /// The in-process agent of a dev cluster started with
@@ -328,6 +332,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         node.seed = cfg.seed;
         node.lease_ttl = Duration::from_secs(3);
         node.retention_revisions = cfg.retention_revisions;
+        node.pod_network = cfg.pod_network;
         let tls = leaf_tls(&cfg.dir, &node_identity(id))?;
         let r = router.clone();
         let wire = Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));
@@ -353,6 +358,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 lease_ttl: Duration::from_secs(3),
                 log_dir: cfg.dir.join("logs"),
                 log_addr: "127.0.0.1:0".parse().unwrap(),
+                pod_mtu: agent::DEFAULT_POD_MTU,
             };
             let (stop, stopped) = oneshot::channel();
             let handle = tokio::spawn(agent::run_until(

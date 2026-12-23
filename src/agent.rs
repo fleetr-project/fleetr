@@ -9,9 +9,23 @@
 //! `renew_time_ms` stamped on the agent's clock; the leader's controller judges
 //! expiry on its own clock from when the Lease's resourceVersion last changed, so
 //! agent clock skew does not matter (see [`crate::controller`]). The Node object
-//! itself is only written to register it, change its capacity, or set
-//! `status.ready = true` when it is not already ready (first registration, or
-//! after the controller marked it NotReady on lease expiry).
+//! itself is only written to register it, change its capacity, or move
+//! `status.ready` to the desired value below.
+//!
+//! Pod networking (docs/networking.md): the controller assigns this Node a
+//! slice of the cluster Pod CIDR in `status.podCidr`. Registration creates
+//! the Node `ready=false` with no slice; only once the slice is known, the
+//! runtime has ensured the bridge for it, and no running container's Pod IP
+//! falls outside it does the agent set `ready=true`, so the scheduler never
+//! binds a Pod to a Node that cannot address it. Every tick re-ensures the
+//! bridge for the cached slice before syncing, and non-`hostNetwork` starts
+//! are gated on that ensure (plus the mismatch check) succeeding; a slice
+//! that differs from the addresses live containers already hold is an
+//! operator problem: the Node goes NotReady, no new non-`hostNetwork` Pods
+//! start, and nothing is reconfigured under the live containers. An ensure
+//! failure after a restart that found the Node already Ready gates new
+//! starts the same way but does not flap `ready` -- adopted Pods keep
+//! running while the bridge is repaired.
 //!
 //! Pod status comes from [`fleetr_agent::ProbeTracker`]: a Pod is Running and ready only
 //! while its containers run and its readiness probes pass, a failing liveness probe or an
@@ -58,9 +72,11 @@
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
 use crate::server::Tls;
+use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
-    apply, plan_with_backoff, BackoffConfig, Caps, ContainerRuntime, LeaseRenewer, NetProbeRunner,
-    Op, PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
+    apply, plan_with_backoff, BackoffConfig, Caps, ContainerRuntime, ContainerState, LeaseRenewer,
+    NetProbeRunner, Op, PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
+    RunningContainer,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
@@ -91,7 +107,13 @@ pub struct AgentConfig {
     /// address (`0.0.0.0` / `[::]`) is never registered: it is not dialable
     /// from another host (see [`registered_log_address`]).
     pub log_addr: SocketAddr,
+    /// MTU of the Pod bridge and veth interfaces (`--pod-mtu`).
+    pub pod_mtu: u32,
 }
+
+/// Default Pod interface MTU: no overlay, so no encapsulation overhead to
+/// subtract from the usual Ethernet MTU (docs/networking.md).
+pub const DEFAULT_POD_MTU: u32 = 1500;
 
 /// Log retention per container: 1 MiB segments, 10 MiB in total. The pump
 /// runs every tick, so a container spewing output rotates its oldest
@@ -142,6 +164,7 @@ pub fn decide<R: ContainerRuntime>(
     rt: &mut R,
     state: &mut SyncState,
     runner: &mut impl ProbeRunner,
+    network_ready: bool,
     now_ms: u64,
 ) -> Vec<Pod> {
     // Forget decisions the API has caught up with, or that no longer apply (Pod deleted
@@ -158,6 +181,8 @@ pub fn decide<R: ContainerRuntime>(
                 phase: PodPhase::Failed,
                 ready: false,
                 container_statuses: Vec::new(),
+                // Terminal phase: no Pod IP is reported (docs/networking.md).
+                pod_ip: None,
             };
             writes.push(pod.clone());
         }
@@ -182,7 +207,14 @@ pub fn decide<R: ContainerRuntime>(
         }
     }
     let mut ops = out.ops;
-    for op in plan_with_backoff(node, pods, &rt.list(), &mut state.restarts, now_ms) {
+    for op in plan_with_backoff(
+        node,
+        pods,
+        &rt.list(),
+        &mut state.restarts,
+        now_ms,
+        network_ready,
+    ) {
         // A liveness stop and the plan's own stop of the same container run once.
         if !matches!(&op, Op::Stop(_)) || !ops.contains(&op) {
             ops.push(op);
@@ -228,6 +260,10 @@ fn reclaim_logs<R: ContainerRuntime>(node: &str, pods: &[Pod], rt: &R, state: &m
 /// While `lease.fenced(now_ms)` the fenced plan (stop everything, start nothing) is
 /// applied and no Pod-status writes are returned; `pods` is not consulted, so the
 /// caller can fence without a successful API list. Otherwise this is [`decide`].
+// The tick inputs (lease, network readiness, clock) are distinct values
+// the caller owns; bundling them into a struct would churn every caller
+// for no measured benefit.
+#[allow(clippy::too_many_arguments)]
 pub fn decide_tick<R: ContainerRuntime>(
     node: &str,
     pods: &mut [Pod],
@@ -235,6 +271,7 @@ pub fn decide_tick<R: ContainerRuntime>(
     state: &mut SyncState,
     runner: &mut impl ProbeRunner,
     lease: &LeaseRenewer,
+    network_ready: bool,
     now_ms: u64,
 ) -> Vec<Pod> {
     if lease.fenced(now_ms) {
@@ -246,7 +283,135 @@ pub fn decide_tick<R: ContainerRuntime>(
         }
         return Vec::new();
     }
-    decide(node, pods, rt, state, runner, now_ms)
+    decide(node, pods, rt, state, runner, network_ready, now_ms)
+}
+
+/// The agent's view of its Node slice: the slice the controller assigned
+/// (learned on lease renewal), whether the runtime last ensured the bridge
+/// for it, and whether a live container's Pod IP disagrees with it.
+///
+/// `network_ready` gates non-`hostNetwork` starts; `desired_ready` is what
+/// `status.ready` should say. They differ in one case: an ensure failure
+/// on a Node that is already Ready (agent restart, bridge deleted under
+/// adopted Pods) gates new starts but must not flap `ready`, while a
+/// mismatch always clears it. Failures are logged on state change only:
+/// the tick retries every few hundred milliseconds, and one line per tick
+/// would bury the transition that matters.
+#[derive(Debug, Default)]
+pub struct NetworkState {
+    slice: Option<PodNetwork>,
+    /// A `status.podCidr` value that did not parse as a usable slice.
+    invalid_slice: Option<String>,
+    ensure_error: Option<String>,
+    mismatch: Option<String>,
+    /// The mismatch's `ready=false` write has landed; reset when the
+    /// mismatch clears so a later one writes again.
+    mismatch_ready_cleared: bool,
+}
+
+impl NetworkState {
+    pub fn slice(&self) -> Option<PodNetwork> {
+        self.slice
+    }
+
+    /// Whether new non-`hostNetwork` Pods may start: slice known, bridge
+    /// ensured for it, and no live container outside it.
+    pub fn network_ready(&self) -> bool {
+        self.slice.is_some() && self.ensure_error.is_none() && self.mismatch.is_none()
+    }
+
+    /// What `status.ready` should be, given what it currently is. The
+    /// ensure must have succeeded to *become* Ready; once Ready, an ensure
+    /// failure alone does not clear it (see the type docs), but losing the
+    /// slice or a mismatch does.
+    pub fn desired_ready(&self, currently_ready: bool) -> bool {
+        self.slice.is_some()
+            && self.mismatch.is_none()
+            && (self.ensure_error.is_none() || currently_ready)
+    }
+
+    /// Record the slice read from the Node object (`raw` is the stored
+    /// `status.podCidr`, for the log line when it does not parse).
+    fn learn_slice(&mut self, raw: Option<&str>, mtu: u32) {
+        let parsed = raw.and_then(|cidr| PodNetwork::parse(cidr, mtu));
+        let invalid = match (raw, parsed) {
+            (Some(cidr), None) => Some(cidr.to_string()),
+            _ => None,
+        };
+        if invalid != self.invalid_slice {
+            if let Some(cidr) = &invalid {
+                eprintln!(
+                    "fleetr agent: status.podCidr {cidr:?} is not a usable Pod slice; \
+                     staying NotReady and starting no non-hostNetwork Pods"
+                );
+            }
+            self.invalid_slice = invalid;
+        }
+        if parsed != self.slice {
+            if let Some(net) = parsed {
+                eprintln!(
+                    "fleetr agent: Pod slice {}/{} (gateway {})",
+                    net.slice, net.prefix_len, net.gateway
+                );
+            }
+            self.slice = parsed;
+        }
+    }
+
+    /// Ensure the bridge for the cached slice through the runtime and
+    /// re-check live containers against it. Called every tick before sync
+    /// (and on renewal, where the ready decision needs the outcome).
+    fn refresh<R: ContainerRuntime>(&mut self, rt: &mut R) {
+        let ensure_error = rt
+            .ensure_network(self.slice.as_ref())
+            .err()
+            .map(|e| format!("{e:?}"));
+        if ensure_error != self.ensure_error {
+            match &ensure_error {
+                Some(e) => eprintln!(
+                    "fleetr agent: ensuring the Pod network failed: {e}; \
+                     non-hostNetwork starts are gated until it succeeds"
+                ),
+                None => eprintln!("fleetr agent: Pod network ensured"),
+            }
+            self.ensure_error = ensure_error;
+        }
+        let mismatch = self.slice.and_then(|net| slice_mismatch(&net, &rt.list()));
+        if mismatch != self.mismatch {
+            match &mismatch {
+                Some(m) => eprintln!(
+                    "fleetr agent: {m}; marking the Node NotReady and starting \
+                     no new non-hostNetwork Pods -- drain the Node to resolve"
+                ),
+                None => eprintln!("fleetr agent: Pod slice mismatch cleared"),
+            }
+            self.mismatch = mismatch;
+        }
+        if self.mismatch.is_none() {
+            self.mismatch_ready_cleared = false;
+        }
+    }
+}
+
+/// Why the slice disagrees with a live container, if it does: a running
+/// container holding a Pod IP outside the slice, or a reserved address
+/// inside it (network, gateway, broadcast). That is the signature of the
+/// slice having changed under live Pods; the agent must not reconfigure
+/// anything under them (docs/networking.md, Addressing).
+fn slice_mismatch(slice: &PodNetwork, running: &[RunningContainer]) -> Option<String> {
+    running
+        .iter()
+        .filter(|c| c.state == ContainerState::Running)
+        .find_map(|c| {
+            let ip = c.pod_ip?;
+            slice.is_reserved(ip).then(|| {
+                format!(
+                    "container {}.{} holds Pod IP {ip}, which is not a usable \
+                     address in the assigned slice {}/{}",
+                    c.key.pod, c.key.container, slice.slice, slice.prefix_len
+                )
+            })
+        })
 }
 
 struct Servers(Vec<Client>);
@@ -303,62 +468,127 @@ where
     }
 }
 
-/// Register the Node if needed and renew its Lease. The Node write is only
-/// registration, a changed capacity (spec), or `ready = true` when not already
-/// ready (status; a plain update keeps the stored status, and create discards a
-/// submitted one). The renewal itself is the Lease write: create the Lease named
-/// after the Node, or rewrite it with `renew_time_ms` stamped on the agent's
-/// clock (`now_ms`). A conflict with a concurrent write is retried from a fresh
-/// read (see [`RENEW_ATTEMPTS`]).
-async fn renew(
-    servers: &Servers,
-    cfg: &AgentConfig,
-    log_address: Option<&str>,
-    now_ms: u64,
-) -> Result<(), ClientError> {
-    retry_on_conflict(RENEW_ATTEMPTS, || {
-        renew_once(servers, cfg, log_address, now_ms)
-    })
-    .await
+/// Outcome of one lease renewal. The Lease write and the Node write are
+/// judged independently: a renewal whose Lease landed counts for fencing
+/// (`lease_renewed`) even when the Node read/write or the bridge ensure
+/// failed, because the controller judges expiry from the Lease alone --
+/// recording it only on full success would fence a live agent whose Node
+/// write keeps conflicting.
+#[derive(Debug)]
+pub struct RenewOutcome {
+    pub lease_renewed: bool,
+    pub error: Option<ClientError>,
 }
 
-async fn renew_once(
+/// Register the Node if needed, learn its Pod slice, ensure the bridge,
+/// move `status.ready` to the desired value, and renew its Lease. The
+/// Node write is registration, a changed capacity (spec), or a ready /
+/// log-address change (status; a plain update keeps the stored status,
+/// and create discards a submitted one). Registration creates the Node
+/// `ready=false` with no slice and does not set it Ready: that waits for
+/// the controller to assign `status.podCidr` and for the ensure to
+/// succeed (see [`NetworkState`]). The renewal itself is the Lease write:
+/// create the Lease named after the Node, or rewrite it with
+/// `renew_time_ms` stamped on the agent's clock (`now_ms`). A conflict
+/// with a concurrent write is retried from a fresh read (see
+/// [`RENEW_ATTEMPTS`]).
+async fn renew<R: ContainerRuntime>(
     servers: &Servers,
     cfg: &AgentConfig,
     log_address: Option<&str>,
     now_ms: u64,
-) -> Result<(), ClientError> {
+    rt: &mut R,
+    network: &mut NetworkState,
+) -> RenewOutcome {
+    let mut left = RENEW_ATTEMPTS.max(1);
+    let mut lease_renewed = false;
+    loop {
+        let outcome = renew_once(servers, cfg, log_address, now_ms, rt, network).await;
+        lease_renewed |= outcome.lease_renewed;
+        match outcome.error {
+            Some(ClientError::Api(ApiError::Conflict { .. } | ApiError::AlreadyExists))
+                if left > 1 =>
+            {
+                left -= 1;
+            }
+            error => {
+                return RenewOutcome {
+                    lease_renewed,
+                    error,
+                }
+            }
+        }
+    }
+}
+
+async fn renew_once<R: ContainerRuntime>(
+    servers: &Servers,
+    cfg: &AgentConfig,
+    log_address: Option<&str>,
+    now_ms: u64,
+    rt: &mut R,
+    network: &mut NetworkState,
+) -> RenewOutcome {
     // Lease first, then the Node: between the two writes the Node is exactly as
     // live as it was before the renewal (not ready, or ready with the previous
     // Lease), never ready with an expired Lease, which a controller pass in
     // that window would mark NotReady and replace its Pods.
-    renew_lease(servers, cfg, now_ms).await?;
+    if let Err(e) = renew_lease(servers, cfg, now_ms).await {
+        return RenewOutcome {
+            lease_renewed: false,
+            error: Some(e),
+        };
+    }
+    let mut outcome = RenewOutcome {
+        lease_renewed: true,
+        error: None,
+    };
     let node = servers
         .try_each(|c| async move { c.get::<Node>(&cfg.node, At::Latest).await })
         .await;
     match node {
         Ok(mut n) => {
+            // Learn the slice and ensure before deciding readiness, so the
+            // desired value below reflects this read, not the last tick's.
+            network.learn_slice(n.status.pod_cidr.as_deref(), cfg.pod_mtu);
+            network.refresh(rt);
+            let desired_ready = network.desired_ready(n.status.ready);
             if n.spec.capacity != cfg.capacity {
                 n.spec.capacity = cfg.capacity;
-                n = servers
+                match servers
                     .try_each(|c| {
                         let n = n.clone();
                         async move { c.update(&n, Some("capacity")).await }
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(updated) => n = updated,
+                    Err(e) => {
+                        outcome.error = Some(e);
+                        return outcome;
+                    }
+                }
             }
-            if !n.status.ready || n.status.log_address.as_deref() != log_address {
-                n.status.ready = true;
+            if n.status.ready != desired_ready || n.status.log_address.as_deref() != log_address {
+                // Mutate the read object: `status.podCidr` is the
+                // controller's, and writing back what was read preserves
+                // it (the API also restores it server-side).
+                n.status.ready = desired_ready;
                 n.status.log_address = log_address.map(String::from);
-                servers
+                if let Err(e) = servers
                     .try_each(|c| {
                         let n = n.clone();
                         async move { c.update_status(&n, Some("ready")).await }
                     })
-                    .await?;
+                    .await
+                {
+                    outcome.error = Some(e);
+                }
             }
         }
         Err(ClientError::Api(ApiError::NotFound)) => {
+            network.learn_slice(None, cfg.pod_mtu);
+            network.refresh(rt);
             let n = Node {
                 metadata: ObjectMeta {
                     name: cfg.node.clone(),
@@ -369,28 +599,68 @@ async fn renew_once(
                     unschedulable: false,
                 },
                 status: NodeStatus {
-                    ready: true,
+                    ready: false,
                     log_address: log_address.map(String::from),
+                    pod_cidr: None,
                 },
             };
-            let mut created = servers
+            let created = servers
                 .try_each(|c| {
                     let n = n.clone();
                     async move { c.create(&n, Some("register")).await }
                 })
-                .await?;
-            created.status.ready = true;
-            created.status.log_address = log_address.map(String::from);
+                .await;
+            match created {
+                Ok(mut created) => {
+                    // Create discards the submitted status; write it back so
+                    // the log address is registered even while the Node
+                    // waits for its slice. Ready stays false.
+                    created.status.ready = false;
+                    created.status.log_address = log_address.map(String::from);
+                    if let Err(e) = servers
+                        .try_each(|c| {
+                            let n = created.clone();
+                            async move { c.update_status(&n, Some("register")).await }
+                        })
+                        .await
+                    {
+                        outcome.error = Some(e);
+                    }
+                }
+                Err(e) => outcome.error = Some(e),
+            }
+        }
+        Err(e) => outcome.error = Some(e),
+    }
+    outcome
+}
+
+/// Clear `status.ready` after a slice mismatch was detected on a tick
+/// between renewals, preserving `status.podCidr` from the read object.
+/// Retried on conflict like a renewal; the caller retries on the next
+/// tick if this still fails.
+async fn clear_ready(
+    servers: &Servers,
+    cfg: &AgentConfig,
+    log_address: Option<&str>,
+) -> Result<(), ClientError> {
+    retry_on_conflict(RENEW_ATTEMPTS, || async move {
+        let mut n = servers
+            .try_each(|c| async move { c.get::<Node>(&cfg.node, At::Latest).await })
+            .await?;
+        if n.status.ready || n.status.log_address.as_deref() != log_address {
+            n.status.ready = false;
+            n.status.log_address = log_address.map(String::from);
             servers
                 .try_each(|c| {
-                    let n = created.clone();
+                    let n = n.clone();
                     async move { c.update_status(&n, Some("ready")).await }
                 })
                 .await?;
         }
-        Err(e) => return Err(e),
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Create or rewrite this Node's Lease object. Only the agent writes its own
@@ -435,6 +705,7 @@ async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Resul
 
 /// One sync pass: containers first, then Pod statuses. Errors are returned for the log;
 /// the next tick starts over from fresh reads.
+#[allow(clippy::too_many_arguments)] // see decide_tick
 pub async fn sync_once<R: ContainerRuntime>(
     servers_cfg: &AgentConfig,
     clients: &[Client],
@@ -442,12 +713,22 @@ pub async fn sync_once<R: ContainerRuntime>(
     state: &mut SyncState,
     runner: &mut impl ProbeRunner,
     lease: &LeaseRenewer,
+    network_ready: bool,
     now_ms: u64,
 ) -> Result<(), ClientError> {
     if lease.fenced(now_ms) {
         // Fence without the API: a partitioned agent cannot list Pods, and must still
         // stop its containers. No Pod-status writes while fenced (see module docs).
-        decide_tick(&servers_cfg.node, &mut [], rt, state, runner, lease, now_ms);
+        decide_tick(
+            &servers_cfg.node,
+            &mut [],
+            rt,
+            state,
+            runner,
+            lease,
+            network_ready,
+            now_ms,
+        );
         return Ok(());
     }
     let servers = Servers(clients.to_vec());
@@ -461,6 +742,7 @@ pub async fn sync_once<R: ContainerRuntime>(
         state,
         runner,
         lease,
+        network_ready,
         now_ms,
     ) {
         // A conflict means the Pod changed since the read; the next pass looks again.
@@ -620,7 +902,8 @@ pub async fn run_until<R: ContainerRuntime>(
         ProbeConfig::default(),
         PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
     );
-    let mut runner = NetProbeRunner::default();
+    let mut runner = NetProbeRunner;
+    let mut network = NetworkState::default();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
@@ -639,11 +922,36 @@ pub async fn run_until<R: ContainerRuntime>(
         }
         if lease.due(now_ms()) {
             // Stamp the renewal with the time the attempt began, not when the response
-            // arrived (see fleetr_agent::lease module docs).
+            // arrived (see fleetr_agent::lease module docs). The Lease write
+            // counts on its own: a Node-write or ensure failure after it
+            // landed must not fence this agent (see RenewOutcome).
             let started = now_ms();
-            match renew(&servers, &cfg, log_address.as_deref(), started).await {
-                Ok(()) => lease.renewed(started),
-                Err(e) => eprintln!("fleetr agent: lease renewal failed: {e:?}"),
+            let outcome = renew(
+                &servers,
+                &cfg,
+                log_address.as_deref(),
+                started,
+                &mut rt,
+                &mut network,
+            )
+            .await;
+            if outcome.lease_renewed {
+                lease.renewed(started);
+            }
+            if let Some(e) = outcome.error {
+                eprintln!("fleetr agent: lease renewal failed: {e:?}");
+            }
+        }
+        // Re-ensure the bridge for the cached slice and re-check live
+        // containers against it before planning any start this tick.
+        // Idempotent, so the renewal tick ensuring twice is harmless.
+        network.refresh(&mut rt);
+        if network.mismatch.is_some() && !network.mismatch_ready_cleared {
+            match clear_ready(&servers, &cfg, log_address.as_deref()).await {
+                Ok(()) => network.mismatch_ready_cleared = true,
+                Err(e) => {
+                    eprintln!("fleetr agent: clearing ready on slice mismatch failed: {e:?}")
+                }
             }
         }
         let now = now_ms();
@@ -663,6 +971,7 @@ pub async fn run_until<R: ContainerRuntime>(
             &mut state,
             &mut runner,
             &lease,
+            network.network_ready(),
             now,
         )
         .await
@@ -690,7 +999,13 @@ mod tests {
     }
 
     impl ProbeRunner for Script {
-        fn run(&mut self, _: &ContainerKey, _: &Probe, _: u64) -> fleetr_agent::ProbeResult {
+        fn run(
+            &mut self,
+            _: &ContainerKey,
+            _: std::net::IpAddr,
+            _: &Probe,
+            _: u64,
+        ) -> fleetr_agent::ProbeResult {
             if self.results.pop_front().unwrap_or(self.default) {
                 Ok(())
             } else {
@@ -761,7 +1076,13 @@ mod tests {
         r: &mut Script,
         now: u64,
     ) -> Vec<Pod> {
-        let writes = decide(NODE, pods, rt, st, r, now);
+        // The fake runtime allocates Pod IPs from the ensured slice, like
+        // the real one; ensure it the way run_until does each tick.
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        let writes = decide(NODE, pods, rt, st, r, true, now);
         for w in &writes {
             let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
             p.unwrap().status = w.status.clone();
@@ -855,6 +1176,7 @@ mod tests {
                 phase: PodPhase::Running,
                 ready: false,
                 container_statuses: Vec::new(),
+                pod_ip: Some("10.244.0.2".into()),
             }
         );
         // It passes: ready.
@@ -865,6 +1187,7 @@ mod tests {
                 phase: PodPhase::Running,
                 ready: true,
                 container_statuses: Vec::new(),
+                pod_ip: Some("10.244.0.2".into()),
             }
         );
         // Unchanged status is not written again; Pods of other nodes are never touched.
@@ -872,6 +1195,7 @@ mod tests {
         assert_eq!(pods[1].status, PodStatus::default());
 
         // First crash: within budget, restarted after the backoff, not ready meanwhile.
+        // No container is running, so no Pod IP is reported until the restart.
         rt.exit(&key(), 1);
         let w = pass(&mut pods, &mut rt, &mut st, &mut r, 400);
         assert_eq!(
@@ -880,6 +1204,7 @@ mod tests {
                 phase: PodPhase::Running,
                 ready: false,
                 container_statuses: Vec::new(),
+                pod_ip: None,
             }
         );
         assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 1_500).is_empty());
@@ -894,6 +1219,7 @@ mod tests {
                 phase: PodPhase::Failed,
                 ready: false,
                 container_statuses: Vec::new(),
+                pod_ip: None,
             }
         );
         assert!(rt.list().is_empty(), "Failed Pod's containers are stopped");
@@ -922,12 +1248,12 @@ mod tests {
         // decide says Failed, but the API write is lost: later lists still say Running.
         let listed = pods.clone();
         let mut tick = listed.clone();
-        let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, 1_400);
+        let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, true, 1_400);
         assert_eq!(w[0].status.phase, PodPhase::Failed);
         assert!(rt.list().is_empty());
         for t in [1_500u64, 1_600, 5_000, 100_000] {
             let mut tick = listed.clone();
-            let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, t);
+            let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, true, t);
             assert!(rt.list().is_empty(), "restarted at {t}: {w:?}");
             // The Failed write is re-emitted, exactly once per Pod.
             assert_eq!(w.len(), 1, "at {t}: {w:?}");
@@ -936,13 +1262,13 @@ mod tests {
         // Once the API lists it Failed the memory is dropped and nothing is written.
         let mut landed = listed.clone();
         landed[0].status.phase = PodPhase::Failed;
-        assert!(decide(NODE, &mut landed, &mut rt, &mut st, &mut r, 100_100).is_empty());
+        assert!(decide(NODE, &mut landed, &mut rt, &mut st, &mut r, true, 100_100).is_empty());
         assert!(st.failed.is_empty());
         // A replaced spec is a new Pod: the old decision does not apply and it starts.
         let mut again = listed.clone();
         again[0].spec.containers[0].image = "img2".into();
         st.failed.insert("a".into(), listed[0].spec.clone());
-        let w = decide(NODE, &mut again, &mut rt, &mut st, &mut r, 200_000);
+        let w = decide(NODE, &mut again, &mut rt, &mut st, &mut r, true, 200_000);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(rt.list().len(), 1);
     }
@@ -1002,11 +1328,19 @@ mod tests {
             &mut self,
             key: &ContainerKey,
             spec: &Container,
+            host_network: bool,
         ) -> Result<(), fleetr_agent::sync::RuntimeError> {
-            self.inner.start(key, spec)?;
+            self.inner.start(key, spec, host_network)?;
             self.starts += 1;
             self.inner.exit(key, 1);
             Ok(())
+        }
+
+        fn ensure_network(
+            &mut self,
+            network: Option<&PodNetwork>,
+        ) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            self.inner.ensure_network(network)
         }
 
         fn stop(&mut self, key: &ContainerKey) -> Result<(), fleetr_agent::sync::RuntimeError> {
@@ -1056,6 +1390,10 @@ mod tests {
         // exits at once; the exit is observed at 200, so the restart is due at
         // 1_200. That run also exits at once, is observed at 1_400, and the next
         // restart is due at 2_400: the tracker survived across all these ticks.
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
         for (now, starts) in [
             (0, 1),
             (200, 1),
@@ -1070,7 +1408,7 @@ mod tests {
             (2_399, 2),
             (2_400, 3),
         ] {
-            decide(NODE, &mut pods, &mut rt, &mut st, &mut r, now);
+            decide(NODE, &mut pods, &mut rt, &mut st, &mut r, true, now);
             assert_eq!(rt.starts, starts, "wrong start count after tick at {now}");
         }
         assert_eq!(st.restarts.restart_count(&key()), 2);
@@ -1084,7 +1422,11 @@ mod tests {
         lease: &LeaseRenewer,
         now: u64,
     ) -> Vec<Pod> {
-        let writes = decide_tick(NODE, pods, rt, st, r, lease, now);
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        let writes = decide_tick(NODE, pods, rt, st, r, lease, true, now);
         for w in &writes {
             let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
             p.unwrap().status = w.status.clone();
@@ -1175,9 +1517,14 @@ mod tests {
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
         };
         let mut rt = FakeRuntime::default();
-        rt.start(&key(), &pod("a", Some(NODE)).spec.containers[0])
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        rt.start(&key(), &pod("a", Some(NODE)).spec.containers[0], false)
             .unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         let mut st = state();
@@ -1190,13 +1537,13 @@ mod tests {
         // only the early-fence branch makes the fenced call below succeed.
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
-        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, 0).await;
+        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, true, 0).await;
         assert!(res.is_err(), "unfenced sync without an API must fail");
         assert_eq!(rt.list().len(), 1, "unfenced sync stopped a container");
 
         // Never renewed (fenced from boot): Ok despite no API, container stopped.
         let lease = LeaseRenewer::new(3_000);
-        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, 100_000).await;
+        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, true, 100_000).await;
         assert!(res.is_ok(), "fenced sync must not need the API: {res:?}");
         assert!(
             rt.list().is_empty(),
@@ -1405,8 +1752,9 @@ mod tests {
     /// `renew_time_ms`) and does not rewrite an already-ready Node; readiness
     /// must land through the status route (a plain update keeps the stored
     /// status, so `ready` would stay false), a changed capacity through the
-    /// spec route without resetting readiness, and a fresh Node must end up
-    /// ready even though create discards a submitted status.
+    /// spec route without resetting readiness, and a fresh Node must stay
+    /// NotReady until the controller assigns its Pod slice, then become
+    /// Ready on the next renewal without losing the assigned slice.
     #[test]
     fn renew_writes_the_lease_and_ready_as_status_and_capacity_as_spec() {
         use fleetr_api::api::{Api, Audit};
@@ -1430,11 +1778,18 @@ mod tests {
                 status: NodeStatus {
                     ready: false,
                     log_address: None,
+                    pod_cidr: None,
                 },
             },
             Audit::new("admin", None),
         )
         .unwrap();
+        // The controller has assigned this Node its slice (create discards
+        // a submitted status, so it lands through the status route).
+        let mut seeded = api.get::<Node>("agent-a", None).unwrap();
+        seeded.status.pod_cidr = Some("10.244.0.0/24".into());
+        api.update_status(seeded, Audit::new("admin", None))
+            .unwrap();
 
         let now = SystemTime::now();
         let validity = Duration::from_secs(3600);
@@ -1466,10 +1821,22 @@ mod tests {
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
-        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 1_000))
-            .unwrap();
+        let mut fake = FakeRuntime::default();
+        let mut network = NetworkState::default();
+        let outcome = rt.block_on(renew(
+            &servers,
+            &cfg,
+            Some("127.0.0.1:7443"),
+            1_000,
+            &mut fake,
+            &mut network,
+        ));
+        assert!(outcome.lease_renewed, "{outcome:?}");
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(network.network_ready(), "slice learned and ensured");
 
         let get = |name: &'static str| {
             rt.block_on(servers.try_each(|c| async move { c.get::<Node>(name, At::Latest).await }))
@@ -1482,6 +1849,11 @@ mod tests {
         let node = get("agent-a");
         assert!(node.status.ready, "ready must land via update_status");
         assert_eq!(
+            node.status.pod_cidr.as_deref(),
+            Some("10.244.0.0/24"),
+            "the agent's status write preserves the assigned slice"
+        );
+        assert_eq!(
             node.status.log_address.as_deref(),
             Some("127.0.0.1:7443"),
             "the log address is registered with readiness"
@@ -1493,8 +1865,18 @@ mod tests {
         // A second renewal rewrites only the Lease: the Node object (already
         // ready, capacity unchanged) keeps its resourceVersion, so Node
         // rewrites no longer carry the lease.
-        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 2_000))
-            .unwrap();
+        let outcome = rt.block_on(renew(
+            &servers,
+            &cfg,
+            Some("127.0.0.1:7443"),
+            2_000,
+            &mut fake,
+            &mut network,
+        ));
+        assert!(
+            outcome.lease_renewed && outcome.error.is_none(),
+            "{outcome:?}"
+        );
         assert_eq!(
             get("agent-a").metadata.resource_version,
             node.metadata.resource_version,
@@ -1520,18 +1902,224 @@ mod tests {
         assert_eq!(node.spec.capacity.cpu_millis, 2_000);
         assert!(node.status.ready, "spec write must keep stored status");
 
-        // Fresh registration: create discards the submitted status, so renew
-        // must follow with a status write for the Node to be ready. An agent
-        // may only create its own Node, so an admin deletes it first.
+        // Fresh registration: the Node is created NotReady with no slice
+        // and renew must not set it Ready -- the scheduler must not bind
+        // Pods to a Node that cannot address them yet. An agent may only
+        // create its own Node, so an admin deletes it first.
         let admin_leaf = ca.issue("admin", now, validity).unwrap();
         let admin_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &admin_leaf).unwrap());
         let admin = Client::new(addr, "node-1", admin_tls).unwrap();
         rt.block_on(admin.delete::<Node>("agent-a", None, Some("test")))
             .unwrap();
-        rt.block_on(renew(&servers, &cfg, Some("127.0.0.1:7443"), 3_000))
-            .unwrap();
-        assert!(get("agent-a").status.ready, "fresh Node must end ready");
+        let mut network = NetworkState::default();
+        let outcome = rt.block_on(renew(
+            &servers,
+            &cfg,
+            Some("127.0.0.1:7443"),
+            3_000,
+            &mut fake,
+            &mut network,
+        ));
+        assert!(
+            outcome.lease_renewed && outcome.error.is_none(),
+            "{outcome:?}"
+        );
+        let node = get("agent-a");
+        assert!(!node.status.ready, "fresh Node waits for its slice");
+        assert_eq!(node.status.pod_cidr, None);
+        assert_eq!(
+            node.status.log_address.as_deref(),
+            Some("127.0.0.1:7443"),
+            "the log address registers even while NotReady"
+        );
+        assert!(!network.network_ready());
         assert_eq!(get_lease("agent-a").spec.renew_time_ms, 3_000);
+
+        // The controller assigns the slice; the next renewal ensures it
+        // and only then sets Ready, preserving the slice.
+        let mut assigned = node;
+        assigned.status.pod_cidr = Some("10.244.1.0/24".into());
+        rt.block_on(admin.update_status(&assigned, Some("controller")))
+            .unwrap();
+        let outcome = rt.block_on(renew(
+            &servers,
+            &cfg,
+            Some("127.0.0.1:7443"),
+            4_000,
+            &mut fake,
+            &mut network,
+        ));
+        assert!(
+            outcome.lease_renewed && outcome.error.is_none(),
+            "{outcome:?}"
+        );
+        let node = get("agent-a");
+        assert!(node.status.ready, "assigned + ensured slice becomes Ready");
+        assert_eq!(node.status.pod_cidr.as_deref(), Some("10.244.1.0/24"));
+        assert!(network.network_ready());
+    }
+
+    /// A runtime whose bridge ensure can be scripted to fail, delegating
+    /// everything else to the fake.
+    #[derive(Default)]
+    struct EnsureFailRuntime {
+        inner: FakeRuntime,
+        fail_ensure: bool,
+    }
+
+    impl ContainerRuntime for EnsureFailRuntime {
+        fn start(
+            &mut self,
+            key: &ContainerKey,
+            spec: &Container,
+            host_network: bool,
+        ) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            self.inner.start(key, spec, host_network)
+        }
+        fn ensure_network(
+            &mut self,
+            network: Option<&PodNetwork>,
+        ) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            if self.fail_ensure {
+                return Err(fleetr_agent::sync::RuntimeError::Other(
+                    "bridge fleetr0 overlaps host route".into(),
+                ));
+            }
+            self.inner.ensure_network(network)
+        }
+        fn stop(&mut self, key: &ContainerKey) -> Result<(), fleetr_agent::sync::RuntimeError> {
+            self.inner.stop(key)
+        }
+        fn list(&self) -> Vec<fleetr_agent::RunningContainer> {
+            self.inner.list()
+        }
+        fn take_output(
+            &mut self,
+            key: &ContainerKey,
+        ) -> Result<Vec<u8>, fleetr_agent::sync::RuntimeError> {
+            self.inner.take_output(key)
+        }
+    }
+
+    #[test]
+    fn network_state_gates_starts_and_ready_on_slice_ensure_and_mismatch() {
+        let mut network = NetworkState::default();
+        let mut rt = EnsureFailRuntime::default();
+        // No slice yet: nothing starts, never Ready.
+        network.refresh(&mut rt);
+        assert!(!network.network_ready());
+        assert!(!network.desired_ready(false));
+        assert!(
+            !network.desired_ready(true),
+            "losing the slice clears ready"
+        );
+
+        // Slice known but the bridge ensure fails: starts stay gated and a
+        // NotReady Node stays NotReady, but an already-Ready Node (agent
+        // restart over adopted Pods) does not flap.
+        network.learn_slice(Some("10.244.0.0/24"), DEFAULT_POD_MTU);
+        rt.fail_ensure = true;
+        network.refresh(&mut rt);
+        assert!(!network.network_ready());
+        assert!(!network.desired_ready(false));
+        assert!(
+            network.desired_ready(true),
+            "ensure failure must not flap ready"
+        );
+
+        // Ensure succeeds: starts allowed, Ready.
+        rt.fail_ensure = false;
+        network.refresh(&mut rt);
+        assert!(network.network_ready());
+        assert!(network.desired_ready(false));
+
+        // A live container outside the slice is a mismatch: starts gated
+        // and ready cleared even though the ensure succeeds.
+        rt.inner
+            .ensure_network(Some(
+                &PodNetwork::parse("10.244.9.0/24", DEFAULT_POD_MTU).unwrap(),
+            ))
+            .unwrap();
+        rt.inner
+            .start(&key(), &pod("a", Some(NODE)).spec.containers[0], false)
+            .unwrap();
+        network.refresh(&mut rt);
+        assert!(!network.network_ready(), "mismatch gates starts");
+        assert!(!network.desired_ready(true), "mismatch clears ready");
+        assert!(
+            network
+                .mismatch
+                .as_deref()
+                .is_some_and(|m| m.contains("10.244.9.2")),
+            "{:?}",
+            network.mismatch
+        );
+
+        // The mismatched container stops: the gate lifts again.
+        rt.inner.stop(&key()).unwrap();
+        network.refresh(&mut rt);
+        assert!(network.network_ready());
+        assert!(network.desired_ready(false));
+    }
+
+    #[test]
+    fn slice_mismatch_names_reserved_and_outside_addresses_only_when_running() {
+        let net = PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap();
+        let running = |ip: &str, state: ContainerState| fleetr_agent::RunningContainer {
+            key: key(),
+            spec: Container::default(),
+            state,
+            pod_ip: Some(ip.parse().unwrap()),
+            host_network: false,
+        };
+        assert!(slice_mismatch(&net, &[running("10.244.0.2", ContainerState::Running)]).is_none());
+        for bad in ["10.244.0.0", "10.244.0.1", "10.244.0.255", "10.244.1.2"] {
+            assert!(
+                slice_mismatch(&net, &[running(bad, ContainerState::Running)]).is_some(),
+                "{bad}"
+            );
+        }
+        // An exited container's retained address is IPAM's concern, not a
+        // live mismatch; host-network containers hold no Pod IP at all.
+        assert!(slice_mismatch(
+            &net,
+            &[running("10.244.1.2", ContainerState::Exited { code: 1 })]
+        )
+        .is_none());
+        let mut host = running("10.244.1.2", ContainerState::Running);
+        host.pod_ip = None;
+        host.host_network = true;
+        assert!(slice_mismatch(&net, &[host]).is_none());
+    }
+
+    #[test]
+    fn decide_gates_non_host_starts_until_the_network_is_ready() {
+        let mut host_pod = pod("h", Some(NODE));
+        host_pod.spec.host_network = true;
+        host_pod.spec.containers[0].readiness = None;
+        let mut net_pod = pod("a", Some(NODE));
+        net_pod.spec.containers[0].readiness = None;
+        let mut pods = vec![net_pod, host_pod];
+        let mut rt = FakeRuntime::default();
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        let mut st = state();
+        let mut r = script();
+        // Slice not ready: the hostNetwork Pod starts, the other waits --
+        // it is not started on the host network as a fallback.
+        decide(NODE, &mut pods, &mut rt, &mut st, &mut r, false, 0);
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].key.pod, "h");
+        assert!(listed[0].host_network && listed[0].pod_ip.is_none());
+        // Once ready, the waiting Pod starts in its own netns with an IP.
+        decide(NODE, &mut pods, &mut rt, &mut st, &mut r, true, 100);
+        let listed = rt.list();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let a = listed.iter().find(|c| c.key.pod == "a").unwrap();
+        assert_eq!(a.pod_ip, Some("10.244.0.2".parse().unwrap()));
     }
 
     /// Pod status against a real API server enforcing identity authorization
@@ -1581,11 +2169,16 @@ mod tests {
             lease_ttl: Duration::from_millis(3_000),
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
         let mut fake = FakeRuntime::default();
-        fake.start(&key(), &p.spec.containers[0]).unwrap();
+        fake.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        fake.start(&key(), &p.spec.containers[0], false).unwrap();
         let mut st = state();
         let mut r = Script {
             results: VecDeque::new(),
@@ -1594,7 +2187,7 @@ mod tests {
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
         rt.block_on(sync_once(
-            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, 0,
+            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, true, 0,
         ))
         .unwrap();
 
@@ -1605,6 +2198,7 @@ mod tests {
                 phase: PodPhase::Running,
                 ready: true,
                 container_statuses: Vec::new(),
+                pod_ip: Some("10.244.0.2".into()),
             },
             "agent Pod status must land through the status route"
         );

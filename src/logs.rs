@@ -282,7 +282,7 @@ mod tests {
             image: "img".into(),
             ..Default::default()
         };
-        rt.start(&key, &spec).unwrap();
+        rt.start(&key, &spec, true).unwrap();
         rt.emit(&key, output);
         assert!(logs.pump(&mut rt).is_empty());
     }

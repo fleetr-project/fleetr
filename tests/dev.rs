@@ -60,6 +60,7 @@ async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStat
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: None,
+        pod_network: fleetr::controller::PodCidrConfig::default(),
     })
     .await
     .unwrap();
@@ -156,6 +157,7 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: None,
+        pod_network: fleetr::controller::PodCidrConfig::default(),
     })
     .await
     .unwrap();
@@ -239,6 +241,7 @@ async fn dev_with_agent_runs_pods_without_a_second_process() {
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: Some("agent-b".to_string()),
+        pod_network: fleetr::controller::PodCidrConfig::default(),
     })
     .await
     .unwrap();

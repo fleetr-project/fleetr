@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use fleetr::oci_runtime;
-use fleetr::{agent, creds, ctl, dev, peer, server};
+use fleetr::{agent, controller, creds, ctl, dev, peer, server};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -119,6 +119,13 @@ struct ServerArgs {
     /// value on every server.
     #[arg(long, default_value_t = server::DEFAULT_RETENTION_REVISIONS)]
     retention_revisions: u64,
+    /// Cluster Pod CIDR each Node's Pod slice is carved from
+    /// (docs/networking.md). Set the same value on every server.
+    #[arg(long, default_value = "10.244.0.0/16")]
+    pod_cidr: String,
+    /// Prefix length of each Node's Pod slice within --pod-cidr.
+    #[arg(long, default_value_t = 24)]
+    node_cidr_mask: u8,
 }
 
 #[derive(Args)]
@@ -148,6 +155,13 @@ struct DevArgs {
     /// Node name (and certificate identity) of the `--with-agent` agent.
     #[arg(long, default_value = dev::AGENT, requires = "with_agent")]
     agent_node: String,
+    /// Cluster Pod CIDR each Node's Pod slice is carved from
+    /// (docs/networking.md), as `fleetr server --pod-cidr`.
+    #[arg(long, default_value = "10.244.0.0/16")]
+    pod_cidr: String,
+    /// Prefix length of each Node's Pod slice within --pod-cidr.
+    #[arg(long, default_value_t = 24)]
+    node_cidr_mask: u8,
 }
 
 #[derive(Args)]
@@ -275,6 +289,16 @@ struct AgentArgs {
     cpu_millis: u64,
     #[arg(long, default_value_t = 4 << 30)]
     memory_bytes: u64,
+    /// MTU of the Pod bridge and veth interfaces (docs/networking.md);
+    /// match the host when it runs jumbo frames or a tunnel.
+    #[arg(long, default_value_t = agent::DEFAULT_POD_MTU)]
+    pod_mtu: u32,
+}
+
+/// Validate `--pod-cidr` / `--node-cidr-mask` at startup, before serving:
+/// a bad range is a startup error, not a controller that never assigns.
+fn pod_network(pod_cidr: &str, node_cidr_mask: u8) -> controller::PodCidrConfig {
+    controller::PodCidrConfig::parse(pod_cidr, node_cidr_mask).unwrap_or_else(|e| fail(e))
 }
 
 fn parse_peer(s: &str) -> Result<(u64, SocketAddr), String> {
@@ -336,6 +360,7 @@ async fn main() {
                 .unwrap_or_else(|e| fail(format!("pki issue: {e}")));
         }
         Command::Server(a) => {
+            let pod_network = pod_network(&a.pod_cidr, a.node_cidr_mask);
             let identity = peer::node_identity(a.id);
             let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
             let leaf = creds::read_leaf(&a.creds, &identity)
@@ -347,6 +372,7 @@ async fn main() {
             }
             let mut cfg = server::NodeConfig::new(a.id, a.data_dir, peers);
             cfg.retention_revisions = a.retention_revisions;
+            cfg.pod_network = pod_network;
             let running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -357,6 +383,9 @@ async fn main() {
             running.wait().await;
         }
         Command::Agent(a) => {
+            if a.pod_mtu == 0 {
+                fail("--pod-mtu must not be 0");
+            }
             if let Some(msg) = oci_unsupported_error(a.runtime, std::env::consts::OS) {
                 fail(msg);
             }
@@ -375,6 +404,7 @@ async fn main() {
                 lease_ttl: Duration::from_secs(3),
                 log_dir: a.log_dir.clone(),
                 log_addr: a.log_addr,
+                pod_mtu: a.pod_mtu,
             };
             match a.runtime {
                 RuntimeKind::Fake => {
@@ -488,6 +518,7 @@ async fn main() {
             }
         }
         Command::Dev(a) => {
+            let pod_network = pod_network(&a.pod_cidr, a.node_cidr_mask);
             let dir = a.dir.unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("fleetr-dev-{}", std::process::id()))
             });
@@ -499,6 +530,7 @@ async fn main() {
                 tick: Duration::from_millis(50),
                 retention_revisions: a.retention_revisions,
                 agent_node: a.with_agent.then_some(a.agent_node.clone()),
+                pod_network,
             };
             let cluster = dev::start(cfg)
                 .await
@@ -553,6 +585,10 @@ mod tests {
             panic!("not dev")
         };
         assert_eq!((a.seed, a.faults, a.port), (9, true, 0));
+        assert_eq!(
+            (a.pod_cidr.as_str(), a.node_cidr_mask),
+            ("10.244.0.0/16", 24)
+        );
         assert!(!a.with_agent);
         assert_eq!(a.agent_node, dev::AGENT);
     }
@@ -575,6 +611,85 @@ mod tests {
         // A node name without the agent it names is a usage error, not a
         // silently ignored flag.
         assert!(Cli::try_parse_from(["fleetr", "dev", "--agent-node", "agent-b"]).is_err());
+    }
+
+    #[test]
+    fn pod_network_flags_parse_on_server_dev_and_agent() {
+        let cli = Cli::try_parse_from([
+            "fleetr",
+            "server",
+            "--id",
+            "1",
+            "--data-dir",
+            "n1",
+            "--creds",
+            "pki",
+            "--peer-addr",
+            "127.0.0.1:7101",
+            "--peer",
+            "1=127.0.0.1:7101",
+            "--pod-cidr",
+            "10.42.0.0/16",
+            "--node-cidr-mask",
+            "25",
+        ])
+        .unwrap_or_else(|e| panic!("server pod flags did not parse: {e}"));
+        let Command::Server(a) = cli.command else {
+            panic!("not server")
+        };
+        assert_eq!(
+            (a.pod_cidr.as_str(), a.node_cidr_mask),
+            ("10.42.0.0/16", 25)
+        );
+        // The parsed pair is what startup validates before serving.
+        assert_eq!(
+            controller::PodCidrConfig::parse(&a.pod_cidr, a.node_cidr_mask)
+                .unwrap()
+                .node_mask,
+            25
+        );
+
+        let cli = Cli::try_parse_from([
+            "fleetr",
+            "dev",
+            "--pod-cidr",
+            "10.42.0.0/16",
+            "--node-cidr-mask",
+            "25",
+        ])
+        .unwrap_or_else(|e| panic!("dev pod flags did not parse: {e}"));
+        let Command::Dev(a) = cli.command else {
+            panic!("not dev")
+        };
+        assert_eq!(
+            (a.pod_cidr.as_str(), a.node_cidr_mask),
+            ("10.42.0.0/16", 25)
+        );
+
+        let base = [
+            "fleetr",
+            "agent",
+            "--runtime",
+            "fake",
+            "--node",
+            "agent-a",
+            "--creds",
+            "pki",
+            "--server",
+            "127.0.0.1:7001=node-1",
+        ];
+        let cli =
+            Cli::try_parse_from(base).unwrap_or_else(|e| panic!("agent flags did not parse: {e}"));
+        let Command::Agent(a) = cli.command else {
+            panic!("not agent")
+        };
+        assert_eq!(a.pod_mtu, agent::DEFAULT_POD_MTU);
+        let cli = Cli::try_parse_from(base.iter().copied().chain(["--pod-mtu", "1450"]))
+            .unwrap_or_else(|e| panic!("agent --pod-mtu did not parse: {e}"));
+        let Command::Agent(a) = cli.command else {
+            panic!("not agent")
+        };
+        assert_eq!(a.pod_mtu, 1450);
     }
 
     #[test]
