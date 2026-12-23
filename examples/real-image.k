@@ -13,9 +13,10 @@
 # manifest also applies against `fleetr dev --with-agent`, where the fake
 # runtime reaches Running as bookkeeping only and pulls nothing.
 #
-# There is deliberately no readiness probe: Pod networking does not exist
-# yet (fleetr-runtime#14) and probes dial 127.0.0.1 on the agent host, so a
-# `tcp.port = 80` probe would test the host, not this container.
+# There is deliberately no readiness probe: probes dial the Pod IP
+# (docs/networking.md), so a `tcp.port = 80` probe would test this
+# container on a real agent -- but against `fleetr dev --with-agent`
+# nothing actually listens, and the Pod would never become Ready.
 #
 # Pin a digest (`docker.io/library/nginx@sha256:<digest>`) instead of a tag
 # when the exact image bytes matter; tags can move between pulls under the

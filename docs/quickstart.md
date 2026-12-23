@@ -34,6 +34,13 @@ Two things to know before you apply anything:
 - Without `--with-agent` there is no agent, so applied Deployments stay
   `Pending`. `fleetr dev` then prints the separate `fleetr agent` command to
   run instead.
+- Pod networking follows [networking.md](networking.md): the leader assigns
+  the agent's Node a slice of the cluster Pod CIDR (`--pod-cidr`, default
+  `10.244.0.0/16`, carved by `--node-cidr-mask`, default 24; both also on
+  `fleetr server`), the Node becomes Ready only once its slice is assigned
+  and ensured, and each Pod gets an address from that slice in its own
+  network namespace unless its spec sets `hostNetwork`. With the fake
+  runtime the addresses are bookkeeping, like everything else it reports.
 
 If ports 7001–7003 are taken, add `--port <PORT>` (the nodes use `PORT`,
 `PORT+1`, `PORT+2`; `--port 0` picks free ports and the printed `ctl` command

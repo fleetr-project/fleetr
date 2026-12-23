@@ -9,6 +9,17 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Pod networking: Pods run in their own network namespace with an IP
+  from their Node's slice of the cluster Pod CIDR instead of sharing
+  the host network (`hostNetwork: true` in the Pod spec opts back into
+  host networking). New flags: `fleetr server`/`fleetr dev`
+  `--pod-cidr` (default `10.244.0.0/16`) and `--node-cidr-mask`
+  (default 24), `fleetr agent --pod-mtu` (default 1500). A Node
+  reports Ready only after its slice is assigned and ensured, probes
+  dial the Pod IP, and the Pod IP is reported in Pod status. Pod IPs
+  are reachable on the same Node only; there is no NAT egress yet
+  (docs/networking.md).
+
 - Release tarballs for Linux x86_64, aarch64 and s390x (glibc 2.17
   floor), plus static musl builds for x86_64, aarch64, riscv64gc and
   powerpc64le, all cross-compiled on `ubuntu-latest`. No macOS,

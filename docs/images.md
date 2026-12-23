@@ -51,9 +51,10 @@ ctl delete deployment web --reason "real image example done"
 
 The first start pulls the image into the cache; later starts of the
 same image are cache hits under the default pull policy. There is no
-readiness probe in the example on purpose: Pod networking does not
-exist yet (fleetr-runtime#14) and probes dial `127.0.0.1` on the agent
-host, so a port probe would test the host, not the container.
+readiness probe in the example on purpose: probes dial the Pod IP
+(docs/networking.md), so a port probe would test the container on a
+real agent, but against `fleetr dev --with-agent` nothing actually
+listens and the Pod would never become Ready.
 
 The same manifest against the development cluster exercises the
 control plane only — nothing is pulled or executed:

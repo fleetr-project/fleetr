@@ -54,18 +54,33 @@
 //! failure is a start failure like any other below: visible exited
 //! listing plus the error in the Pod logs, retried after backoff.
 //!
+//! Pod networking (docs/networking.md): the agent hands the adapter the
+//! Node slice through `ensure_network`, which ensures the bridge in the
+//! runtime. A non-`hostNetwork` start then allocates the Pod IP from the
+//! container records (`fleetr_runtime::ipam` over
+//! `Runtime::record_allocations`, plus in-memory reservations for starts
+//! in flight): a live sibling container means `Network::Join` into its
+//! netns, otherwise `Network::New` with the Pod's retained or lowest free
+//! address. No slice, a corrupt record, or an exhausted slice fails the
+//! start visibly like any other start failure -- never a silent fall back
+//! to host networking. `hostNetwork` starts are `Network::Host` and need
+//! no slice.
+//!
 //! shortcut: `oci-layout:` starts still re-unpack per container and the
 //! tree is removed on stop; only registry images go through the cache.
 
+use fleetr_agent::net::PodNetwork;
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
 use fleetr_api::types::{Container, Resources};
 use fleetr_runtime::cache::{DockerConfig, ImageCache, PullPolicy, RegistryCredentials};
+use fleetr_runtime::ipam::{self, IpamError, RecordAllocation};
 use fleetr_runtime::oci::ImageConfig;
 use fleetr_runtime::registry::{HttpTransport, ImageReference, Transport};
-use fleetr_runtime::{Limits, Runtime, Spec, State};
+use fleetr_runtime::{Info, Ipv4Net, Limits, Network, Runtime, Spec, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,9 +107,14 @@ const SPECS_FILE: &str = "adapter-specs.json";
 pub(crate) trait InnerRuntime {
     fn start(&mut self, id: &str, spec: &Spec) -> std::io::Result<()>;
     fn stop(&mut self, id: &str, grace: Duration) -> std::io::Result<()>;
-    /// `(id, state)` of every registered container, running or exited.
-    fn list(&self) -> Vec<(String, State)>;
+    /// Every registered container, running or exited, with its Pod IP.
+    fn list(&self) -> Vec<Info>;
     fn log_path(&self, id: &str) -> Option<PathBuf>;
+    /// Idempotently create the Pod bridge holding `gateway` for `slice`.
+    fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()>;
+    /// Rescan the container records for their Pod IP claims; a corrupt
+    /// record is an [`IpamError`], never a guess.
+    fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError>;
 }
 
 impl InnerRuntime for Runtime {
@@ -106,15 +126,20 @@ impl InnerRuntime for Runtime {
         Runtime::stop(self, id, grace)
     }
 
-    fn list(&self) -> Vec<(String, State)> {
+    fn list(&self) -> Vec<Info> {
         Runtime::list(self)
-            .into_iter()
-            .map(|i| (i.id, i.state))
-            .collect()
     }
 
     fn log_path(&self, id: &str) -> Option<PathBuf> {
         Runtime::log_path(self, id)
+    }
+
+    fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()> {
+        Runtime::ensure_bridge(self, slice, gateway, mtu)
+    }
+
+    fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
+        Runtime::record_allocations(self)
     }
 }
 
@@ -145,6 +170,16 @@ pub struct OciRuntime<R = Runtime> {
     transport: Arc<dyn Transport + Send + Sync>,
     /// Pull settings override; `None` reads the environment per start.
     pull: Option<PullSettings>,
+    /// The Node slice the agent last handed to `ensure_network`. Stored
+    /// even when ensuring the bridge failed, so a direct start's error
+    /// names the real cause (the missing bridge) instead of claiming no
+    /// slice was assigned; the agent gates starts on the ensure outcome
+    /// anyway.
+    network: Option<PodNetwork>,
+    /// Pod -> IP reserved by a start in flight, held only for the
+    /// duration of the inner start: on success the container record holds
+    /// the address, on failure no record exists and the IP is reusable.
+    reservations: BTreeMap<String, Ipv4Addr>,
 }
 
 /// How registry images are pulled: policy, credentials for the image's
@@ -187,6 +222,9 @@ impl PullSettings {
 /// table persistence, or the inner runtime refusing the resolved spec).
 struct FailedStart {
     spec: Container,
+    /// The network mode the start was attempted with, so the exited
+    /// listing does not look like a mode flip to the sync plan.
+    host_network: bool,
     error: String,
     /// Whether `take_output` already returned the error into the Pod logs.
     reported: bool,
@@ -269,6 +307,8 @@ fn resolve_spec(
                 env: spec.env.clone(),
                 working_dir: PathBuf::new(),
                 limits,
+                // Network mode and Pod grouping are stamped by `start`.
+                ..Spec::default()
             },
             None,
         )),
@@ -381,6 +421,8 @@ fn spec_from_image_config(
         env,
         working_dir: PathBuf::from(cfg.working_dir),
         limits,
+        // Network mode and Pod grouping are stamped by `start`.
+        ..Spec::default()
     })
 }
 
@@ -434,7 +476,7 @@ impl<R> OciRuntime<R> {
         R: InnerRuntime,
     {
         let listed: std::collections::BTreeSet<String> =
-            rt.list().into_iter().map(|(cid, _)| cid).collect();
+            rt.list().into_iter().map(|info| info.id).collect();
         let (mut specs, mut digests) = load_specs(&path);
         specs.retain(|key, _| listed.contains(&id(key)));
         digests.retain(|key, _| specs.contains_key(key));
@@ -461,6 +503,8 @@ impl<R> OciRuntime<R> {
             failed: BTreeMap::new(),
             transport: Arc::new(HttpTransport),
             pull: None,
+            network: None,
+            reservations: BTreeMap::new(),
         }
     }
 
@@ -514,6 +558,8 @@ impl<R> OciRuntime<R> {
             failed: BTreeMap::new(),
             transport: Arc::new(HttpTransport),
             pull: None,
+            network: None,
+            reservations: BTreeMap::new(),
         }
     }
 }
@@ -589,8 +635,110 @@ fn load_specs(
     (specs, digests)
 }
 
+/// Decide how a start joins the network, from the record snapshot.
+///
+/// `hostNetwork` is [`Network::Host`] and consults nothing: a corrupt
+/// record or a missing slice must not block a Pod that needs no Pod IP.
+/// Otherwise the slice must be known -- without one the start fails
+/// visibly rather than falling back to the host network -- and the
+/// snapshot must be readable, because the allocated set is exactly the
+/// records and guessing around a corrupt one could double-allocate.
+///
+/// A live sibling container of the Pod (record present, process alive,
+/// holding a Pod IP) means [`Network::Join`] against the lowest container
+/// name among the live siblings: one netns per Pod, whichever member
+/// happens to restart. Only with no live sibling is it [`Network::New`],
+/// with the Pod's retained address when records remain or the lowest free
+/// one otherwise. The returned address, when present, is the reservation
+/// the caller holds for the duration of the inner start.
+fn choose_network(
+    host_network: bool,
+    snapshot: Result<Vec<RecordAllocation>, IpamError>,
+    network: Option<&PodNetwork>,
+    pod: &str,
+    container: &str,
+    reservations: &BTreeMap<String, Ipv4Addr>,
+) -> Result<(Network, Option<Ipv4Addr>), String> {
+    if host_network {
+        return Ok((Network::Host, None));
+    }
+    let network = network.ok_or_else(|| {
+        format!(
+            "cannot start {pod}.{container}: no Pod network slice is assigned \
+             and ensured for this Node yet (status.podCidr); \
+             non-hostNetwork Pods do not fall back to host networking"
+        )
+    })?;
+    let records =
+        snapshot.map_err(|e| format!("cannot allocate a Pod IP for {pod}.{container}: {e}"))?;
+    let allocated = ipam::allocated(&records)
+        .map_err(|e| format!("cannot allocate a Pod IP for {pod}.{container}: {e}"))?;
+    let sibling = records
+        .iter()
+        .filter(|r| r.pod == pod && r.live && r.pod_ip.is_some())
+        .filter(|r| r.container.as_deref() != Some(container))
+        .min_by(|a, b| {
+            a.container
+                .as_deref()
+                .unwrap_or(&a.id)
+                .cmp(b.container.as_deref().unwrap_or(&b.id))
+        });
+    if let Some(sibling) = sibling {
+        let sibling_id = match &sibling.container {
+            Some(name) => format!("{pod}.{name}"),
+            None => sibling.id.clone(),
+        };
+        return Ok((Network::Join { sibling_id }, None));
+    }
+    let slice = Ipv4Net::new(network.slice, network.prefix_len).ok_or_else(|| {
+        format!(
+            "cannot start {pod}.{container}: slice {}/{} is not a usable Pod slice",
+            network.slice, network.prefix_len
+        )
+    })?;
+    let ip = ipam::lowest_free(slice, network.gateway, &allocated, reservations, pod)
+        .map_err(|e| format!("cannot allocate a Pod IP for {pod}.{container}: {e}"))?;
+    Ok((
+        Network::New {
+            ip,
+            gateway: network.gateway,
+            mtu: network.mtu,
+            prefix_len: network.prefix_len,
+        },
+        Some(ip),
+    ))
+}
+
 impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
-    fn start(&mut self, key: &ContainerKey, spec: &Container) -> Result<(), RuntimeError> {
+    fn ensure_network(&mut self, network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
+        match network {
+            None => {
+                self.network = None;
+                Ok(())
+            }
+            Some(net) => {
+                // Stored before ensuring, and kept on failure: see the
+                // `network` field docs.
+                self.network = Some(*net);
+                let slice = Ipv4Net::new(net.slice, net.prefix_len).ok_or_else(|| {
+                    other(format!(
+                        "slice {}/{} is not a usable Pod slice",
+                        net.slice, net.prefix_len
+                    ))
+                })?;
+                self.rt
+                    .ensure_bridge(slice, net.gateway, net.mtu)
+                    .map_err(other)
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        key: &ContainerKey,
+        spec: &Container,
+        host_network: bool,
+    ) -> Result<(), RuntimeError> {
         if self.specs.contains_key(key) || self.failed.contains_key(key) {
             return Err(RuntimeError::AlreadyExists(key.clone()));
         }
@@ -604,6 +752,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 key.clone(),
                 FailedStart {
                     spec: spec.clone(),
+                    host_network,
                     error: error.clone(),
                     reported: false,
                 },
@@ -612,7 +761,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         };
         let referenced =
             referenced_manifests(self.state_dir.as_deref(), &self.specs, &self.digests);
-        let (run, digest) = match resolve_spec(
+        let (mut run, digest) = match resolve_spec(
             self.state_dir.as_deref(),
             key,
             spec,
@@ -623,6 +772,35 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             Ok(run) => run,
             Err(error) => return fail(self, error),
         };
+        // Stamp the Pod grouping into the record (the id alone is
+        // ambiguous when names contain dots) and decide the network mode
+        // from the records on disk. A hostNetwork start consults no
+        // records at all.
+        run.pod = Some(key.pod.clone());
+        run.container = Some(key.container.clone());
+        let snapshot = if host_network {
+            Ok(Vec::new())
+        } else {
+            self.rt.record_allocations()
+        };
+        let (network, reservation) = match choose_network(
+            host_network,
+            snapshot,
+            self.network.as_ref(),
+            &key.pod,
+            &key.container,
+            &self.reservations,
+        ) {
+            Ok(chosen) => chosen,
+            Err(error) => return fail(self, error),
+        };
+        run.network = network;
+        if let Some(ip) = reservation {
+            self.reservations.insert(key.pod.clone(), ip);
+        }
+        // From here every exit path releases the reservation: on success
+        // the container record holds the address, on failure no record
+        // exists and the IP is immediately reusable.
         // Persist the spec before starting, mirroring the runtime's
         // record-before-release: a crash after the start must still find
         // the spec on restart, or the adopted container looks like an
@@ -635,6 +813,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         if let Err(e) = self.persist_specs() {
             self.specs.remove(key);
             self.digests.remove(key);
+            self.reservations.remove(&key.pod);
             return fail(self, format!("persist spec table: {e}"));
         }
         if let Err(e) = self.rt.start(&id(key), &run) {
@@ -643,7 +822,8 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             // the failure here instead. If some runtime did register it
             // despite the error, keep the spec so `list` reports that
             // container once, under its real spec, not twice.
-            if self.rt.list().iter().any(|(cid, _)| cid == &id(key)) {
+            self.reservations.remove(&key.pod);
+            if self.rt.list().iter().any(|info| info.id == id(key)) {
                 return Err(other(e));
             }
             self.specs.remove(key);
@@ -655,6 +835,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             }
             return fail(self, format!("start container: {e}"));
         }
+        self.reservations.remove(&key.pod);
         self.read.insert(key.clone(), 0);
         Ok(())
     }
@@ -669,7 +850,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
         // A container the runtime still registers but we hold no spec for
         // (adapter/runtime divergence, surfaced by `list`) is stoppable too.
-        let registered = self.rt.list().iter().any(|(cid, _)| cid == &id(key));
+        let registered = self.rt.list().iter().any(|info| info.id == id(key));
         if !self.specs.contains_key(key) && !registered {
             return Err(RuntimeError::NotFound(key.clone()));
         }
@@ -697,19 +878,33 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
     }
 
     fn list(&self) -> Vec<RunningContainer> {
-        let states: BTreeMap<String, State> = self.rt.list().into_iter().collect();
+        let infos: BTreeMap<String, Info> = self
+            .rt
+            .list()
+            .into_iter()
+            .map(|i| (i.id.clone(), i))
+            .collect();
+        // A live non-hostNetwork container always holds a Pod IP (the
+        // record is written before the workload runs), and a hostNetwork
+        // or legacy pre-networking container never does, so the mode is
+        // read off the address. An exited non-host container keeps its
+        // recorded IP until the record is removed, which is also what
+        // reserves the address against reuse.
         let mut out: Vec<RunningContainer> = self
             .specs
             .iter()
             .filter_map(|(key, spec)| {
-                let state = match states.get(&id(key))? {
+                let info = infos.get(&id(key))?;
+                let state = match info.state {
                     State::Running => ContainerState::Running,
-                    State::Exited(code) => ContainerState::Exited { code: *code },
+                    State::Exited(code) => ContainerState::Exited { code },
                 };
                 Some(RunningContainer {
                     key: key.clone(),
                     spec: spec.clone(),
                     state,
+                    pod_ip: info.pod_ip,
+                    host_network: info.pod_ip.is_none(),
                 })
             })
             .collect();
@@ -719,32 +914,42 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         // the placeholder never equals a wanted spec, so the sync plan
         // stops the orphan (which `stop` accepts) before any `Start`.
         let known: std::collections::BTreeSet<String> = self.specs.keys().map(id).collect();
-        for (cid, state) in &states {
+        for (cid, info) in &infos {
             if known.contains(cid) {
                 continue;
             }
-            let Some((pod, container)) = cid.rsplit_once('.') else {
-                continue;
+            // Prefer the recorded Pod grouping; the id parse is the
+            // best-effort fallback for legacy records without it.
+            let (pod, container) = match (&info.pod, &info.container) {
+                (Some(pod), Some(container)) => (pod.clone(), container.clone()),
+                _ => {
+                    let Some((pod, container)) = cid.rsplit_once('.') else {
+                        continue;
+                    };
+                    if pod.is_empty() || container.is_empty() {
+                        continue;
+                    }
+                    (pod.to_string(), container.to_string())
+                }
             };
-            if pod.is_empty() || container.is_empty() {
-                continue;
-            }
-            let code = match state {
-                State::Exited(code) => *code,
+            let code = match info.state {
+                State::Exited(code) => code,
                 // Still running, but its spec is unknown, so it cannot be
                 // kept; -1 marks "no exit code" while forcing a stop.
                 State::Running => -1,
             };
             out.push(RunningContainer {
                 key: ContainerKey {
-                    pod: pod.to_string(),
-                    container: container.to_string(),
+                    pod,
+                    container: container.clone(),
                 },
                 spec: Container {
-                    name: container.to_string(),
+                    name: container,
                     ..Container::default()
                 },
                 state: ContainerState::Exited { code },
+                pod_ip: info.pod_ip,
+                host_network: info.pod_ip.is_none(),
             });
         }
         // Start failures list as exited under the wanted spec
@@ -755,6 +960,8 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 key: key.clone(),
                 spec: failed.spec.clone(),
                 state: ContainerState::Exited { code: -1 },
+                pod_ip: None,
+                host_network: failed.host_network,
             });
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -859,6 +1066,13 @@ mod tests {
         started: Vec<Spec>,
         /// Log file reported for every container, if set.
         log: Option<PathBuf>,
+        /// Record claims maintained from starts/stops, as the real
+        /// runtime's record rescan would report them.
+        records: Vec<RecordAllocation>,
+        /// Scripted `record_allocations` failure (corrupt record).
+        allocations_error: Option<IpamError>,
+        /// Scripted `ensure_bridge` failure message.
+        ensure_error: Option<String>,
     }
 
     impl InnerRuntime for FakeRuntime {
@@ -879,6 +1093,22 @@ mod tests {
             self.containers.insert(id.to_string(), State::Running);
             self.started_limits.push(spec.limits);
             self.started.push(spec.clone());
+            let pod_ip = match &spec.network {
+                Network::Host => None,
+                Network::New { ip, .. } => Some(*ip),
+                Network::Join { sibling_id } => self
+                    .records
+                    .iter()
+                    .find(|r| &r.id == sibling_id)
+                    .and_then(|r| r.pod_ip),
+            };
+            self.records.push(RecordAllocation {
+                id: id.to_string(),
+                pod: spec.pod.clone().unwrap_or_else(|| id.to_string()),
+                container: spec.container.clone(),
+                pod_ip,
+                live: true,
+            });
             Ok(())
         }
 
@@ -895,18 +1125,52 @@ mod tests {
                 return Err(std::io::Error::other("cgroup leaf removal failed"));
             }
             self.containers.remove(id);
+            self.records.retain(|r| r.id != id);
             Ok(())
         }
 
-        fn list(&self) -> Vec<(String, State)> {
+        fn list(&self) -> Vec<Info> {
             self.containers
                 .iter()
-                .map(|(id, state)| (id.clone(), *state))
+                .map(|(id, state)| {
+                    let record = self.records.iter().find(|r| &r.id == id);
+                    Info {
+                        id: id.clone(),
+                        pid: 0,
+                        state: *state,
+                        pod: record.and_then(|r| r.container.as_ref().map(|_| r.pod.clone())),
+                        container: record.and_then(|r| r.container.clone()),
+                        pod_ip: record.and_then(|r| r.pod_ip),
+                    }
+                })
                 .collect()
         }
 
         fn log_path(&self, _id: &str) -> Option<PathBuf> {
             self.log.clone()
+        }
+
+        fn ensure_bridge(
+            &self,
+            slice: Ipv4Net,
+            gateway: Ipv4Addr,
+            mtu: u32,
+        ) -> std::io::Result<()> {
+            // The fake is shared by reference here, like the real
+            // runtime; calls are recorded through the adapter tests'
+            // own fields instead. Only the scripted failure matters.
+            let _ = (slice, gateway, mtu);
+            match &self.ensure_error {
+                Some(e) => Err(std::io::Error::other(e.clone())),
+                None => Ok(()),
+            }
+        }
+
+        fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
+            match &self.allocations_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(self.records.clone()),
+            }
         }
     }
 
@@ -932,7 +1196,7 @@ mod tests {
             fail_stops: 1,
             ..FakeRuntime::default()
         });
-        rt.start(&key(), &spec()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
 
         // Cleanup fails once: the key must stay listed (exited) so the sync
         // plan retries Stop instead of issuing a Start that the runtime
@@ -944,14 +1208,14 @@ mod tests {
         assert_eq!(listed[0].spec, spec());
         assert_eq!(listed[0].state, ContainerState::Exited { code: 1 });
         assert!(matches!(
-            rt.start(&key(), &spec()),
+            rt.start(&key(), &spec(), true),
             Err(RuntimeError::AlreadyExists(_))
         ));
 
         // The retry succeeds and the same key is startable again.
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
-        rt.start(&key(), &spec()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
     }
 
@@ -994,7 +1258,7 @@ mod tests {
             },
             ..spec()
         };
-        rt.start(&key(), &limited).unwrap();
+        rt.start(&key(), &limited, true).unwrap();
         assert_eq!(
             rt.rt.started_limits,
             vec![Limits {
@@ -1020,7 +1284,7 @@ mod tests {
 
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
-        rt.start(&key(), &spec()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
     }
 
     #[test]
@@ -1035,7 +1299,7 @@ mod tests {
             log: Some(log.clone()),
             ..FakeRuntime::default()
         });
-        rt.start(&key(), &spec()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
 
         assert_eq!(rt.take_output(&key()).unwrap(), b"first\n");
         // Drained output is truncated away, so the runtime log file cannot
@@ -1076,7 +1340,7 @@ mod tests {
 
         // First agent process: start the container (spec persisted first).
         let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
-        first.start(&key(), &spec()).unwrap();
+        first.start(&key(), &spec(), true).unwrap();
         // The container outlives the agent: the runtime a restarted agent
         // constructs re-adopts it (fleetr-runtime#12), modeled here by a
         // fresh fake still listing it as running.
@@ -1094,7 +1358,7 @@ mod tests {
         assert_eq!(listed[0].state, ContainerState::Running);
         assert!(
             matches!(
-                restarted.start(&key(), &spec()),
+                restarted.start(&key(), &spec(), true),
                 Err(RuntimeError::AlreadyExists(_))
             ),
             "adoption must not duplicate the container"
@@ -1113,7 +1377,7 @@ mod tests {
         // A leftover entry (crash between persisting and starting, or a
         // stop whose table rewrite failed) for a container that is gone.
         let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
-        first.start(&key(), &spec()).unwrap();
+        first.start(&key(), &spec(), true).unwrap();
         drop(first);
 
         // Restarted agent, but the container died while it was down and
@@ -1121,7 +1385,7 @@ mod tests {
         // wedged by the stale entry.
         let mut restarted = OciRuntime::with_specs_path(FakeRuntime::default(), path);
         assert!(restarted.list().is_empty());
-        restarted.start(&key(), &spec()).unwrap();
+        restarted.start(&key(), &spec(), true).unwrap();
         assert_eq!(restarted.list()[0].state, ContainerState::Running);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1215,7 +1479,7 @@ mod tests {
         // The spec omits command and overrides one config env var.
         let mut wanted = oci_spec(&layout);
         wanted.env = [("GREETING".to_string(), "from-spec".to_string())].into();
-        rt.start(&key(), &wanted).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
 
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         assert_eq!(rt.list()[0].spec, wanted, "listed under the wanted spec");
@@ -1250,7 +1514,7 @@ mod tests {
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
         let mut wanted = oci_spec(&layout);
         wanted.command = vec!["/w".into(), "debug".into()];
-        rt.start(&key(), &wanted).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(rt.rt.started[0].args, ["/w", "debug"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1264,7 +1528,7 @@ mod tests {
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
 
         let wanted = oci_spec(&layout);
-        let err = rt.start(&key(), &wanted).unwrap_err();
+        let err = rt.start(&key(), &wanted, true).unwrap_err();
         assert!(format!("{err:?}").contains("unpack oci-layout"), "{err:?}");
         // Visible state: listed exited under the wanted spec (backoff and
         // restart counting key off exactly this), not absent.
@@ -1279,7 +1543,7 @@ mod tests {
         assert!(rt.take_output(&key()).unwrap().is_empty());
         // A second start without a stop is refused, like a real container.
         assert!(matches!(
-            rt.start(&key(), &wanted),
+            rt.start(&key(), &wanted, true),
             Err(RuntimeError::AlreadyExists(_))
         ));
 
@@ -1288,7 +1552,7 @@ mod tests {
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
         let fixed = layout_fixture(&dir, serde_json::json!({ "Entrypoint": ["/w"] }));
-        rt.start(&key(), &oci_spec(&fixed)).unwrap();
+        rt.start(&key(), &oci_spec(&fixed), true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1298,7 +1562,7 @@ mod tests {
         let dir = specs_dir("oci-noentry");
         let layout = layout_fixture(&dir, serde_json::json!({}));
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
-        assert!(rt.start(&key(), &oci_spec(&layout)).is_err());
+        assert!(rt.start(&key(), &oci_spec(&layout), true).is_err());
         assert_eq!(rt.list()[0].state, ContainerState::Exited { code: -1 });
         let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
         assert!(out.contains("no Entrypoint/Cmd"), "{out}");
@@ -1319,7 +1583,7 @@ mod tests {
             dir.join(SPECS_FILE),
         );
         let wanted = oci_spec(&layout);
-        let err = rt.start(&key(), &wanted).unwrap_err();
+        let err = rt.start(&key(), &wanted, true).unwrap_err();
         assert!(format!("{err:?}").contains("exec /missing"), "{err:?}");
         assert!(rt.rt.containers.is_empty(), "nothing registered inside");
         // Visible state, exactly once: listed exited under the wanted
@@ -1334,7 +1598,7 @@ mod tests {
         assert!(out.contains("exec /missing"), "{out}");
         assert!(rt.take_output(&key()).unwrap().is_empty());
         assert!(matches!(
-            rt.start(&key(), &wanted),
+            rt.start(&key(), &wanted, true),
             Err(RuntimeError::AlreadyExists(_))
         ));
 
@@ -1343,7 +1607,7 @@ mod tests {
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
         assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
-        rt.start(&key(), &wanted).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         assert_eq!(rt.rt.started.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1358,7 +1622,7 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), blocker.join(SPECS_FILE));
-        let err = rt.start(&key(), &spec()).unwrap_err();
+        let err = rt.start(&key(), &spec(), true).unwrap_err();
         assert!(format!("{err:?}").contains("persist spec table"), "{err:?}");
         let listed = rt.list();
         assert_eq!(listed.len(), 1);
@@ -1367,7 +1631,7 @@ mod tests {
         let out = String::from_utf8(rt.take_output(&key()).unwrap()).unwrap();
         assert!(out.contains("persist spec table"), "{out}");
         assert!(matches!(
-            rt.start(&key(), &spec()),
+            rt.start(&key(), &spec(), true),
             Err(RuntimeError::AlreadyExists(_))
         ));
         rt.stop(&key()).unwrap();
@@ -1487,7 +1751,7 @@ mod tests {
             image: "ghcr.io/owner/app".into(),
             ..Container::default()
         };
-        rt.start(&key(), &wanted).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         let started = rt.rt.started[0].clone();
         assert_eq!(started.args, vec!["/w".to_owned()], "image Entrypoint runs");
@@ -1507,7 +1771,7 @@ mod tests {
             pod: "web-1".into(),
             container: "main".into(),
         };
-        rt.start(&other, &wanted).unwrap();
+        rt.start(&other, &wanted, true).unwrap();
         assert_eq!(
             fixture.count("/manifests/"),
             1,
@@ -1531,7 +1795,7 @@ mod tests {
             image: "ghcr.io/owner/missing".into(),
             ..Container::default()
         };
-        let err = rt.start(&key(), &wanted).unwrap_err();
+        let err = rt.start(&key(), &wanted, true).unwrap_err();
         assert!(format!("{err:?}").contains("pull image"), "{err:?}");
         assert!(rt.rt.containers.is_empty(), "nothing registered inside");
         let listed = rt.list();
@@ -1561,7 +1825,7 @@ mod tests {
         let mut rt = registry_runtime(&dir, fixture.clone());
         rt.pull.as_mut().unwrap().policy = PullPolicy::Always;
         // A starts on v1.
-        rt.start(&key(), &wanted).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
         let v1_rootfs = rt.rt.started[0].rootfs.clone();
         assert_eq!(std::fs::read(v1_rootfs.join("w")).unwrap(), b"v1-bytes");
         // B starts after the tag moved: v2, and the ref index now
@@ -1571,7 +1835,7 @@ mod tests {
             pod: "web-1".into(),
             container: "main".into(),
         };
-        rt.start(&other_key, &wanted).unwrap();
+        rt.start(&other_key, &wanted, true).unwrap();
         let v2_rootfs = rt.rt.started[1].rootfs.clone();
         assert_ne!(v1_rootfs, v2_rootfs);
         assert_eq!(
@@ -1604,7 +1868,7 @@ mod tests {
             image: "ghcr.io/owner/other".into(),
             ..Container::default()
         };
-        rt.start(&third_key, &third).unwrap();
+        rt.start(&third_key, &third, true).unwrap();
         assert!(
             v1_rootfs.join("w").exists(),
             "v1 rootfs of adopted container A survives eviction"
@@ -1614,5 +1878,297 @@ mod tests {
             "v2 rootfs of adopted container B survives eviction"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn record(
+        id: &str,
+        pod: &str,
+        container: Option<&str>,
+        ip: Option<&str>,
+        live: bool,
+    ) -> RecordAllocation {
+        RecordAllocation {
+            id: id.into(),
+            pod: pod.into(),
+            container: container.map(String::from),
+            pod_ip: ip.map(|ip| ip.parse().unwrap()),
+            live,
+        }
+    }
+
+    fn slice() -> PodNetwork {
+        PodNetwork::parse("10.244.0.0/24", 1500).unwrap()
+    }
+
+    #[test]
+    fn choose_network_host_join_and_new() {
+        let none = BTreeMap::new();
+        // Host consults nothing: no slice and a corrupt snapshot do not
+        // block a Pod that needs no Pod IP.
+        let corrupt = Err(IpamError::CorruptRecord {
+            id: "x.y".into(),
+            reason: "bad".into(),
+        });
+        assert_eq!(
+            choose_network(true, corrupt, None, "web", "main", &none).unwrap(),
+            (Network::Host, None)
+        );
+        // No slice: visible failure, never a host-network fallback.
+        let err = choose_network(false, Ok(vec![]), None, "web", "main", &none).unwrap_err();
+        assert!(err.contains("no Pod network slice"), "{err}");
+        // Fresh Pod: New with the lowest free address (.2; .0/.1 reserved).
+        let (network, reservation) =
+            choose_network(false, Ok(vec![]), Some(&slice()), "web", "main", &none).unwrap();
+        assert_eq!(
+            network,
+            Network::New {
+                ip: "10.244.0.2".parse().unwrap(),
+                gateway: "10.244.0.1".parse().unwrap(),
+                mtu: 1500,
+                prefix_len: 24,
+            }
+        );
+        assert_eq!(reservation, Some("10.244.0.2".parse().unwrap()));
+        // Live sibling: Join it, no new allocation.
+        let records = vec![record(
+            "web.main",
+            "web",
+            Some("main"),
+            Some("10.244.0.2"),
+            true,
+        )];
+        assert_eq!(
+            choose_network(false, Ok(records), Some(&slice()), "web", "side", &none).unwrap(),
+            (
+                Network::Join {
+                    sibling_id: "web.main".into()
+                },
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn choose_network_joins_the_lowest_live_sibling() {
+        let none = BTreeMap::new();
+        // Two live siblings plus a dead one with a lower name: the lowest
+        // *live* container name wins, deterministically.
+        let records = vec![
+            record("web.zed", "web", Some("zed"), Some("10.244.0.2"), true),
+            record("web.alpha", "web", Some("alpha"), Some("10.244.0.2"), true),
+            record("web.aaa", "web", Some("aaa"), Some("10.244.0.2"), false),
+        ];
+        assert_eq!(
+            choose_network(false, Ok(records), Some(&slice()), "web", "main", &none)
+                .unwrap()
+                .0,
+            Network::Join {
+                sibling_id: "web.alpha".into()
+            }
+        );
+        // A live record of the very container being started is not its own
+        // sibling; with no other sibling it is New at the retained address
+        // (and the inner start then refuses the duplicate id visibly).
+        let records = vec![record(
+            "web.main",
+            "web",
+            Some("main"),
+            Some("10.244.0.2"),
+            true,
+        )];
+        assert!(matches!(
+            choose_network(false, Ok(records), Some(&slice()), "web", "main", &none)
+                .unwrap()
+                .0,
+            Network::New { .. }
+        ));
+    }
+
+    #[test]
+    fn choose_network_retains_the_pod_address_and_skips_taken_ones() {
+        let none = BTreeMap::new();
+        // Dead records remain: the Pod keeps its address on restart even
+        // though lower addresses are free, and another Pod does not get it.
+        let records = vec![record(
+            "web.main",
+            "web",
+            Some("main"),
+            Some("10.244.0.7"),
+            false,
+        )];
+        let (network, _) = choose_network(
+            false,
+            Ok(records.clone()),
+            Some(&slice()),
+            "web",
+            "main",
+            &none,
+        )
+        .unwrap();
+        assert!(
+            matches!(network, Network::New { ip, .. } if ip == "10.244.0.7".parse::<Ipv4Addr>().unwrap())
+        );
+        let (network, _) =
+            choose_network(false, Ok(records), Some(&slice()), "db", "main", &none).unwrap();
+        assert!(
+            matches!(network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
+        );
+        // An in-memory reservation counts as held exactly like a record.
+        let reservations: BTreeMap<String, Ipv4Addr> =
+            [("db".to_string(), "10.244.0.2".parse().unwrap())].into();
+        let (network, _) = choose_network(
+            false,
+            Ok(vec![]),
+            Some(&slice()),
+            "cache",
+            "main",
+            &reservations,
+        )
+        .unwrap();
+        assert!(
+            matches!(network, Network::New { ip, .. } if ip == "10.244.0.3".parse::<Ipv4Addr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn choose_network_exhaustion_and_corruption_fail_visibly() {
+        let none = BTreeMap::new();
+        // /30: .2 is the only Pod address and it is taken.
+        let tiny = PodNetwork::parse("10.244.0.0/30", 1500).unwrap();
+        let records = vec![record(
+            "web.main",
+            "web",
+            Some("main"),
+            Some("10.244.0.2"),
+            true,
+        )];
+        let err = choose_network(false, Ok(records), Some(&tiny), "db", "main", &none).unwrap_err();
+        assert!(err.contains("exhausted"), "{err}");
+        assert!(err.contains("db.main"), "{err}");
+        // A corrupt record blocks allocation and is named, so the operator
+        // knows which directory to remove.
+        let corrupt = Err(IpamError::CorruptRecord {
+            id: "web.main".into(),
+            reason: "unparseable".into(),
+        });
+        let err = choose_network(false, corrupt, Some(&slice()), "db", "main", &none).unwrap_err();
+        assert!(err.contains("web.main"), "{err}");
+        // Conflicting IPs inside one Pod are corruption too, not a choice.
+        let records = vec![
+            record("web.main", "web", Some("main"), Some("10.244.0.2"), true),
+            record("web.side", "web", Some("side"), Some("10.244.0.9"), false),
+        ];
+        let err =
+            choose_network(false, Ok(records), Some(&slice()), "db", "main", &none).unwrap_err();
+        assert!(err.contains("conflicting"), "{err}");
+    }
+
+    #[test]
+    fn non_host_start_allocates_joins_and_lists_the_pod_ip() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime::default());
+        // Without an ensured slice the start fails visibly and lists
+        // exited under its network mode, not running on the host network.
+        let err = rt.start(&key(), &spec(), false).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("no Pod network slice"),
+            "{err:?}"
+        );
+        let listed = rt.list();
+        assert_eq!(listed[0].state, ContainerState::Exited { code: -1 });
+        assert!(!listed[0].host_network && listed[0].pod_ip.is_none());
+        rt.stop(&key()).unwrap();
+
+        rt.ensure_network(Some(&slice())).unwrap();
+        rt.start(&key(), &spec(), false).unwrap();
+        let started = &rt.rt.started[0];
+        assert_eq!(started.pod.as_deref(), Some("web-0"));
+        assert_eq!(started.container.as_deref(), Some("main"));
+        assert!(
+            matches!(started.network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
+        );
+        assert!(
+            rt.reservations.is_empty(),
+            "record holds the IP after start"
+        );
+        let listed = rt.list();
+        assert_eq!(listed[0].pod_ip, Some("10.244.0.2".parse().unwrap()));
+        assert!(!listed[0].host_network);
+
+        // A sibling container of the same Pod joins the same netns/IP.
+        let side = ContainerKey {
+            pod: "web-0".into(),
+            container: "side".into(),
+        };
+        let mut side_spec = spec();
+        side_spec.name = "side".into();
+        rt.start(&side, &side_spec, false).unwrap();
+        assert_eq!(
+            rt.rt.started[1].network,
+            Network::Join {
+                sibling_id: "web-0.main".into()
+            }
+        );
+        let listed = rt.list();
+        assert!(listed
+            .iter()
+            .all(|c| c.pod_ip == Some("10.244.0.2".parse().unwrap())));
+
+        // Another Pod gets the next address; a hostNetwork Pod gets none
+        // and lists as host networking.
+        let other = ContainerKey {
+            pod: "db-0".into(),
+            container: "main".into(),
+        };
+        rt.start(&other, &spec(), false).unwrap();
+        assert!(
+            matches!(rt.rt.started[2].network, Network::New { ip, .. } if ip == "10.244.0.3".parse::<Ipv4Addr>().unwrap())
+        );
+        let host = ContainerKey {
+            pod: "hosty".into(),
+            container: "main".into(),
+        };
+        rt.start(&host, &spec(), true).unwrap();
+        assert_eq!(rt.rt.started[3].network, Network::Host);
+        let listed = rt.list();
+        let hosty = listed.iter().find(|c| c.key.pod == "hosty").unwrap();
+        assert!(hosty.host_network && hosty.pod_ip.is_none());
+    }
+
+    #[test]
+    fn failed_non_host_start_releases_the_reservation() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime {
+            fail_starts: 1,
+            ..FakeRuntime::default()
+        });
+        rt.ensure_network(Some(&slice())).unwrap();
+        assert!(rt.start(&key(), &spec(), false).is_err());
+        assert!(
+            rt.reservations.is_empty(),
+            "failed start must not hold the IP"
+        );
+        // The retry after the plan's stop reuses the same lowest address:
+        // no record was written, so nothing reserves it.
+        rt.stop(&key()).unwrap();
+        rt.start(&key(), &spec(), false).unwrap();
+        assert!(
+            matches!(rt.rt.started[0].network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn ensure_network_failure_is_visible_and_the_slice_is_kept() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime {
+            ensure_error: Some("bridge fleetr0 overlaps host route".into()),
+            ..FakeRuntime::default()
+        });
+        let err = rt.ensure_network(Some(&slice())).unwrap_err();
+        assert!(format!("{err:?}").contains("overlaps"), "{err:?}");
+        // The slice is stored despite the failure, so a direct start is
+        // attempted as New (and fails in the runtime on the missing
+        // bridge) instead of claiming no slice was assigned.
+        assert_eq!(rt.network, Some(slice()));
+        // Clearing the slice forgets it; non-host starts fail visibly again.
+        rt.ensure_network(None).unwrap();
+        assert_eq!(rt.network, None);
+        assert!(rt.start(&key(), &spec(), false).is_err());
     }
 }

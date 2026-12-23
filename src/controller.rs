@@ -2,7 +2,10 @@
 //!
 //! The decisions come from [`fleetr_ctrl::reconcile`] and [`fleetr_sched::schedule`]; this
 //! module adds the two things they leave to the host: the lease clock ([`LeaseTracker`])
-//! and the writes ([`run_pass`]).
+//! and the writes ([`run_pass`]). It also assigns each Node its Pod CIDR
+//! slice (`status.podCidr`, docs/networking.md): the lowest free slice of
+//! the cluster Pod CIDR, written once and never reassigned while the Node
+//! object exists.
 //!
 //! Leases. A Node's agent renews its lease by writing the `Kind::Lease` object named
 //! after the Node (`Lease { metadata, spec.renew_time_ms }`); `renew_time_ms` is
@@ -16,9 +19,64 @@
 //! or readiness write extends a dead agent's lease.
 
 use fleetr_api::http::{Client, ClientError};
-use fleetr_api::types::{Deployment, Lease, Node, Pod, Volume, VolumeClaim};
+use fleetr_api::types::{parse_ipv4_cidr, Deployment, Lease, Node, Pod, Volume, VolumeClaim};
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+
+/// How the cluster Pod CIDR is carved into per-Node slices
+/// (docs/networking.md, Addressing): `cluster`/`prefix_len` is the whole
+/// range (`--pod-cidr`, default `10.244.0.0/16`) and each Node gets one
+/// slice of `node_mask` bits (`--node-cidr-mask`, default 24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodCidrConfig {
+    pub cluster: Ipv4Addr,
+    pub prefix_len: u8,
+    pub node_mask: u8,
+}
+
+impl Default for PodCidrConfig {
+    fn default() -> Self {
+        PodCidrConfig {
+            cluster: Ipv4Addr::new(10, 244, 0, 0),
+            prefix_len: 16,
+            node_mask: 24,
+        }
+    }
+}
+
+impl PodCidrConfig {
+    /// Parse a `--pod-cidr` value with its `--node-cidr-mask`. The cluster
+    /// address must be the network address (host bits zero), and the mask
+    /// must leave each slice a gateway and at least one Pod address:
+    /// `prefix_len <= node_mask <= 30`.
+    pub fn parse(cluster_cidr: &str, node_mask: u8) -> Result<Self, String> {
+        let (cluster, prefix_len) = parse_ipv4_cidr(cluster_cidr).ok_or_else(|| {
+            format!(
+                "--pod-cidr {cluster_cidr:?} is not an IPv4 CIDR with zero host bits \
+                 (for example 10.244.0.0/16)"
+            )
+        })?;
+        if node_mask < prefix_len {
+            return Err(format!(
+                "--node-cidr-mask {node_mask} is smaller than the --pod-cidr \
+                 prefix length {prefix_len}: a Node slice cannot be wider \
+                 than the cluster Pod CIDR"
+            ));
+        }
+        if node_mask > 30 {
+            return Err(format!(
+                "--node-cidr-mask {node_mask} leaves no room for a gateway \
+                 and a Pod address in a Node slice (maximum 30)"
+            ));
+        }
+        Ok(PodCidrConfig {
+            cluster,
+            prefix_len,
+            node_mask,
+        })
+    }
+}
 
 /// One write the leader should make.
 // `CreatePod` carries a whole `Pod`, which grew past clippy's size threshold
@@ -28,6 +86,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Step {
+    /// Assign a Node its Pod CIDR slice (`status.podCidr`).
+    AssignPodCidr {
+        name: String,
+        cidr: String,
+    },
     MarkNodeNotReady(String),
     DeletePod(String),
     CreatePod(Pod),
@@ -50,14 +113,20 @@ pub enum Step {
 /// than writing counts that are already stale; but it never blocks binds, or a
 /// Deployment whose status counts differ would starve scheduling on every pass.
 /// Binds do not change the counts, so the two run together.
-pub fn plan_pass(s: &State) -> Vec<Step> {
-    let mut steps = Vec::new();
+pub fn plan_pass(s: &State, pod_network: &PodCidrConfig) -> Vec<Step> {
+    // Slice assignment rides along with every pass, ahead of reconcile:
+    // a Node without a slice stays NotReady and unschedulable, so letting
+    // reconcile's early return starve assignment would wedge a fresh Node
+    // behind unrelated Pod churn. The writes are independent (distinct
+    // Node objects, CAS on resourceVersion), so they compose safely.
+    let mut steps = assign_pod_cidrs(&s.nodes, pod_network);
+    let mut reconcile_steps = Vec::new();
     let mut status_steps = Vec::new();
     for a in reconcile(s) {
         match a {
-            Action::MarkNodeNotReady { node } => steps.push(Step::MarkNodeNotReady(node)),
-            Action::DeletePod { name } => steps.push(Step::DeletePod(name)),
-            Action::CreatePod(p) => steps.push(Step::CreatePod(p)),
+            Action::MarkNodeNotReady { node } => reconcile_steps.push(Step::MarkNodeNotReady(node)),
+            Action::DeletePod { name } => reconcile_steps.push(Step::DeletePod(name)),
+            Action::CreatePod(p) => reconcile_steps.push(Step::CreatePod(p)),
             Action::UpdateDeploymentStatus {
                 name,
                 replicas,
@@ -69,17 +138,80 @@ pub fn plan_pass(s: &State) -> Vec<Step> {
             }),
         }
     }
-    if !steps.is_empty() {
+    if !reconcile_steps.is_empty() {
+        steps.extend(reconcile_steps);
         return steps;
     }
-    let mut steps: Vec<Step> = fleetr_sched::schedule(&s.nodes, &s.pods)
+    let binds: Vec<Step> = fleetr_sched::schedule(&s.nodes, &s.pods)
         .into_iter()
         .map(|b| Step::Bind {
             pod: b.pod,
             node: b.node,
         })
         .collect();
+    steps.extend(binds);
     steps.extend(status_steps);
+    steps
+}
+
+/// The slice assignments for Nodes that have none yet: Nodes with
+/// `status.pod_cidr == None`, in name order, each get the lowest slice of
+/// the cluster CIDR that overlaps no existing slice and no slice reserved
+/// earlier in this pass. Overlap, not equality: an existing slice written
+/// under a different mask (an operator edit, a previous `--node-cidr-mask`)
+/// still excludes every candidate it intersects. A Node that already has a
+/// slice is never reassigned, even one outside the configured range or
+/// unparseable -- renumbering under live Pods is an operator drain, not a
+/// controller decision (docs/networking.md). Exhaustion (or a config whose
+/// mask is wider than the cluster range, which `PodCidrConfig::parse`
+/// rejects but a hand-built config could carry) plans no step for the
+/// remaining Nodes; they stay NotReady until a Node object is deleted.
+fn assign_pod_cidrs(nodes: &[Node], cfg: &PodCidrConfig) -> Vec<Step> {
+    if cfg.prefix_len > 32 || cfg.node_mask < cfg.prefix_len || cfg.node_mask > 32 {
+        return Vec::new();
+    }
+    // Existing slices as [start, end) address ranges. An unparseable value
+    // reserves nothing we can compute, but its Node is still never
+    // reassigned (it is not in the unassigned set below).
+    let mut taken: Vec<(u64, u64)> = nodes
+        .iter()
+        .filter_map(|n| n.status.pod_cidr.as_deref())
+        .filter_map(parse_ipv4_cidr)
+        .map(|(addr, prefix)| {
+            let start = u64::from(u32::from(addr));
+            (start, start + (1u64 << (32 - prefix)))
+        })
+        .collect();
+    // Mask off any host bits a hand-built config carries; `parse` already
+    // rejects them, so this only keeps the arithmetic honest.
+    let cluster_start = u64::from(u32::from(cfg.cluster)) & !((1u64 << (32 - cfg.prefix_len)) - 1);
+    let cluster_end = cluster_start + (1u64 << (32 - cfg.prefix_len));
+    let slice_size = 1u64 << (32 - cfg.node_mask);
+    let mut unassigned: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| n.status.pod_cidr.is_none())
+        .collect();
+    unassigned.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let mut steps = Vec::new();
+    for node in unassigned {
+        let mut candidate = cluster_start;
+        while candidate + slice_size <= cluster_end {
+            let end = candidate + slice_size;
+            if taken
+                .iter()
+                .all(|&(start, taken_end)| end <= start || candidate >= taken_end)
+            {
+                taken.push((candidate, end));
+                steps.push(Step::AssignPodCidr {
+                    name: node.metadata.name.clone(),
+                    cidr: format!("{}/{}", Ipv4Addr::from(candidate as u32), cfg.node_mask),
+                });
+                break;
+            }
+            candidate += slice_size;
+        }
+        // No free slice: plan nothing for this Node (exhaustion above).
+    }
     steps
 }
 
@@ -158,6 +290,7 @@ pub async fn run_pass(
     tracker: &mut LeaseTracker,
     now_ms: u64,
     lease_ttl_ms: u64,
+    pod_network: &PodCidrConfig,
 ) -> Result<PassReport, ClientError> {
     use fleetr_api::http::At;
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
@@ -183,8 +316,21 @@ pub async fn run_pass(
     // Node revisions this pass's binds landed at: a second bind to the same Node
     // must expect the revision the first bind returned, not the listed one.
     let mut bound_node_versions: BTreeMap<String, u64> = BTreeMap::new();
-    for step in plan_pass(&state) {
+    for step in plan_pass(&state, pod_network) {
         let res: Result<(), ClientError> = match &step {
+            Step::AssignPodCidr { name, cidr } => {
+                let Some(node) = state.nodes.iter().find(|n| &n.metadata.name == name) else {
+                    continue;
+                };
+                // Mutate the listed object so the rest of the status
+                // (ready, logAddress) is preserved; the listed
+                // resourceVersion is the CAS expectation, so a concurrent
+                // write conflicts, counts as a lost race, and the next
+                // pass recomputes from a fresh list.
+                let mut node = node.clone();
+                node.status.pod_cidr = Some(cidr.clone());
+                client.update_status(&node, reason).await.map(|_| ())
+            }
             Step::MarkNodeNotReady(name) => {
                 let Some(node) = state.nodes.iter().find(|n| &n.metadata.name == name) else {
                     continue;
@@ -289,6 +435,9 @@ mod tests {
             status: NodeStatus {
                 ready: true,
                 log_address: None,
+                // Already assigned, so passes in tests that are not about
+                // slice assignment plan no AssignPodCidr step.
+                pod_cidr: Some("10.244.0.0/24".into()),
             },
         }
     }
@@ -339,14 +488,20 @@ mod tests {
 
     #[test]
     fn missing_pods_are_created_before_anything_is_bound() {
-        let steps = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10));
+        let steps = plan_pass(
+            &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
+            &PodCidrConfig::default(),
+        );
         assert_eq!(steps.len(), 2);
         assert!(steps.iter().all(|s| matches!(s, Step::CreatePod(_))));
     }
 
     #[test]
     fn unscheduled_pods_are_bound_once_reconcile_is_quiet() {
-        let first = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10));
+        let first = plan_pass(
+            &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
+            &PodCidrConfig::default(),
+        );
         let pods: Vec<Pod> = first
             .into_iter()
             .map(|s| match s {
@@ -357,7 +512,10 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect();
-        let steps = plan_pass(&state(vec![node("n1", 5)], pods, &[("n1", 0)], 10));
+        let steps = plan_pass(
+            &state(vec![node("n1", 5)], pods, &[("n1", 0)], 10),
+            &PodCidrConfig::default(),
+        );
         // Both binds land in this pass; the stale status counts (0/0 observed
         // as 2 live, 0 ready) ride along instead of blocking scheduling.
         assert_eq!(
@@ -384,7 +542,7 @@ mod tests {
         // the observed counts, nothing else.
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         assert_eq!(
-            plan_pass(&s),
+            plan_pass(&s, &PodCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 replicas: 2,
@@ -395,11 +553,15 @@ mod tests {
         // no repeated status writes.
         s.deployments[0].status.replicas = 2;
         s.deployments[0].status.ready_replicas = 2;
-        assert!(plan_pass(&s).is_empty(), "{:?}", plan_pass(&s));
+        assert!(
+            plan_pass(&s, &PodCidrConfig::default()).is_empty(),
+            "{:?}",
+            plan_pass(&s, &PodCidrConfig::default())
+        );
         // One Pod not ready: ready_replicas drops, replicas does not.
         s.pods[0].status.ready = false;
         assert_eq!(
-            plan_pass(&s),
+            plan_pass(&s, &PodCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 replicas: 2,
@@ -411,20 +573,23 @@ mod tests {
     /// The Deployment's two Pods as a pass creates them (owner recorded), then
     /// Running on n1.
     fn owned_pods() -> Vec<Pod> {
-        plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10))
-            .into_iter()
-            .map(|s| match s {
-                Step::CreatePod(mut p) => {
-                    assert!(p.metadata.owner.is_some(), "created Pod records its owner");
-                    p.metadata.resource_version = 7;
-                    p.spec.node_name = Some("n1".into());
-                    p.status.phase = fleetr_api::types::PodPhase::Running;
-                    p.status.ready = true;
-                    p
-                }
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect()
+        plan_pass(
+            &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
+            &PodCidrConfig::default(),
+        )
+        .into_iter()
+        .map(|s| match s {
+            Step::CreatePod(mut p) => {
+                assert!(p.metadata.owner.is_some(), "created Pod records its owner");
+                p.metadata.resource_version = 7;
+                p.spec.node_name = Some("n1".into());
+                p.status.phase = fleetr_api::types::PodPhase::Running;
+                p.status.ready = true;
+                p
+            }
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect()
     }
 
     #[test]
@@ -433,7 +598,7 @@ mod tests {
         s.deployments.clear();
         s.created_revs.clear();
         assert_eq!(
-            plan_pass(&s),
+            plan_pass(&s, &PodCidrConfig::default()),
             vec![
                 Step::DeletePod("web-0".into()),
                 Step::DeletePod("web-1".into())
@@ -450,7 +615,7 @@ mod tests {
         s.deployments[0].metadata.resource_version = 25;
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
-        let steps = plan_pass(&s);
+        let steps = plan_pass(&s, &PodCidrConfig::default());
         let deleted: Vec<&str> = steps
             .iter()
             .filter_map(|s| match s {
@@ -485,7 +650,7 @@ mod tests {
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
         assert!(
-            !plan_pass(&s)
+            !plan_pass(&s, &PodCidrConfig::default())
                 .iter()
                 .any(|s| matches!(s, Step::DeletePod(_))),
             "current incarnation's Pods must not be collected"
@@ -507,7 +672,7 @@ mod tests {
             s.created_revs
         );
         assert!(
-            !plan_pass(&s)
+            !plan_pass(&s, &PodCidrConfig::default())
                 .iter()
                 .any(|s| matches!(s, Step::DeletePod(_))),
             "Pods of a Deployment with unknown create revision must not be collected"
@@ -520,9 +685,15 @@ mod tests {
 
     #[test]
     fn an_expired_lease_marks_the_node_not_ready() {
-        let steps = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 3000));
+        let steps = plan_pass(
+            &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 3000),
+            &PodCidrConfig::default(),
+        );
         assert_eq!(steps[0], Step::MarkNodeNotReady("n1".into()));
-        let fresh = plan_pass(&state(vec![node("n1", 5)], vec![], &[("n1", 0)], 2999));
+        let fresh = plan_pass(
+            &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 2999),
+            &PodCidrConfig::default(),
+        );
         assert!(!fresh.contains(&Step::MarkNodeNotReady("n1".into())));
     }
 
@@ -549,7 +720,7 @@ mod tests {
                 condition: Condition::Ready,
             });
             s.volumes = volumes;
-            plan_pass(&s)
+            plan_pass(&s, &PodCidrConfig::default())
         };
         // Fully live chain: the Deployment's Pods are created.
         let steps = gated(vec![volume(&["n1"])], vec![node("n1", 5)], &[("n1", 0)]);
@@ -589,6 +760,9 @@ mod tests {
             .unwrap();
         let mut ready = created;
         ready.status.ready = true;
+        // Seed the slice assignment is not the subject of these tests;
+        // without it the first pass would also write AssignPodCidr.
+        ready.status.pod_cidr = Some("10.244.0.0/24".into());
         api.update_status(ready, Audit::new("admin", None)).unwrap();
         api.create(deployment(2), Audit::new("admin", None))
             .unwrap();
@@ -616,14 +790,26 @@ mod tests {
         let mut tracker = LeaseTracker::default();
         // First pass creates the Deployment's two Pods; the lease clock starts.
         let report = rt
-            .block_on(run_pass(&client, &mut tracker, 1_000, 3_000))
+            .block_on(run_pass(
+                &client,
+                &mut tracker,
+                1_000,
+                3_000,
+                &PodCidrConfig::default(),
+            ))
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
         assert_eq!(tracker.leases()["n1"], 1_000);
         // Second pass binds both Pods to n1 in the same pass, and writes the
         // Deployment status (2 live, 0 ready) alongside the binds.
         let report = rt
-            .block_on(run_pass(&client, &mut tracker, 1_100, 3_000))
+            .block_on(run_pass(
+                &client,
+                &mut tracker,
+                1_100,
+                3_000,
+                &PodCidrConfig::default(),
+            ))
             .unwrap();
         assert_eq!(
             report,
@@ -641,8 +827,14 @@ mod tests {
         );
         // The binds moved the Node's resourceVersion, but no Lease was written,
         // so observing the Node on the next pass does not renew the lease.
-        rt.block_on(run_pass(&client, &mut tracker, 2_000, 3_000))
-            .unwrap();
+        rt.block_on(run_pass(
+            &client,
+            &mut tracker,
+            2_000,
+            3_000,
+            &PodCidrConfig::default(),
+        ))
+        .unwrap();
         assert_eq!(
             tracker.leases()["n1"],
             1_000,
@@ -662,20 +854,38 @@ mod tests {
             },
         };
         rt.block_on(client.create(&lease, Some("lease"))).unwrap();
-        rt.block_on(run_pass(&client, &mut tracker, 2_100, 3_000))
-            .unwrap();
+        rt.block_on(run_pass(
+            &client,
+            &mut tracker,
+            2_100,
+            3_000,
+            &PodCidrConfig::default(),
+        ))
+        .unwrap();
         assert_eq!(tracker.leases()["n1"], 2_100, "Lease write renews");
 
         // One millisecond before expiry the Node stays Ready...
-        rt.block_on(run_pass(&client, &mut tracker, 5_099, 3_000))
-            .unwrap();
+        rt.block_on(run_pass(
+            &client,
+            &mut tracker,
+            5_099,
+            3_000,
+            &PodCidrConfig::default(),
+        ))
+        .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
         assert!(node.status.ready, "fresh Lease keeps the Node Ready");
 
         // ...and at expiry the expired Lease marks it NotReady, even though
         // binds rewrote the Node object in the meantime.
-        rt.block_on(run_pass(&client, &mut tracker, 5_100, 3_000))
-            .unwrap();
+        rt.block_on(run_pass(
+            &client,
+            &mut tracker,
+            5_100,
+            3_000,
+            &PodCidrConfig::default(),
+        ))
+        .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
         assert!(!node.status.ready, "expired Lease marks the Node NotReady");
     }
@@ -684,7 +894,10 @@ mod tests {
     fn already_bound_pods_are_not_rebound() {
         // owned_pods() are Running on n1; a pass over them must plan no Bind
         // step (only the stale Deployment status counts may be written).
-        let steps = plan_pass(&state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10));
+        let steps = plan_pass(
+            &state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10),
+            &PodCidrConfig::default(),
+        );
         assert!(
             !steps.iter().any(|s| matches!(s, Step::Bind { .. })),
             "already-bound Pods must not be re-bound: {steps:?}"
@@ -711,6 +924,9 @@ mod tests {
             .unwrap();
         let mut ready = created;
         ready.status.ready = true;
+        // Seed the slice assignment is not the subject of these tests;
+        // without it the first pass would also write AssignPodCidr.
+        ready.status.pod_cidr = Some("10.244.0.0/24".into());
         api.update_status(ready, Audit::new("admin", None)).unwrap();
         api.create(deployment(2), Audit::new("admin", None))
             .unwrap();
@@ -737,8 +953,14 @@ mod tests {
 
         let mut tracker = LeaseTracker::default();
         // First pass creates the Deployment's two Pods.
-        rt.block_on(run_pass(&client, &mut tracker, 1_000, 3_000))
-            .unwrap();
+        rt.block_on(run_pass(
+            &client,
+            &mut tracker,
+            1_000,
+            3_000,
+            &PodCidrConfig::default(),
+        ))
+        .unwrap();
         let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
         let listed = pods.iter().find(|p| p.metadata.name == "web-0").unwrap();
         let listed_rv = listed.metadata.resource_version;
@@ -809,6 +1031,9 @@ mod tests {
             .unwrap();
         let mut ready = created;
         ready.status.ready = true;
+        // Seed the slice assignment is not the subject of these tests;
+        // without it the first pass would also write AssignPodCidr.
+        ready.status.pod_cidr = Some("10.244.0.0/24".into());
         api.update_status(ready, Audit::new("admin", None)).unwrap();
         api.create(deployment(2), Audit::new("admin", None))
             .unwrap();
@@ -835,8 +1060,14 @@ mod tests {
 
         let mut tracker = LeaseTracker::default();
         let mut pass = |now_ms: u64| {
-            rt.block_on(run_pass(&client, &mut tracker, now_ms, 3_000))
-                .unwrap()
+            rt.block_on(run_pass(
+                &client,
+                &mut tracker,
+                now_ms,
+                3_000,
+                &PodCidrConfig::default(),
+            ))
+            .unwrap()
         };
         let pod_names = |client: &Client| {
             let (mut pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
@@ -916,6 +1147,9 @@ mod tests {
             .unwrap();
         let mut ready = created;
         ready.status.ready = true;
+        // Seed the slice assignment is not the subject of these tests;
+        // without it the first pass would also write AssignPodCidr.
+        ready.status.pod_cidr = Some("10.244.0.0/24".into());
         api.update_status(ready, Audit::new("admin", None)).unwrap();
         api.create(deployment(2), Audit::new("admin", None))
             .unwrap();
@@ -942,8 +1176,14 @@ mod tests {
 
         let mut tracker = LeaseTracker::default();
         let mut pass = |now_ms: u64| {
-            rt.block_on(run_pass(&client, &mut tracker, now_ms, 3_000))
-                .unwrap()
+            rt.block_on(run_pass(
+                &client,
+                &mut tracker,
+                now_ms,
+                3_000,
+                &PodCidrConfig::default(),
+            ))
+            .unwrap()
         };
         let get_deployment = |client: &Client| {
             rt.block_on(client.get::<Deployment>("web", At::Latest))
@@ -987,6 +1227,202 @@ mod tests {
         assert_eq!(
             get_deployment(&client).metadata.resource_version,
             d.metadata.resource_version
+        );
+    }
+
+    fn node_with_cidr(name: &str, cidr: Option<&str>) -> Node {
+        let mut n = node(name, 5);
+        n.status.pod_cidr = cidr.map(String::from);
+        n
+    }
+
+    fn assignments(nodes: Vec<Node>, cfg: &PodCidrConfig) -> Vec<Step> {
+        assign_pod_cidrs(&nodes, cfg)
+    }
+
+    #[test]
+    fn pod_cidr_config_parses_and_rejects_bad_ranges() {
+        assert_eq!(
+            PodCidrConfig::parse("10.244.0.0/16", 24).unwrap(),
+            PodCidrConfig::default()
+        );
+        // Host bits set, garbage, and a missing prefix are not a cluster CIDR.
+        for bad in ["10.244.0.1/16", "10.244.0.0", "nope/16", "10.244.0.0/33"] {
+            assert!(PodCidrConfig::parse(bad, 24).is_err(), "{bad}");
+        }
+        // A slice wider than the cluster, or too small for gateway + Pod.
+        assert!(PodCidrConfig::parse("10.244.0.0/16", 15).is_err());
+        assert!(PodCidrConfig::parse("10.244.0.0/16", 31).is_err());
+        // The boundaries themselves are usable: one slice for the cluster,
+        // and the smallest slice that still holds a gateway and one Pod.
+        assert!(PodCidrConfig::parse("10.244.0.0/16", 16).is_ok());
+        assert!(PodCidrConfig::parse("10.244.0.0/16", 30).is_ok());
+    }
+
+    #[test]
+    fn slice_assignment_picks_the_lowest_free_slice_with_gaps() {
+        // .0 and .2 are taken; the gap at .1 is the lowest free slice, not
+        // the slice after the highest taken one.
+        let steps = assignments(
+            vec![
+                node_with_cidr("n1", Some("10.244.0.0/24")),
+                node_with_cidr("n2", Some("10.244.2.0/24")),
+                node_with_cidr("n3", None),
+            ],
+            &PodCidrConfig::default(),
+        );
+        assert_eq!(
+            steps,
+            vec![Step::AssignPodCidr {
+                name: "n3".into(),
+                cidr: "10.244.1.0/24".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn two_unassigned_nodes_get_distinct_slices_in_one_pass_in_name_order() {
+        // Listed out of order: assignment follows name order, and the slice
+        // reserved for the first Node in this pass is not handed to the
+        // second even though neither write has landed yet.
+        let steps = assignments(
+            vec![
+                node_with_cidr("n2", None),
+                node_with_cidr("n1", None),
+                node_with_cidr("n0", Some("10.244.0.0/24")),
+            ],
+            &PodCidrConfig::default(),
+        );
+        assert_eq!(
+            steps,
+            vec![
+                Step::AssignPodCidr {
+                    name: "n1".into(),
+                    cidr: "10.244.1.0/24".into(),
+                },
+                Step::AssignPodCidr {
+                    name: "n2".into(),
+                    cidr: "10.244.2.0/24".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn slice_assignment_avoids_overlap_not_just_equality() {
+        // An existing /23 (written under another mask) covers both the .0
+        // and .1 candidates; neither may be handed out.
+        let steps = assignments(
+            vec![
+                node_with_cidr("n1", Some("10.244.0.0/23")),
+                node_with_cidr("n2", None),
+            ],
+            &PodCidrConfig::default(),
+        );
+        assert_eq!(
+            steps,
+            vec![Step::AssignPodCidr {
+                name: "n2".into(),
+                cidr: "10.244.2.0/24".into(),
+            }]
+        );
+        // Symmetrically, an existing /25 inside the .0 candidate blocks the
+        // whole /24 candidate, not only its lower half.
+        let steps = assignments(
+            vec![
+                node_with_cidr("n1", Some("10.244.0.128/25")),
+                node_with_cidr("n2", None),
+            ],
+            &PodCidrConfig::default(),
+        );
+        assert_eq!(
+            steps,
+            vec![Step::AssignPodCidr {
+                name: "n2".into(),
+                cidr: "10.244.1.0/24".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn slice_exhaustion_plans_no_step() {
+        // A /24 cluster carved at /24 has exactly one slice.
+        let cfg = PodCidrConfig::parse("10.244.0.0/24", 24).unwrap();
+        let steps = assignments(
+            vec![
+                node_with_cidr("n1", Some("10.244.0.0/24")),
+                node_with_cidr("n2", None),
+            ],
+            &cfg,
+        );
+        assert!(steps.is_empty(), "{steps:?}");
+        // Two unassigned Nodes and one slice: the first by name gets it,
+        // the second gets nothing this pass rather than a duplicate.
+        let steps = assignments(
+            vec![node_with_cidr("n2", None), node_with_cidr("n1", None)],
+            &cfg,
+        );
+        assert_eq!(
+            steps,
+            vec![Step::AssignPodCidr {
+                name: "n1".into(),
+                cidr: "10.244.0.0/24".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn existing_slices_are_never_reassigned() {
+        // Out of the configured range, and unparseable: both are left
+        // exactly as they are (renumbering is an operator drain), and the
+        // unassigned Node still gets the lowest slice.
+        let steps = assignments(
+            vec![
+                node_with_cidr("n1", Some("192.168.0.0/24")),
+                node_with_cidr("n2", Some("not-a-cidr")),
+                node_with_cidr("n3", None),
+            ],
+            &PodCidrConfig::default(),
+        );
+        assert_eq!(
+            steps,
+            vec![Step::AssignPodCidr {
+                name: "n3".into(),
+                cidr: "10.244.0.0/24".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn slice_assignment_is_idempotent_and_not_starved_by_reconcile() {
+        // A fresh Node (no slice) beside a Deployment missing its Pods:
+        // assignment is planned in the same pass as the creates, ahead of
+        // them, instead of waiting for a quiet reconcile.
+        let mut fresh = node_with_cidr("n1", None);
+        fresh.status.ready = false;
+        let s = state(vec![fresh], vec![], &[("n1", 0)], 10);
+        let steps = plan_pass(&s, &PodCidrConfig::default());
+        assert_eq!(
+            steps[0],
+            Step::AssignPodCidr {
+                name: "n1".into(),
+                cidr: "10.244.0.0/24".into(),
+            },
+            "{steps:?}"
+        );
+        assert!(
+            steps.iter().any(|st| matches!(st, Step::CreatePod(_))),
+            "{steps:?}"
+        );
+        // Once the write lands, the next pass plans no assignment again.
+        let mut assigned = node_with_cidr("n1", Some("10.244.0.0/24"));
+        assigned.status.ready = false;
+        let s = state(vec![assigned], vec![], &[("n1", 0)], 10);
+        assert!(
+            !plan_pass(&s, &PodCidrConfig::default())
+                .iter()
+                .any(|st| matches!(st, Step::AssignPodCidr { .. })),
+            "assigned Node must not be reassigned"
         );
     }
 

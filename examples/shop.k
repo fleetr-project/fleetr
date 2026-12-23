@@ -3,6 +3,9 @@
 # (fleetr-schema) and are in scope without an import. Every top-level object with
 # a `kind` (or list of them) is applied; names starting with `_` are private.
 # Not in the schema yet (later phases): volumes, rollout analysis, scale-to-zero.
+# Both Deployments set hostNetwork for now: api reaches db by name over the
+# host network until Services and cluster DNS land (fleetr#121/#122,
+# docs/networking.md); that is the honest interim state, not the target.
 # The oci-layout: paths below are placeholders for layouts you place on the
 # agent host; for a published image that needs no local files, see
 # examples/real-image.k and docs/images.md.
@@ -18,6 +21,7 @@ db = Deployment {
         selector = _db_labels
         template = {
             labels = _db_labels
+            spec.hostNetwork = True
             spec.containers = [Container {
                 name = "db"
                 image = "oci-layout:/var/lib/fleetr/images/db"
@@ -41,6 +45,7 @@ api = Deployment {
         selector = _api_labels
         template = {
             labels = _api_labels
+            spec.hostNetwork = True
             spec.containers = [Container {
                 name = "api"
                 image = "oci-layout:/var/lib/fleetr/images/api"
