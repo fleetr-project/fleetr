@@ -7,11 +7,11 @@ finds a decision unworkable says so on its Issue instead of improvising.
 
 | Child | Scope |
 |---|---|
-| fleetr-runtime#28 | Per-Pod netns, veth + bridge, `hostNetwork` |
-| fleetr-runtime#29 | IPAM, agent wiring, Pod IP in status; flips the default |
+| fleetr-runtime#28 | Per-Pod netns (`New`/`Join`/`Host`), veth + bridge, `ensure_bridge`, `hostNetwork` |
+| fleetr-runtime#29 | Node slice assignment end to end, IPAM, agent wiring (incl. bridge ensure at startup), Pod IP in status; flips the default |
 | fleetr-api#73 | `Service` type, cluster-IP allocation, endpoints in status |
-| fleetr#121 | Service proxy to ready endpoints |
-| fleetr#122 | Cluster DNS, resolver injection |
+| fleetr#121 | Service proxy to ready endpoints, incl. `/32` + listener reconciliation |
+| fleetr#122 | Cluster DNS (bind/reconcile on the gateway), resolver injection |
 | fleetr#123 | `Ingress` type, HTTP routing |
 
 Today containers share the host network namespace
@@ -23,10 +23,35 @@ This design replaces that with one network namespace per Pod.
 
 - **Cluster Pod CIDR** `10.244.0.0/16` (server flag `--pod-cidr`),
   carved into one **/24 slice per Node** (`--node-cidr-mask`, default
-  24). The server assigns a slice when a Node first registers,
-  persists it in the store as `NodeStatus.pod_cidr` (server-allocated,
-  read-only on write, like `createRevision`), and never reassigns a
-  slice while its Node object exists. A /24 gives 253 Pod IPs per
+  24), persisted in the store as `NodeStatus.pod_cidr`
+  (server-allocated, read-only on write, like `createRevision`).
+  **fleetr-runtime#29 owns slice assignment end to end** — the server
+  flags, the `NodeStatus.pod_cidr` field (fleetr-api companion), the
+  assigning controller, and the agent side below; its Issue's
+  out-of-scope line excludes cross-Node *routing*, not slice
+  assignment, and this paragraph supersedes any reading to the
+  contrary. Assignment is controller-driven and asynchronous, like
+  cluster IPs: the agent registers its Node with `ready=false` and
+  no slice; the leader controller watches Nodes, computes the
+  lowest free slice from the `pod_cidr` of every existing Node
+  object, and writes it with a conditional (resourceVersion) status
+  update. The single leader serializes assignment, and a lost CAS
+  race re-reads and recomputes, so two Nodes first-registering
+  concurrently cannot take the same slice. The agent watches its own
+  Node object to learn its slice; only once the slice is known does
+  it ensure the bridge (below) and set `ready=true`, so the
+  scheduler never binds a Pod to a Node that cannot address it. On
+  agent restart the slice is simply re-read from the Node object
+  and the bridge re-ensured without flapping `ready` (adopted Pods
+  keep running; new non-`hostNetwork` starts wait for the ensure).
+  A slice is never reassigned while its Node object exists; deleting
+  the Node object releases it for reuse, and Node deletion is the
+  operator's assertion that the Node is decommissioned or drained.
+  If a returning agent finds its assigned slice differs from the
+  slice its existing container records and bridge gateway use, it
+  does not reconfigure anything under live containers: it sets
+  `ready=false`, starts no new Pods, and logs the mismatch for the
+  operator to resolve by draining the Node. A /24 gives 253 Pod IPs per
   Node (`.0` network, `.1` gateway, `.255` broadcast are reserved),
   which is far above current Node sizes; a Node that outgrows it is a
   revisit trigger for the mask, not for the model.
@@ -44,9 +69,23 @@ This design replaces that with one network namespace per Pod.
 - **Gateway / bridge**: each Node has one bridge, `fleetr0`, holding
   the `.1` address of the Node's slice. It is the Pods' default
   gateway, the DNS server address, and the interface cluster IPs are
-  bound to (see Service proxy). The bridge is created idempotently
-  by the runtime on the first non-`hostNetwork` start (and re-ensured
-  on re-adoption when live containers exist) and is **never deleted
+  bound to (see Service proxy). The runtime exposes an idempotent
+  `ensure_bridge(slice, gateway, mtu)` (fleetr-runtime#28); the
+  **agent calls it at startup, as soon as its slice is known and
+  before setting `ready=true`, starting any Pod, or binding the
+  proxy/DNS listeners** (fleetr-runtime#29), and re-ensures it on
+  every reconcile tick, re-attaching the host veths of live records
+  if an external actor deleted and recreated the bridge under them.
+  Bridge existence therefore never depends on a Pod having started:
+  a fresh Node, a rebooted host, and a Node running only
+  `hostNetwork` Pods all have `fleetr0` and its gateway address as
+  long as the agent is running and its slice is assigned. If the
+  slice is unassigned or `ensure_bridge` fails at first
+  registration, the Node stays `ready=false`; in all cases
+  non-`hostNetwork` starts fail visibly, the proxy
+  and DNS do not bind, and the agent retries on the reconcile tick
+  with a log line — the cluster-IP reachability promised below holds
+  only in the ensured state. The bridge is **never deleted
   by the agent**: adopted containers' veths attach to it across agent
   restarts, and deleting it under them would break live Pods.
   Removing it is an operator action on a drained Node.
@@ -54,11 +93,16 @@ This design replaces that with one network namespace per Pod.
   is no overlay in this phase, so there is no encapsulation overhead
   to subtract; an operator on a jumbo-frame or tunnelled host sets
   the flag to match the host.
-- **Overlap with the host**: if the Node's slice overlaps an address
-  or route already on the host, the agent refuses to create the
-  bridge and Pod starts fail visibly with that reason. Silently
-  proceeding would black-hole either Pod or host traffic. The fix
-  is operator-side: pick a different `--pod-cidr`.
+- **Overlap with the host**: checked at `ensure_bridge` time. The
+  slice must not overlap any address assigned to a host interface
+  (other than `fleetr0` itself) or any non-default route in the
+  host's main table; the default route (`0.0.0.0/0`) and routes via
+  `fleetr0` do not count, since they overlap everything by design.
+  On overlap the agent refuses to create the bridge and Pod starts
+  fail visibly with that reason (and a first-registering Node stays
+  `ready=false`).
+  Silently proceeding would black-hole either Pod or host traffic.
+  The fix is operator-side: pick a different `--pod-cidr`.
 - CIDRs are immutable once the first slice or cluster IP is
   allocated. Changing them means draining the cluster; no child
   implements renumbering.
@@ -80,6 +124,17 @@ diverge from itself; a separate allocator file could.
 - One IP per **Pod**, not per container. All containers of a Pod
   share one netns (see Boundaries), so each container record of the
   Pod carries the same IP and the allocated set deduplicates by Pod.
+  To make that grouping explicit rather than parsed out of the
+  container id (`<pod>.<container>` is ambiguous when names contain
+  dots), the record gains `pod`, `container` and `pod_ip` fields
+  beside today's `pid`/`start_time`/`spec` (fleetr-runtime#28 adds
+  the fields, fleetr-runtime#29 fills them). The allocated set is
+  the map from `pod` to `pod_ip` over all records; two records of
+  one Pod carrying different IPs is corruption and fails allocation
+  visibly, like an unparseable record. Pre-networking records
+  without the fields are legacy host-network containers: they
+  reserve no IP, are grouped by id parse on a best-effort basis for
+  display only, and gain the fields when next restarted.
 - Allocation picks the **lowest free address** in the slice.
   Deterministic allocation is trivially testable and makes restart
   behaviour reproducible. Rejected: random allocation (Kubernetes
@@ -94,14 +149,17 @@ diverge from itself; a separate allocator file could.
   exists; if the agent dies mid-start, the sync pipe closes and the
   child aborts (fleetr-runtime#28 verifies this), its netns is
   destroyed, and the IP was never used by a running workload.
-- Release: `stop` kills and reaps the process, deletes the host
-  veth, and removes the record last. The IP is reusable only after
-  the record is gone, i.e. after the process is provably dead.
-  For a multi-container Pod the IP is released when the last
-  container record of the Pod is removed.
+- Release: `stop` kills and reaps the process and removes the
+  record last. The IP is reusable only after the record is gone,
+  i.e. after the process is provably dead. For a multi-container
+  Pod, stopping one container removes only its record; the IP (and
+  the host veth) is released when the last container record of the
+  Pod is removed, because a live sibling still holds the netns and
+  the address.
 - Agent restart: `Runtime::new` re-adopts records as today. A live
-  adopted container's IP stays reserved; a dead record's IP is
-  reclaimed and its host veth cleaned up (see Boundaries). This is
+  adopted container's IP stays reserved; a dead record is removed,
+  and its Pod's IP and host veth are reclaimed when it was the
+  Pod's last record (see Boundaries). This is
   what makes double-allocation of a live Pod's IP impossible: the
   allocator's input is the same records re-adoption just validated
   against `/proc/<pid>/stat` start times.
@@ -119,9 +177,14 @@ diverge from itself; a separate allocator file could.
 
 ### Cluster IPs: controller-allocated, state in the store
 
-The server-side controller allocates a cluster IP when a `Service`
+The server-side controller allocates a cluster IP after a `Service`
 is created (fleetr-api#73), lowest free address in the Service
 range, and stores it on the Service object itself in the store.
+Allocation is asynchronous, as with Node slices: the create
+response may carry an empty `cluster_ip`, which the controller
+fills in on its next pass; the proxy and DNS ignore a Service until
+its cluster IP is set, and `ctl get` showing the field empty
+briefly is expected, not an error.
 Restart recovery is listing the Services; there is no separate
 allocator state to reconcile. Allocation is serialized by the single
 leader controller and the create write is conditional, so two
@@ -143,35 +206,73 @@ cluster-scoped, created through the API, and already store objects.
   (RULES.md #1: no `ip`/`iptables` shell-outs). The agent decides
   the IP (IPAM) and passes it in the runtime `Spec`; the runtime
   does not allocate. Runtime `Spec` gains a network mode:
-  `New { ip, gateway, mtu }` for the Pod's first container,
-  `Join { netns of a sibling container }` for the rest, and `Host`
+  `New { ip, gateway, mtu }`, `Join { sibling_id }`, and `Host`
   for `hostNetwork`. The non-Linux stub keeps compiling and `start`
   there returns `Unsupported` for `New`/`Join` as it does today.
-- **Ordering**: the netns is created by `CLONE_NEWNET` at clone
-  time, independent of the mount namespace and `pivot_root`. The
+  **One netns per Pod wins** over fleetr-runtime#28's goal wording
+  ("each container runs in its own network namespace"): that child
+  builds `New`/`Join`/`Host` as decided here, and its same-port
+  acceptance means two *Pods* binding one port, plus sibling
+  containers of one Pod sharing `localhost` (and therefore
+  conflicting on one port). Which mode a start uses is decided by
+  liveness, not by container order: if any sibling container of
+  the Pod is live (record present, pid/start-time validated as in
+  re-adoption), the start is `Join` against a deterministic choice
+  of sibling (lowest container name among the live ones); only
+  when no sibling is live is it `New`, with the Pod's retained IP
+  if records remain or a fresh allocation otherwise. The container
+  that originally ran `New` is not special after creation — the
+  netns belongs to the Pod and is held by whichever members are
+  alive — so the `New` container exiting and restarting while a
+  `Join` sibling lives restarts as `Join` into the same netns with
+  the same IP, never as a second `New` that would duplicate the IP
+  on the bridge, and symmetrically for a `Join` container. A
+  `Join` child does not get `CLONE_NEWNET`; it `setns`es into
+  `/proc/<sibling_pid>/ns/net` early in child setup, before
+  `pivot_root`, and does not reconfigure `eth0`, addresses or
+  routes. If the chosen sibling dies between selection and
+  `setns`, the start fails visibly and the agent retries on the
+  next tick against another sibling or `New`; it never falls back
+  to `Host`.
+- **Ordering**: for `New`, the netns is created by `CLONE_NEWNET`
+  at clone time, independent of the mount namespace and
+  `pivot_root`; for `Join`, the child `setns`es into the sibling's
+  netns at the same point in setup and the parent creates no veth.
+  For `New`, the
   child blocks on the existing sync pipe while the parent creates
-  the veth pair (host end named deterministically from the container
-  id, within the 15-byte interface-name limit), moves the peer into
+  the veth pair (host end named deterministically from the Pod
+  identity — a hash of the Pod name, within the 15-byte
+  interface-name limit — because the veth belongs to the Pod netns,
+  not to the container that happened to run `New`), moves the peer into
   the child's netns as `eth0`, assigns `ip/24`, brings up `lo` and
   `eth0`, installs the default route via the gateway, attaches the
   host end to `fleetr0`, writes the record, applies the cgroup, and
   releases the child. `/etc/resolv.conf` is written by the parent
-  into the merged rootfs before release (see DNS), so the workload
-  never observes a half-configured network or resolver.
-- **Cleanup on Pod deletion**: stop order is kill, reap, delete host
-  veth, remove record, release IP. Deleting the host veth is
-  explicit even though destroying the netns would remove the pair,
-  because adopted containers are not our children and their netns
-  death is observed, not caused.
+  into that container's merged rootfs before release (see DNS), so
+  the workload never observes a half-configured network or resolver.
+- **Cleanup on Pod deletion**: per container, stop order is kill,
+  reap, remove record; when the removed record was the Pod's last,
+  also delete the host veth and release the IP. Deleting the host
+  veth is explicit even though destroying the netns would remove
+  the pair, because adopted containers are not our children and
+  their netns death is observed, not caused. Stopping one container
+  of a multi-container Pod never deletes the veth or releases the
+  IP while a sibling record remains.
 - **Agent crash**: bridge and veths persist in the kernel.
-  Re-adoption reconciles: live record → keep everything; dead
-  record → delete the host veth by its deterministic name, reclaim
-  the IP. An orphan host veth whose peer netns is gone cannot exist
+  Re-adoption reconciles: live record → keep everything (and the
+  agent re-ensures the bridge and re-attaches the Pod's host veth
+  by its deterministic name if needed); dead record → remove it,
+  and if it was the Pod's last record, delete the host veth and
+  reclaim the IP. Pod grouping after an agent restart comes from
+  the records' explicit `pod`/`container`/`pod_ip` fields, so a
+  restarted container `Join`s a live adopted sibling exactly as if
+  the agent had never restarted. An orphan host veth whose peer netns is gone cannot exist
   (the pair dies with the netns), and an orphan with a live peer but
   no record is the pre-record crash window above, which aborts with
   the sync pipe.
 - **Node loss**: nothing cleans up on the dead Node, and nothing
-  needs to. Its slice is not reused by other Nodes, rescheduled
+  needs to. Its slice is not reused by other Nodes while its Node
+  object exists, rescheduled
   Pods get fresh IPs from their new Node's slice, and Service
   endpoints follow Pod readiness as today. If the Node returns, its
   agent re-adopts or reclaims as in the crash case.
@@ -228,7 +329,14 @@ nowhere else. No overlay, no host routes, no route distribution.
   to a cluster IP is delivered locally, and listens on
   `clusterIP:port` for each Service port. `hostNetwork` Pods and
   host processes can dial cluster IPs too, since the address is
-  local to the host.
+  local to the host — provided the agent is running and has ensured
+  the bridge (see Addressing); that no longer waits for a first Pod.
+  The proxy reconciles on the agent tick: it re-adds any missing
+  `/32` and closes and rebinds any listener whose address vanished
+  because the bridge was deleted and recreated, so bridge
+  recreation is a transient refusal, not a permanently dead
+  listener. Until the bridge is ensured, listeners are absent and
+  dials fail with no route, logged by the agent.
   - Rejected: kernel DNAT via nftables/netlink. It needs conntrack
     and rule programming at the syscall boundary, is far harder to
     test deterministically, and RULES.md #10 prefers the simple
@@ -271,12 +379,24 @@ nowhere else. No overlay, no host routes, no route distribution.
   with, so forwarding would resolve names they cannot dial.
   Revisit together with NAT egress.
 - **Resolver injection**: the runtime writes `/etc/resolv.conf`
-  into the Pod's merged rootfs before releasing the child:
-  `nameserver <gateway>`, `search svc.cluster.local`,
-  `options ndots:1 timeout:2 attempts:2`. It is written at start,
-  never baked into images, and rewritten on every start so a slice
-  change cannot leave a stale nameserver. `hostNetwork` Pods keep
-  the host resolver untouched.
+  into **each container's own merged rootfs** (containers of a Pod
+  share a netns, not a rootfs) before releasing the child, on
+  `New` and `Join` starts alike: `nameserver <gateway>`,
+  `search svc.cluster.local`, `options ndots:1 timeout:2
+  attempts:2`. It is written at start, never baked into images,
+  and rewritten on every start so a slice change cannot leave a
+  stale nameserver. The write never follows a symlink: if the
+  image's `/etc/resolv.conf` is a symlink, the link itself is
+  replaced by a regular file in the container's overlay upper; if
+  `/etc` is a symlink, its target is interpreted inside the rootfs
+  (container semantics) and must stay inside it, else the start
+  fails visibly. Writing through to a host or shared path is never
+  acceptable. `hostNetwork` Pods keep the host resolver untouched.
+  The DNS listener itself binds only after the agent has ensured
+  the bridge, and reconciles like the proxy: if the gateway
+  address vanishes with a deleted bridge, it rebinds once the
+  bridge is re-ensured; until then queries time out and the agent
+  logs why.
 
 ## Ingress
 
@@ -317,9 +437,11 @@ nowhere else. No overlay, no host routes, no route distribution.
   is the PoC that veth/bridge creation is permitted in the dev
   environment (hypothesis, unverified in GOAL.md), with the result
   recorded on the Issue.
-- **fleetr-runtime#29 flips the default**: the agent allocates an IP
-  and starts every Pod in its own netns unless `hostNetwork` is
-  set. That Issue updates the examples and docs that assume host
+- **fleetr-runtime#29 flips the default**: it lands slice assignment
+  (server flags, `NodeStatus.pod_cidr`, controller, agent
+  learn-and-wait), bridge ensure at agent startup, and IPAM, then
+  the agent allocates an IP and starts every Pod in its Pod netns
+  unless `hostNetwork` is set. That Issue updates the examples and docs that assume host
   networking in the same change — `examples/real-image.k`'s probe
   comment and `docs/quickstart.md` — and probes switch to the Pod
   IP there. `fleetr dev` is a single Node, so it gets one slice and
