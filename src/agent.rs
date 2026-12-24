@@ -54,6 +54,14 @@
 //! killed with SIGKILL, host crash) is re-adopted on the next start; see
 //! the `oci_runtime` module (Linux only).
 //!
+//! Service proxy (fleetr#121, [`crate::proxy`]): once the bridge is
+//! ensured, every tick lists the Services and reconciles the proxy
+//! listeners (cluster IP `/32`s on the bridge, round-robin to ready
+//! endpoints on this Node, accept-and-close when there are none). While
+//! the network is not ready or the lease is fenced the listeners are
+//! closed, so a partitioned or unaddressed Node refuses cluster-IP
+//! connections promptly instead of serving stale endpoints.
+//!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
 //! none, without needing the API, so a partitioned Node does not keep running Pods the
@@ -71,6 +79,7 @@
 //! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
+use crate::proxy::ServiceProxy;
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
@@ -82,7 +91,7 @@ use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
 use fleetr_api::types::{
     Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus,
-    Resources,
+    Resources, Service,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -703,8 +712,9 @@ async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Resul
     }
 }
 
-/// One sync pass: containers first, then Pod statuses. Errors are returned for the log;
-/// the next tick starts over from fresh reads.
+/// One sync pass: containers first, then Pod statuses, then the Service
+/// proxy reconcile. Errors are returned for the log; the next tick
+/// starts over from fresh reads.
 #[allow(clippy::too_many_arguments)] // see decide_tick
 pub async fn sync_once<R: ContainerRuntime>(
     servers_cfg: &AgentConfig,
@@ -714,9 +724,13 @@ pub async fn sync_once<R: ContainerRuntime>(
     runner: &mut impl ProbeRunner,
     lease: &LeaseRenewer,
     network_ready: bool,
+    proxy: &mut ServiceProxy,
     now_ms: u64,
 ) -> Result<(), ClientError> {
     if lease.fenced(now_ms) {
+        // A fenced Node must not serve cluster IPs from stale endpoint
+        // state; its containers are being stopped anyway.
+        proxy.clear();
         // Fence without the API: a partitioned agent cannot list Pods, and must still
         // stop its containers. No Pod-status writes while fenced (see module docs).
         decide_tick(
@@ -756,6 +770,19 @@ pub async fn sync_once<R: ContainerRuntime>(
             Ok(_) | Err(ClientError::Api(_)) => {}
             Err(e) => return Err(e),
         }
+    }
+    // Service proxy: only once the bridge is ensured (cluster IPs are
+    // /32s on it; until then listeners stay absent and dials fail with
+    // no route, docs/networking.md). A Service list failure leaves the
+    // current listeners in place and is reported like any sync error;
+    // the next tick retries.
+    if network_ready {
+        let (services, _) = servers
+            .try_each(|c| async move { c.list::<Service>(At::Latest).await })
+            .await?;
+        proxy.reconcile(&servers_cfg.node, &services, rt).await;
+    } else {
+        proxy.clear();
     }
     Ok(())
 }
@@ -904,6 +931,7 @@ pub async fn run_until<R: ContainerRuntime>(
     );
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
+    let mut proxy = ServiceProxy::new();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
@@ -914,6 +942,7 @@ pub async fn run_until<R: ContainerRuntime>(
                 if let Some(task) = &log_task {
                     task.abort();
                 }
+                proxy.clear();
                 eprintln!("fleetr agent: stop signal; stopping containers");
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
@@ -972,6 +1001,7 @@ pub async fn run_until<R: ContainerRuntime>(
             &mut runner,
             &lease,
             network.network_ready(),
+            &mut proxy,
             now,
         )
         .await
@@ -1537,13 +1567,35 @@ mod tests {
         // only the early-fence branch makes the fenced call below succeed.
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
-        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, true, 0).await;
+        let res = sync_once(
+            &cfg,
+            &[],
+            &mut rt,
+            &mut st,
+            &mut r,
+            &lease,
+            true,
+            &mut ServiceProxy::new(),
+            0,
+        )
+        .await;
         assert!(res.is_err(), "unfenced sync without an API must fail");
         assert_eq!(rt.list().len(), 1, "unfenced sync stopped a container");
 
         // Never renewed (fenced from boot): Ok despite no API, container stopped.
         let lease = LeaseRenewer::new(3_000);
-        let res = sync_once(&cfg, &[], &mut rt, &mut st, &mut r, &lease, true, 100_000).await;
+        let res = sync_once(
+            &cfg,
+            &[],
+            &mut rt,
+            &mut st,
+            &mut r,
+            &lease,
+            true,
+            &mut ServiceProxy::new(),
+            100_000,
+        )
+        .await;
         assert!(res.is_ok(), "fenced sync must not need the API: {res:?}");
         assert!(
             rt.list().is_empty(),
@@ -2138,6 +2190,34 @@ mod tests {
         p.spec.containers[0].readiness = None;
         let mut api = Api::new();
         api.create(p.clone(), Audit::new("admin", None)).unwrap();
+        // A Service with an allocated cluster IP and this Pod as its
+        // ready local endpoint, as the controller would have written it:
+        // the same pass must reconcile the proxy (sync the cluster IP
+        // onto the runtime), not just report Pod status.
+        let svc = Service {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: fleetr_api::types::ServiceSpec {
+                selector: [("app".into(), "web".into())].into_iter().collect(),
+                ports: vec![fleetr_api::types::ServicePort {
+                    name: "http".into(),
+                    port: 18080,
+                    target_port: 8080,
+                    protocol: fleetr_api::types::Protocol::Tcp,
+                }],
+            },
+            status: Default::default(),
+        };
+        let mut svc = api.create(svc, Audit::new("admin", None)).unwrap();
+        svc.status.cluster_ip = Some("127.0.0.1".into());
+        svc.status.endpoints = vec![fleetr_api::types::Endpoint {
+            pod: "a".into(),
+            ip: "10.244.0.2".into(),
+            node: Some("agent-a".into()),
+        }];
+        api.update_status(svc, Audit::new("admin", None)).unwrap();
 
         let now = SystemTime::now();
         let validity = Duration::from_secs(3600);
@@ -2186,10 +2266,19 @@ mod tests {
         };
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
+        let mut proxy = ServiceProxy::new();
         rt.block_on(sync_once(
-            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, true, 0,
+            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, true, &mut proxy, 0,
         ))
         .unwrap();
+        // The proxy reconciled against the live Service list: the
+        // cluster IP was synced onto the runtime (the /32 on a real
+        // Node), so its listener could bind.
+        assert_eq!(
+            fake.service_addresses(),
+            &["127.0.0.1".parse().unwrap()].into_iter().collect()
+        );
+        proxy.clear();
 
         let stored = rt.block_on(clients[0].get::<Pod>("a", At::Latest)).unwrap();
         assert_eq!(
