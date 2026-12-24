@@ -126,6 +126,10 @@ struct ServerArgs {
     /// Prefix length of each Node's Pod slice within --pod-cidr.
     #[arg(long, default_value_t = 24)]
     node_cidr_mask: u8,
+    /// Service cluster-IP range (docs/networking.md). Must not overlap
+    /// --pod-cidr. Set the same value on every server.
+    #[arg(long, default_value = "10.96.0.0/16")]
+    service_cidr: String,
 }
 
 #[derive(Args)]
@@ -162,6 +166,9 @@ struct DevArgs {
     /// Prefix length of each Node's Pod slice within --pod-cidr.
     #[arg(long, default_value_t = 24)]
     node_cidr_mask: u8,
+    /// Service cluster-IP range, as `fleetr server --service-cidr`.
+    #[arg(long, default_value = "10.96.0.0/16")]
+    service_cidr: String,
 }
 
 #[derive(Args)]
@@ -295,10 +302,25 @@ struct AgentArgs {
     pod_mtu: u32,
 }
 
-/// Validate `--pod-cidr` / `--node-cidr-mask` at startup, before serving:
-/// a bad range is a startup error, not a controller that never assigns.
-fn pod_network(pod_cidr: &str, node_cidr_mask: u8) -> controller::PodCidrConfig {
-    controller::PodCidrConfig::parse(pod_cidr, node_cidr_mask).unwrap_or_else(|e| fail(e))
+/// Validate `--pod-cidr` / `--node-cidr-mask` / `--service-cidr` at
+/// startup, before serving: a bad or overlapping range is a startup error,
+/// not a controller that never assigns (docs/networking.md: the server
+/// refuses to start when the Pod and Service ranges overlap).
+fn network_configs(
+    pod_cidr: &str,
+    node_cidr_mask: u8,
+    service_cidr: &str,
+) -> (controller::PodCidrConfig, controller::ServiceCidrConfig) {
+    let pod =
+        controller::PodCidrConfig::parse(pod_cidr, node_cidr_mask).unwrap_or_else(|e| fail(e));
+    let service = controller::ServiceCidrConfig::parse(service_cidr).unwrap_or_else(|e| fail(e));
+    if fleetr_api::types::cidrs_overlap(pod_cidr, service_cidr) == Some(true) {
+        fail(format!(
+            "--pod-cidr {pod_cidr} and --service-cidr {service_cidr} overlap: \
+             Pod and Service addresses must be disjoint"
+        ));
+    }
+    (pod, service)
 }
 
 fn parse_peer(s: &str) -> Result<(u64, SocketAddr), String> {
@@ -360,7 +382,8 @@ async fn main() {
                 .unwrap_or_else(|e| fail(format!("pki issue: {e}")));
         }
         Command::Server(a) => {
-            let pod_network = pod_network(&a.pod_cidr, a.node_cidr_mask);
+            let (pod_network, service_network) =
+                network_configs(&a.pod_cidr, a.node_cidr_mask, &a.service_cidr);
             let identity = peer::node_identity(a.id);
             let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
             let leaf = creds::read_leaf(&a.creds, &identity)
@@ -373,6 +396,7 @@ async fn main() {
             let mut cfg = server::NodeConfig::new(a.id, a.data_dir, peers);
             cfg.retention_revisions = a.retention_revisions;
             cfg.pod_network = pod_network;
+            cfg.service_network = service_network;
             let running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -518,7 +542,8 @@ async fn main() {
             }
         }
         Command::Dev(a) => {
-            let pod_network = pod_network(&a.pod_cidr, a.node_cidr_mask);
+            let (pod_network, service_network) =
+                network_configs(&a.pod_cidr, a.node_cidr_mask, &a.service_cidr);
             let dir = a.dir.unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("fleetr-dev-{}", std::process::id()))
             });
@@ -531,6 +556,7 @@ async fn main() {
                 retention_revisions: a.retention_revisions,
                 agent_node: a.with_agent.then_some(a.agent_node.clone()),
                 pod_network,
+                service_network,
             };
             let cluster = dev::start(cfg)
                 .await
@@ -632,14 +658,20 @@ mod tests {
             "10.42.0.0/16",
             "--node-cidr-mask",
             "25",
+            "--service-cidr",
+            "10.97.0.0/16",
         ])
         .unwrap_or_else(|e| panic!("server pod flags did not parse: {e}"));
         let Command::Server(a) = cli.command else {
             panic!("not server")
         };
         assert_eq!(
-            (a.pod_cidr.as_str(), a.node_cidr_mask),
-            ("10.42.0.0/16", 25)
+            (
+                a.pod_cidr.as_str(),
+                a.node_cidr_mask,
+                a.service_cidr.as_str()
+            ),
+            ("10.42.0.0/16", 25, "10.97.0.0/16")
         );
         // The parsed pair is what startup validates before serving.
         assert_eq!(
@@ -656,14 +688,20 @@ mod tests {
             "10.42.0.0/16",
             "--node-cidr-mask",
             "25",
+            "--service-cidr",
+            "10.97.0.0/16",
         ])
         .unwrap_or_else(|e| panic!("dev pod flags did not parse: {e}"));
         let Command::Dev(a) = cli.command else {
             panic!("not dev")
         };
         assert_eq!(
-            (a.pod_cidr.as_str(), a.node_cidr_mask),
-            ("10.42.0.0/16", 25)
+            (
+                a.pod_cidr.as_str(),
+                a.node_cidr_mask,
+                a.service_cidr.as_str()
+            ),
+            ("10.42.0.0/16", 25, "10.97.0.0/16")
         );
 
         let base = [
