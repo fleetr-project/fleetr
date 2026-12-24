@@ -989,7 +989,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#ab73b33c20c4db1faa5858a7fd5feecb5e23b46d"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#2961f31be5d37562c6f9e0b7c5f4c1f0c8ce45eb"
 dependencies = [
  "fleetr-api",
 ]
@@ -1057,7 +1057,7 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#4e2a30c5
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#7e6b1a28b1745b973010959acc4fb17fbf59c06a"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#f63045e20b3b4ebfef82522a02ad835c6e101cdf"
 dependencies = [
  "flate2",
  "libc",
@@ -5644,3 +5644,7 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "kcl-lang"
+version = "0.13.4"
