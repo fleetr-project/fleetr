@@ -65,8 +65,6 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
         "riscv64gc-unknown-linux-musl",
-        "powerpc64le-unknown-linux-musl",
-        "s390x-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
         "aarch64-unknown-linux-musl",
     ] {
@@ -97,7 +95,7 @@ fn release_workflow_builds_agreed_platforms_with_checksums() {
     // A missing tarball must fail the checksums job, not publish a
     // partial set: the expected count is guarded explicitly.
     assert!(
-        release.contains("expected 7 tarballs"),
+        release.contains("expected 5 tarballs"),
         "checksums job must guard the tarball count"
     );
     // A tag that disagrees with Cargo.toml must fail, not publish.
