@@ -126,8 +126,10 @@ carved by `--node-cidr-mask`, default 24; set both the same on every server, and
 and its bridge ensured, and every Pod runs in its own network namespace with an
 address from the slice unless its spec sets `hostNetwork`. Probes dial the Pod IP.
 `fleetr agent --pod-mtu` (default 1500) sets the bridge/veth MTU. Pod IPs are reachable
-on the same Node only in this phase: no cross-Node routing, NAT egress, Services or
-cluster DNS yet.
+on the same Node only in this phase: no cross-Node routing or NAT egress yet.
+Services get cluster IPs proxied to ready local endpoints, and Service names
+resolve in Pods through the agent's cluster DNS on the bridge gateway
+(docs/networking.md).
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
 
 Talk to the cluster with `fleetr ctl` (identity `admin` unless `--identity` says otherwise;

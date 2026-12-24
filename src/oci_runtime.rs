@@ -821,6 +821,15 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             Err(error) => return fail(self, error),
         };
         run.network = network;
+        // Resolver injection (fleetr#122): non-hostNetwork containers
+        // get the bridge gateway as their nameserver, written into
+        // their own rootfs by the runtime on New and Join starts alike;
+        // hostNetwork keeps the host resolver untouched.
+        run.dns_server = if host_network {
+            None
+        } else {
+            self.network.map(|net| net.gateway)
+        };
         if let Some(ip) = reservation {
             self.reservations.insert(key.pod.clone(), ip);
         }
@@ -2124,6 +2133,9 @@ mod tests {
         assert!(
             matches!(started.network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
         );
+        // Resolver injection: the gateway nameserver is stamped for
+        // the runtime to write into the container's resolv.conf.
+        assert_eq!(started.dns_server, Some("10.244.0.1".parse().unwrap()));
         assert!(
             rt.reservations.is_empty(),
             "record holds the IP after start"
@@ -2167,6 +2179,13 @@ mod tests {
         };
         rt.start(&host, &spec(), true).unwrap();
         assert_eq!(rt.rt.started[3].network, Network::Host);
+        // hostNetwork keeps the host resolver: no injection stamped.
+        assert_eq!(rt.rt.started[3].dns_server, None);
+        // Join starts get the gateway too (own rootfs, shared netns).
+        assert_eq!(
+            rt.rt.started[1].dns_server,
+            Some("10.244.0.1".parse().unwrap())
+        );
         let listed = rt.list();
         let hosty = listed.iter().find(|c| c.key.pod == "hosty").unwrap();
         assert!(hosty.host_network && hosty.pod_ip.is_none());

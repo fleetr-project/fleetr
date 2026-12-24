@@ -17,8 +17,12 @@ GitHub Release notes, so write it for operators, not for the commit log.
   userspace TCP proxy holds it as a `/32` on the Pod bridge and forwards
   each Service port round-robin to the ready endpoints on the same Node
   (no cross-Node routing yet; a Service with no ready local endpoint
-  refuses connections promptly instead of hanging). Cluster DNS names
-  are the next step (docs/networking.md).
+  refuses connections promptly instead of hanging). Service names
+  resolve inside Pods: the agent serves cluster DNS on the bridge
+  gateway and each non-`hostNetwork` container's `/etc/resolv.conf` is
+  injected at start pointing at it (`<name>` and
+  `<name>.svc.cluster.local` answer the cluster IP, TTL 5s, unknown
+  names NXDOMAIN, no upstream forwarding yet; docs/networking.md).
 
 - Pod networking: Pods run in their own network namespace with an IP
   from their Node's slice of the cluster Pod CIDR instead of sharing

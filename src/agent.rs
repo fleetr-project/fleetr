@@ -60,7 +60,12 @@
 //! endpoints on this Node, accept-and-close when there are none). While
 //! the network is not ready or the lease is fenced the listeners are
 //! closed, so a partitioned or unaddressed Node refuses cluster-IP
-//! connections promptly instead of serving stale endpoints.
+//! connections promptly instead of serving stale endpoints. Cluster DNS
+//! (fleetr#122, [`crate::dns`]) reconciles from the same Service list
+//! onto the bridge gateway (`<slice>.1:53`, the nameserver injected
+//! into non-`hostNetwork` Pods' `/etc/resolv.conf`) and clears with the
+//! proxy, so a fenced or unaddressed Node stops answering from stale
+//! Service state too.
 //!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
@@ -79,6 +84,7 @@
 //! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
+use crate::dns::ClusterDns;
 use crate::proxy::ServiceProxy;
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -725,12 +731,15 @@ pub async fn sync_once<R: ContainerRuntime>(
     lease: &LeaseRenewer,
     network_ready: bool,
     proxy: &mut ServiceProxy,
+    dns: &mut ClusterDns,
+    dns_addr: Option<std::net::SocketAddr>,
     now_ms: u64,
 ) -> Result<(), ClientError> {
     if lease.fenced(now_ms) {
         // A fenced Node must not serve cluster IPs from stale endpoint
         // state; its containers are being stopped anyway.
         proxy.clear();
+        dns.clear();
         // Fence without the API: a partitioned agent cannot list Pods, and must still
         // stop its containers. No Pod-status writes while fenced (see module docs).
         decide_tick(
@@ -781,8 +790,10 @@ pub async fn sync_once<R: ContainerRuntime>(
             .try_each(|c| async move { c.list::<Service>(At::Latest).await })
             .await?;
         proxy.reconcile(&servers_cfg.node, &services, rt).await;
+        dns.reconcile(dns_addr, &services).await;
     } else {
         proxy.clear();
+        dns.clear();
     }
     Ok(())
 }
@@ -932,6 +943,7 @@ pub async fn run_until<R: ContainerRuntime>(
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
     let mut proxy = ServiceProxy::new();
+    let mut dns = ClusterDns::new();
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
@@ -943,6 +955,7 @@ pub async fn run_until<R: ContainerRuntime>(
                     task.abort();
                 }
                 proxy.clear();
+                dns.clear();
                 eprintln!("fleetr agent: stop signal; stopping containers");
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
@@ -1002,6 +1015,14 @@ pub async fn run_until<R: ContainerRuntime>(
             &lease,
             network.network_ready(),
             &mut proxy,
+            &mut dns,
+            // The DNS listener binds the bridge gateway, which exists
+            // only once the bridge is ensured (network_ready).
+            network
+                .network_ready()
+                .then(|| network.slice())
+                .flatten()
+                .map(|net| std::net::SocketAddr::from((net.gateway, 53))),
             now,
         )
         .await
@@ -1576,6 +1597,8 @@ mod tests {
             &lease,
             true,
             &mut ServiceProxy::new(),
+            &mut ClusterDns::new(),
+            None,
             0,
         )
         .await;
@@ -1593,6 +1616,8 @@ mod tests {
             &lease,
             true,
             &mut ServiceProxy::new(),
+            &mut ClusterDns::new(),
+            None,
             100_000,
         )
         .await;
@@ -2267,8 +2292,20 @@ mod tests {
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
         let mut proxy = ServiceProxy::new();
+        let mut dns = ClusterDns::new();
         rt.block_on(sync_once(
-            &cfg, &clients, &mut fake, &mut st, &mut r, &lease, true, &mut proxy, 0,
+            &cfg,
+            &clients,
+            &mut fake,
+            &mut st,
+            &mut r,
+            &lease,
+            true,
+            &mut proxy,
+            &mut dns,
+            // Port 0 stands in for gateway:53 (binding 53 needs root).
+            Some("127.0.0.1:0".parse().unwrap()),
+            0,
         ))
         .unwrap();
         // The proxy reconciled against the live Service list: the
@@ -2279,6 +2316,37 @@ mod tests {
             &["127.0.0.1".parse().unwrap()].into_iter().collect()
         );
         proxy.clear();
+        // Cluster DNS reconciled from the same Service list: the
+        // Service name resolves to its cluster IP on the bound listener.
+        let dns_addr = dns.bound_addr().expect("DNS bound by sync_once");
+        // Over TCP: the dev VM's firewall rejects unconnected UDP, and
+        // the UDP path is covered in crate::dns tests where it can run.
+        let answer = rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(dns_addr).await.unwrap();
+            // A minimal A query for "web" (id 1, RD, one question).
+            let query: &[u8] = &[
+                0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'w', b'e', b'b', 0, 0, 1, 0, 1,
+            ];
+            stream
+                .write_all(&(query.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(query).await.unwrap();
+            let mut len = [0u8; 2];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_exact(&mut len),
+            )
+            .await
+            .expect("DNS answer must not hang")
+            .unwrap();
+            let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+        assert_eq!(&answer[answer.len() - 4..], &[127, 0, 0, 1]);
+        dns.clear();
 
         let stored = rt.block_on(clients[0].get::<Pod>("a", At::Latest)).unwrap();
         assert_eq!(

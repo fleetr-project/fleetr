@@ -4,6 +4,8 @@
 //! - [`peer`]: Raft/API envelope transport between servers over mutual TLS.
 //! - [`controller`]: the leader-only controller and scheduler loop.
 //! - [`dev`]: `fleetr dev`, three nodes in one process.
+//! - [`dns`]: the agent-local cluster DNS server for Service names.
+//! - [`proxy`]: the agent's userspace Service proxy.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
@@ -15,6 +17,7 @@ pub mod controller;
 pub mod creds;
 pub mod ctl;
 pub mod dev;
+pub mod dns;
 pub mod logs;
 #[cfg(target_os = "linux")]
 pub mod oci_runtime;
