@@ -84,6 +84,7 @@ async fn real_image_example_applies_and_reaches_running() {
         agent_node: Some("agent-a".to_string()),
         pod_network: fleetr::controller::PodCidrConfig::default(),
         service_network: fleetr::controller::ServiceCidrConfig::default(),
+        ingress_port: 0,
     })
     .await
     .unwrap();

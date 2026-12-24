@@ -159,6 +159,9 @@ delete the directory to start over.
   (`docker.io/library/nginx:1.27`); [images.md](images.md) has the exact
   commands for a real `--runtime oci` agent, the image cache, pull
   policy and registry credentials.
+- `examples/ingress.k` — two Services behind one Ingress, routed by
+  host/path through the agent's Ingress listener (`--ingress-port`,
+  default 8080), with a curl walkthrough in the file header.
 - `examples/shop.k` — a two-Deployment KCL manifest with `dependsOn`
   ordering. It evaluates and validates today
   (`./fleetr ctl validate -f examples/shop.k -D env=prod`). Its

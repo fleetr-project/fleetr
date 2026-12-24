@@ -126,6 +126,7 @@ impl Cluster {
             log_dir: self.dir.join("agent-logs"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: agent::DEFAULT_POD_MTU,
+            ingress_port: 0,
         };
         tokio::spawn(agent::run(
             cfg,

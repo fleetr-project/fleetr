@@ -22,8 +22,8 @@
 
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
-    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, Endpoint, Lease, Node, Pod, Service,
-    Volume, VolumeClaim,
+    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, Endpoint, Ingress, Lease, Node, Pod,
+    Service, Volume, VolumeClaim,
 };
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -414,6 +414,7 @@ pub async fn run_pass(
     let (volumes, _) = client.list::<Volume>(At::Latest).await?;
     let (volume_claims, _) = client.list::<VolumeClaim>(At::Latest).await?;
     let (services, _) = client.list::<Service>(At::Latest).await?;
+    let (ingresses, _) = client.list::<Ingress>(At::Latest).await?;
     tracker.observe(&nodes, &leases, now_ms);
     let state = State {
         created_revs: created_revs(&deployments),
@@ -423,6 +424,7 @@ pub async fn run_pass(
         volumes,
         volume_claims,
         services,
+        ingresses,
         leases: tracker.leases(),
         now_ms,
         lease_ttl_ms,
@@ -614,6 +616,7 @@ mod tests {
             volumes: vec![],
             volume_claims: vec![],
             services: vec![],
+            ingresses: vec![],
             leases: leases.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             now_ms: now,
             lease_ttl_ms: 3000,

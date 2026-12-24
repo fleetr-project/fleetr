@@ -65,7 +65,11 @@
 //! onto the bridge gateway (`<slice>.1:53`, the nameserver injected
 //! into non-`hostNetwork` Pods' `/etc/resolv.conf`) and clears with the
 //! proxy, so a fenced or unaddressed Node stops answering from stale
-//! Service state too.
+//! Service state too. The Ingress controller (fleetr#123,
+//! [`crate::ingress`]) listens on `0.0.0.0:--ingress-port` (default
+//! 8080, `0` disables) and reconciles from the same tick's Ingress and
+//! Service lists, routing host/path to backend cluster IPs through the
+//! proxy; it clears with the proxy and DNS.
 //!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
@@ -85,6 +89,7 @@
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
 use crate::dns::ClusterDns;
+use crate::ingress::IngressController;
 use crate::proxy::ServiceProxy;
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -96,8 +101,8 @@ use fleetr_agent::{
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
 use fleetr_api::types::{
-    Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec, PodStatus,
-    Resources, Service,
+    Ingress, Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec,
+    PodStatus, Resources, Service,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -124,7 +129,14 @@ pub struct AgentConfig {
     pub log_addr: SocketAddr,
     /// MTU of the Pod bridge and veth interfaces (`--pod-mtu`).
     pub pod_mtu: u32,
+    /// Port the Ingress controller listens on (`--ingress-port`,
+    /// docs/networking.md); 0 disables Ingress on this Node.
+    pub ingress_port: u16,
 }
+
+/// Default Ingress listen port (docs/networking.md): every agent serves
+/// Ingress on `0.0.0.0:8080` unless `--ingress-port` says otherwise.
+pub const DEFAULT_INGRESS_PORT: u16 = 8080;
 
 /// Default Pod interface MTU: no overlay, so no encapsulation overhead to
 /// subtract from the usual Ethernet MTU (docs/networking.md).
@@ -733,6 +745,7 @@ pub async fn sync_once<R: ContainerRuntime>(
     proxy: &mut ServiceProxy,
     dns: &mut ClusterDns,
     dns_addr: Option<std::net::SocketAddr>,
+    ingress: &mut IngressController,
     now_ms: u64,
 ) -> Result<(), ClientError> {
     if lease.fenced(now_ms) {
@@ -740,6 +753,7 @@ pub async fn sync_once<R: ContainerRuntime>(
         // state; its containers are being stopped anyway.
         proxy.clear();
         dns.clear();
+        ingress.clear();
         // Fence without the API: a partitioned agent cannot list Pods, and must still
         // stop its containers. No Pod-status writes while fenced (see module docs).
         decide_tick(
@@ -791,9 +805,19 @@ pub async fn sync_once<R: ContainerRuntime>(
             .await?;
         proxy.reconcile(&servers_cfg.node, &services, rt).await;
         dns.reconcile(dns_addr, &services).await;
+        // Ingress routes to cluster IPs through the proxy, so it
+        // reconciles only in the same ensured state, from the live
+        // Ingress list plus the Service list above.
+        let (ingresses, _) = servers
+            .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
+            .await?;
+        ingress
+            .reconcile(&servers_cfg.node, &ingresses, &services)
+            .await;
     } else {
         proxy.clear();
         dns.clear();
+        ingress.clear();
     }
     Ok(())
 }
@@ -944,6 +968,10 @@ pub async fn run_until<R: ContainerRuntime>(
     let mut network = NetworkState::default();
     let mut proxy = ServiceProxy::new();
     let mut dns = ClusterDns::new();
+    let mut ingress = IngressController::new(
+        (cfg.ingress_port != 0)
+            .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_port))),
+    );
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_fenced = false;
@@ -956,6 +984,7 @@ pub async fn run_until<R: ContainerRuntime>(
                 }
                 proxy.clear();
                 dns.clear();
+                ingress.clear();
                 eprintln!("fleetr agent: stop signal; stopping containers");
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
@@ -1023,6 +1052,7 @@ pub async fn run_until<R: ContainerRuntime>(
                 .then(|| network.slice())
                 .flatten()
                 .map(|net| std::net::SocketAddr::from((net.gateway, 53))),
+            &mut ingress,
             now,
         )
         .await
@@ -1569,6 +1599,7 @@ mod tests {
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
         };
         let mut rt = FakeRuntime::default();
         rt.ensure_network(Some(
@@ -1599,6 +1630,7 @@ mod tests {
             &mut ServiceProxy::new(),
             &mut ClusterDns::new(),
             None,
+            &mut IngressController::new(None),
             0,
         )
         .await;
@@ -1618,6 +1650,7 @@ mod tests {
             &mut ServiceProxy::new(),
             &mut ClusterDns::new(),
             None,
+            &mut IngressController::new(None),
             100_000,
         )
         .await;
@@ -1899,6 +1932,7 @@ mod tests {
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         let mut fake = FakeRuntime::default();
@@ -2243,6 +2277,24 @@ mod tests {
             node: Some("agent-a".into()),
         }];
         api.update_status(svc, Audit::new("admin", None)).unwrap();
+        // An Ingress routing shop.example.com to that Service: the same
+        // pass must list it (an Agent identity may read Ingresses) and
+        // reconcile the controller.
+        let ing = Ingress {
+            metadata: ObjectMeta {
+                name: "shop".into(),
+                ..Default::default()
+            },
+            spec: fleetr_api::types::IngressSpec {
+                rules: vec![fleetr_api::types::IngressRule {
+                    host: "shop.example.com".into(),
+                    path: "/".into(),
+                    backend_service: "web".into(),
+                    backend_port: 18080,
+                }],
+            },
+        };
+        api.create(ing, Audit::new("admin", None)).unwrap();
 
         let now = SystemTime::now();
         let validity = Duration::from_secs(3600);
@@ -2275,6 +2327,7 @@ mod tests {
             log_dir: log_root("cfg"),
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
@@ -2293,6 +2346,7 @@ mod tests {
         lease.renewed(0);
         let mut proxy = ServiceProxy::new();
         let mut dns = ClusterDns::new();
+        let mut ingress = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
         rt.block_on(sync_once(
             &cfg,
             &clients,
@@ -2305,6 +2359,7 @@ mod tests {
             &mut dns,
             // Port 0 stands in for gateway:53 (binding 53 needs root).
             Some("127.0.0.1:0".parse().unwrap()),
+            &mut ingress,
             0,
         ))
         .unwrap();
@@ -2315,6 +2370,39 @@ mod tests {
             fake.service_addresses(),
             &["127.0.0.1".parse().unwrap()].into_iter().collect()
         );
+        // Ingress reconciled from the live Ingress list: the matched
+        // host routes to the Service cluster IP (the proxy accepts, the
+        // fake endpoint refuses, so the visible answer is 502), while an
+        // unmatched host is a 404 -- the two must not collapse.
+        let ingress_addr = ingress.bound_addr().expect("Ingress bound by sync_once");
+        let answer = |host: &str| {
+            rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut stream = tokio::net::TcpStream::connect(ingress_addr).await.unwrap();
+                stream
+                    .write_all(
+                        format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut out = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.read_to_string(&mut out),
+                )
+                .await
+                .expect("Ingress answer must not hang")
+                .unwrap();
+                out
+            })
+        };
+        assert!(answer("shop.example.com").contains("502"), "matched host");
+        assert!(
+            answer("other.example.com").contains("404"),
+            "unmatched host"
+        );
+        ingress.clear();
         proxy.clear();
         // Cluster DNS reconciled from the same Service list: the
         // Service name resolves to its cluster IP on the bound listener.

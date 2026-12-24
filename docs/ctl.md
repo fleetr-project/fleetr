@@ -64,6 +64,7 @@ and short forms included):
 | Pod | `pod`, `pods`, `po` |
 | Deployment | `deployment`, `deployments`, `deploy` |
 | Service | `service`, `services`, `svc` |
+| Ingress | `ingress`, `ingresses`, `ing` |
 | Lease | `lease`, `leases` |
 | Volume | `volume`, `volumes`, `vol` |
 | VolumeClaim | `volumeclaim`, `volumeclaims`, `pvc` |
