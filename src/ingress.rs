@@ -246,49 +246,146 @@ struct Request {
     path: String,
 }
 
+/// Whether `head` contains a bare CR or bare LF (one not part of a
+/// CRLF pair). Such a head is rejected outright: a backend that splits
+/// on bare LF would see headers (e.g. a second `Host`) the router
+/// never saw, so the forwarded head must parse identically there.
+/// A trailing CR is not bare yet -- its LF may arrive in the next read.
+fn has_bare_cr_or_lf(head: &[u8]) -> bool {
+    head.iter().enumerate().any(|(i, &b)| match b {
+        b'\n' => i == 0 || head[i - 1] != b'\r',
+        b'\r' => i + 1 < head.len() && head[i + 1] != b'\n',
+        _ => false,
+    })
+}
+
+/// RFC 9110 `token`: a header name must be non-empty and consist only
+/// of `tchar`s, so `Host : x` (space before the colon) is malformed
+/// rather than a header a lenient backend might still read as `Host`.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// Parse a request head (ending at the blank line). `Err(status)` is the
 /// HTTP status to answer: 400 for a malformed request.
 fn parse_head(head: &[u8]) -> Result<Request, u16> {
+    if has_bare_cr_or_lf(head) {
+        return Err(400);
+    }
     let text = std::str::from_utf8(head).map_err(|_| 400u16)?;
     let mut lines = text.split("\r\n");
     let line = lines.next().ok_or(400u16)?.to_string();
     let mut parts = line.split(' ');
-    let _method = parts.next().filter(|m| !m.is_empty()).ok_or(400u16)?;
-    let target = parts.next().ok_or(400u16)?;
+    let method = parts.next().filter(|m| is_token(m)).ok_or(400u16)?;
+    let target = parts.next().filter(|t| !t.is_empty()).ok_or(400u16)?;
     let version = parts.next().ok_or(400u16)?;
     if parts.next().is_some() || !version.starts_with("HTTP/") {
         return Err(400);
     }
     // Origin-form (`/path?query`) or absolute-form (`http://host/path`);
-    // asterisk-form (`*`) has no path to route.
-    let path = if let Some(rest) = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    {
-        match rest.find('/') {
-            Some(i) => &rest[i..],
-            None => "/",
-        }
-    } else if target.starts_with('/') {
+    // asterisk-form (`*`) has no path to route. An absolute-form target
+    // is rewritten to origin-form for forwarding, and its authority
+    // must agree with the `Host` header (checked below), so routing
+    // and the backend can never disagree about the authority.
+    let absolute = ["http://", "https://"].into_iter().find_map(|scheme| {
         target
-    } else {
-        return Err(400);
+            .get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            .map(|_| &target[scheme.len()..])
+    });
+    let (authority, origin_target) = match absolute {
+        Some(rest) => {
+            let end = rest.find(['/', '?']).unwrap_or(rest.len());
+            let authority = &rest[..end];
+            // Drop any userinfo; what remains is host[:port].
+            let authority = authority.rsplit('@').next().unwrap_or("");
+            if authority.is_empty() {
+                return Err(400);
+            }
+            let origin = if end < rest.len() && rest.as_bytes()[end] == b'/' {
+                rest[end..].to_string()
+            } else if end < rest.len() {
+                // `http://host?query`: origin-form is `/?query`.
+                format!("/{}", &rest[end..])
+            } else {
+                "/".to_string()
+            };
+            (Some(authority.to_string()), origin)
+        }
+        None if target.starts_with('/') => (None, target.to_string()),
+        None => return Err(400),
     };
-    let path = path.split('?').next().unwrap_or("/").to_string();
+    parse_head_rewritten(method, &origin_target, version, lines, authority.as_deref())
+}
+
+/// The header half of [`parse_head`], once the request target is in
+/// origin-form. `authority` is the absolute-form authority, if any.
+fn parse_head_rewritten<'a>(
+    method: &str,
+    origin_target: &str,
+    version: &str,
+    lines: impl Iterator<Item = &'a str>,
+    authority: Option<&str>,
+) -> Result<Request, u16> {
+    let path = origin_target.split('?').next().unwrap_or("/").to_string();
     let mut headers = Vec::new();
-    let mut host = String::new();
+    let mut host: Option<String> = None;
     for header in lines {
         if header.is_empty() {
             break;
         }
         let (name, value) = header.split_once(':').ok_or(400u16)?;
-        if name.eq_ignore_ascii_case("host") && host.is_empty() {
-            host = strip_port(value.trim());
+        if !is_token(name) {
+            return Err(400);
+        }
+        // No control bytes in a header value (HTAB and obs-text aside):
+        // they are exactly what a backend might parse differently.
+        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(400);
+        }
+        if name.eq_ignore_ascii_case("host") {
+            // RFC 9112: a server MUST reject a request with more than
+            // one Host header, rather than routing by one and
+            // forwarding both.
+            if host.is_some() {
+                return Err(400);
+            }
+            let value = value.trim();
+            if value.is_empty() || value.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(400);
+            }
+            host = Some(strip_port(value));
         }
         headers.push(header.to_string());
     }
+    let host = host.unwrap_or_default();
+    if let Some(authority) = authority {
+        if !host.is_empty() && !strip_port(authority).eq_ignore_ascii_case(&host) {
+            return Err(400);
+        }
+    }
     Ok(Request {
-        line,
+        line: format!("{method} {origin_target} {version}"),
         headers,
         host,
         path,
@@ -349,6 +446,13 @@ async fn handle(mut client: TcpStream, state: &RwLock<Snapshot>) {
                 "head too large",
             )
             .await;
+            return;
+        }
+        // No CRLFCRLF yet, so everything buffered is head: a bare CR
+        // or LF in it is malformed now, not after the head timeout
+        // (an LF-only head would otherwise never terminate).
+        if has_bare_cr_or_lf(&buf) {
+            respond_error(&mut client, 400, "Bad Request", "malformed request head").await;
             return;
         }
         let mut chunk = [0u8; 4096];
@@ -643,10 +747,74 @@ mod tests {
         let req = parse_head(b"GET http://shop.example.com/api HTTP/1.1\r\n\r\n").unwrap();
         assert_eq!(req.path, "/api");
         assert_eq!(req.host, "");
+        // Absolute-form is forwarded rewritten to origin-form.
+        assert_eq!(req.line, "GET /api HTTP/1.1");
         assert_eq!(parse_head(b"garbage\r\n\r\n").err(), Some(400));
         assert_eq!(parse_head(b"OPTIONS * HTTP/1.1\r\n\r\n").err(), Some(400));
         assert_eq!(strip_port("[::1]:8080"), "[::1]");
         assert_eq!(strip_port("example.com"), "example.com");
+    }
+
+    #[test]
+    fn parse_head_rejects_smuggling_shaped_heads() {
+        // Duplicate Host: routed by one, both forwarded, before the fix.
+        assert_eq!(
+            parse_head(
+                b"GET / HTTP/1.1\r\nHost: shop.example.com\r\nHost: other.example.com\r\n\r\n"
+            )
+            .err(),
+            Some(400)
+        );
+        // Bare LF inside a header value: a backend splitting on LF
+        // would see a second Host the router never saw.
+        assert_eq!(
+            parse_head(b"GET / HTTP/1.1\r\nHost: shop.example.com\r\nX-Test: a\nHost: other.example.com\r\n\r\n")
+                .err(),
+            Some(400)
+        );
+        // Bare CR, and an LF-only head.
+        assert_eq!(
+            parse_head(b"GET / HTTP/1.1\r\nHost: shop.example.com\rX-Test: a\r\n\r\n").err(),
+            Some(400)
+        );
+        assert_eq!(
+            parse_head(b"GET / HTTP/1.1\nHost: shop.example.com\n\n").err(),
+            Some(400)
+        );
+        // Space before the colon, obs-fold, and other non-token names
+        // must be 400, not forwarded for a lenient backend to read.
+        for head in [
+            &b"GET / HTTP/1.1\r\nHost : shop.example.com\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: shop.example.com\r\n folded\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHo st: shop.example.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\n: shop.example.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: shop example.com\r\n\r\n",
+        ] {
+            assert_eq!(parse_head(head).err(), Some(400), "{head:?}");
+        }
+        // Absolute-form authority disagreeing with Host: reject, so
+        // routing and the backend cannot disagree about the authority.
+        assert_eq!(
+            parse_head(
+                b"GET http://other.example.com/api HTTP/1.1\r\nHost: shop.example.com\r\n\r\n"
+            )
+            .err(),
+            Some(400)
+        );
+        // Agreeing authority (port and case aside) routes, and the
+        // forwarded line is origin-form.
+        let req = parse_head(
+            b"GET http://Shop.Example.com:8080/api?x=1 HTTP/1.1\r\nHost: shop.example.com\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(req.line, "GET /api?x=1 HTTP/1.1");
+        assert_eq!(req.path, "/api");
+        assert_eq!(req.host, "shop.example.com");
+        // A well-formed head with token punctuation still parses.
+        let req = parse_head(b"GET / HTTP/1.1\r\nHost: shop.example.com\r\nX-Test_1: a\tb\r\n\r\n")
+            .unwrap();
+        assert_eq!(req.headers.len(), 2);
     }
 
     /// A one-shot HTTP backend answering `body` and echoing the request
@@ -807,6 +975,55 @@ mod tests {
         )
         .await;
         assert!(out.contains("api / "), "{out}");
+        controller.clear();
+    }
+
+    #[tokio::test]
+    async fn malformed_heads_are_400_and_never_reach_the_backend() {
+        let web_addr = backend_server("web").await;
+        let services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            web_addr.port(),
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        // An any-host rule too, so a head the router cannot read a
+        // Host from would still route (and reach the backend) if it
+        // were forwarded instead of rejected.
+        let ingresses = vec![ingress(
+            "shop",
+            vec![
+                rule("shop.example.com", "/", "web", web_addr.port()),
+                rule("", "/", "web", web_addr.port()),
+            ],
+        )];
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
+        controller.reconcile(NODE, &ingresses, &services).await;
+        let addr = controller.bound_addr().unwrap();
+        for raw in [
+            // Duplicate Host.
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nHost: other.example.com\r\n\r\n",
+            // Bare LF smuggling a second Host past the router.
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nX-Test: a\nHost: other.example.com\r\n\r\n",
+            // Space before the colon.
+            "GET / HTTP/1.1\r\nHost : shop.example.com\r\n\r\n",
+            // Absolute-form authority disagreeing with Host.
+            "GET http://other.example.com/ HTTP/1.1\r\nHost: shop.example.com\r\n\r\n",
+            // LF-only head: answered 400, not left to time out.
+            "GET / HTTP/1.1\nHost: shop.example.com\n\n",
+        ] {
+            let out = request(addr, raw).await;
+            assert!(out.contains("400 Bad Request"), "{raw:?} -> {out}");
+            assert!(!out.contains("web /"), "backend reached: {out}");
+        }
+        // Agreeing absolute-form still routes, forwarded origin-form
+        // (the backend echoes the path it received).
+        let out = request(
+            addr,
+            "GET http://shop.example.com/api HTTP/1.1\r\nHost: shop.example.com\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("200 OK") && out.contains("web /api"), "{out}");
         controller.clear();
     }
 
