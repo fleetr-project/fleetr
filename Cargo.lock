@@ -904,7 +904,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -989,7 +989,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#dbd3fb1fd6cf8413ff78bfbfdff59928f9a6bee3"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#ab73b33c20c4db1faa5858a7fd5feecb5e23b46d"
 dependencies = [
  "fleetr-api",
 ]
@@ -997,7 +997,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#7e6d7fef10ef1fd2d976e2b76b54918e5f99d0a0"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#9818ac3dea86c8e85dba790c7500fd561383784f"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1032,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#9675a2fdc8b3ab8bc4558b81bd5db0dcbaed18d0"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#da35e3ab137bdd71d5ca6893eb09f00f70c71242"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",
@@ -1057,7 +1057,7 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#4e2a30c5
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#4a5be188485c2a7cc9f7875d05743d8eafaadfa6"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#7e6b1a28b1745b973010959acc4fb17fbf59c06a"
 dependencies = [
  "flate2",
  "libc",
@@ -1079,7 +1079,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#bd937251d6b18e7a41ac281f2cd7ca4b014e9c52"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#73f59fd0e658bd2d0fa2305fdde4d658339b5a41"
 dependencies = [
  "fleetr-api",
  "serde",
@@ -3350,7 +3350,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3774,7 +3774,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4122,7 +4122,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4141,7 +4141,7 @@ dependencies = [
  "cfg-if 1.0.5",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4274,7 +4274,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5066,7 +5066,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -5644,4 +5644,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
