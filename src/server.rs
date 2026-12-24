@@ -5,7 +5,7 @@
 //! `audit.log` (archived audit records). Starting on an existing directory resumes the
 //! node; the replica re-applies its committed log as it learns the commit index.
 
-use crate::controller::{self, LeaseTracker, PodCidrConfig};
+use crate::controller::{self, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
 use crate::peer::{self, node_identity};
 use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
 use fleetr_api::http::{Client, Server};
@@ -56,6 +56,9 @@ pub struct NodeConfig {
     /// assigns Node slices from (`--pod-cidr` / `--node-cidr-mask`).
     /// Set the same value on every server: whichever node leads assigns.
     pub pod_network: PodCidrConfig,
+    /// Service cluster-IP range the leader's controller allocates cluster
+    /// IPs from (`--service-cidr`). Set the same value on every server.
+    pub service_network: ServiceCidrConfig,
 }
 
 impl NodeConfig {
@@ -71,6 +74,7 @@ impl NodeConfig {
             seed: 0,
             retention_revisions: DEFAULT_RETENTION_REVISIONS,
             pod_network: PodCidrConfig::default(),
+            service_network: ServiceCidrConfig::default(),
         }
     }
 }
@@ -423,6 +427,7 @@ pub async fn start_with(
         tls.client.clone(),
         cfg.lease_ttl,
         cfg.pod_network,
+        cfg.service_network,
     )));
     Ok(Running {
         id: cfg.id,
@@ -443,6 +448,7 @@ async fn control_loop(
     tls: Arc<ClientConfig>,
     lease_ttl: Duration,
     pod_network: PodCidrConfig,
+    service_network: ServiceCidrConfig,
 ) {
     let Ok(client) = Client::new(api_addr, &identity, tls) else {
         return;
@@ -469,8 +475,15 @@ async fn control_loop(
             continue;
         }
         let ttl = lease_ttl.as_millis() as u64;
-        if let Err(e) =
-            controller::run_pass(&client, &mut tracker, now_ms(), ttl, &pod_network).await
+        if let Err(e) = controller::run_pass(
+            &client,
+            &mut tracker,
+            now_ms(),
+            ttl,
+            &pod_network,
+            &service_network,
+        )
+        .await
         {
             // No quorum, a leader change mid-pass: the next pass starts from fresh reads.
             eprintln!("fleetr server: controller pass failed: {e:?}");

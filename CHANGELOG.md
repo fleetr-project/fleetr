@@ -9,6 +9,13 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Services: a `Service` resource (selector + TCP ports) gets a
+  controller-allocated cluster IP from the new `fleetr server`/`fleetr
+  dev --service-cidr` range (default `10.96.0.0/16`, must not overlap
+  `--pod-cidr`), shown by `fleetr ctl get svc`; its status also lists
+  the ready endpoint Pods. Forwarding traffic to the cluster IP is the
+  next step (docs/networking.md); nothing answers on it yet.
+
 - Pod networking: Pods run in their own network namespace with an IP
   from their Node's slice of the cluster Pod CIDR instead of sharing
   the host network (`hostNetwork: true` in the Pod spec opts back into

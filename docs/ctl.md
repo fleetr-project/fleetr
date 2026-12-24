@@ -63,6 +63,7 @@ and short forms included):
 | Node | `node`, `nodes`, `no` |
 | Pod | `pod`, `pods`, `po` |
 | Deployment | `deployment`, `deployments`, `deploy` |
+| Service | `service`, `services`, `svc` |
 | Lease | `lease`, `leases` |
 | Volume | `volume`, `volumes`, `vol` |
 | VolumeClaim | `volumeclaim`, `volumeclaims`, `pvc` |

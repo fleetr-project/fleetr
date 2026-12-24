@@ -5,7 +5,9 @@
 //! and the writes ([`run_pass`]). It also assigns each Node its Pod CIDR
 //! slice (`status.podCidr`, docs/networking.md): the lowest free slice of
 //! the cluster Pod CIDR, written once and never reassigned while the Node
-//! object exists.
+//! object exists; and each Service its cluster IP (`status.clusterIp`):
+//! the lowest free address of the Service CIDR, likewise written once,
+//! plus its endpoint set (`status.endpoints`) recomputed every pass.
 //!
 //! Leases. A Node's agent renews its lease by writing the `Kind::Lease` object named
 //! after the Node (`Lease { metadata, spec.renew_time_ms }`); `renew_time_ms` is
@@ -19,7 +21,10 @@
 //! or readiness write extends a dead agent's lease.
 
 use fleetr_api::http::{Client, ClientError};
-use fleetr_api::types::{parse_ipv4_cidr, Deployment, Lease, Node, Pod, Volume, VolumeClaim};
+use fleetr_api::types::{
+    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, Endpoint, Lease, Node, Pod, Service,
+    Volume, VolumeClaim,
+};
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -78,6 +83,53 @@ impl PodCidrConfig {
     }
 }
 
+/// The Service cluster-IP range (`--service-cidr`, default
+/// `10.96.0.0/16`, docs/networking.md, Addressing). Disjoint from the Pod
+/// CIDR; the server refuses to start when they overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceCidrConfig {
+    pub network: Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+impl Default for ServiceCidrConfig {
+    fn default() -> Self {
+        ServiceCidrConfig {
+            network: Ipv4Addr::new(10, 96, 0, 0),
+            prefix_len: 16,
+        }
+    }
+}
+
+impl ServiceCidrConfig {
+    /// Parse a `--service-cidr` value. The address must be the network
+    /// address (host bits zero) and the prefix at most /30, so the range
+    /// holds at least two allocatable addresses besides its reserved first
+    /// and last.
+    pub fn parse(service_cidr: &str) -> Result<Self, String> {
+        let (network, prefix_len) = parse_ipv4_cidr(service_cidr).ok_or_else(|| {
+            format!(
+                "--service-cidr {service_cidr:?} is not an IPv4 CIDR with zero host bits \
+                 (for example 10.96.0.0/16)"
+            )
+        })?;
+        if prefix_len > 30 {
+            return Err(format!(
+                "--service-cidr {service_cidr:?} leaves no allocatable cluster IP \
+                 (maximum prefix length 30)"
+            ));
+        }
+        Ok(ServiceCidrConfig {
+            network,
+            prefix_len,
+        })
+    }
+
+    fn cidr(&self) -> String {
+        format!("{}/{}", self.network, self.prefix_len)
+    }
+}
+
 /// One write the leader should make.
 // `CreatePod` carries a whole `Pod`, which grew past clippy's size threshold
 // when `PodStatus` gained `container_statuses`. Steps are transient values
@@ -103,6 +155,13 @@ pub enum Step {
         replicas: u64,
         ready_replicas: u64,
     },
+    /// Write a Service's status: its cluster IP (allocated in this pass
+    /// when it had none) and its recomputed endpoint set.
+    UpdateServiceStatus {
+        name: String,
+        cluster_ip: Option<String>,
+        endpoints: Vec<Endpoint>,
+    },
 }
 
 /// What to do now. Reconcile actions win over binds: a bind decided from a snapshot that
@@ -113,13 +172,22 @@ pub enum Step {
 /// than writing counts that are already stale; but it never blocks binds, or a
 /// Deployment whose status counts differ would starve scheduling on every pass.
 /// Binds do not change the counts, so the two run together.
-pub fn plan_pass(s: &State, pod_network: &PodCidrConfig) -> Vec<Step> {
+pub fn plan_pass(
+    s: &State,
+    pod_network: &PodCidrConfig,
+    service_network: &ServiceCidrConfig,
+) -> Vec<Step> {
     // Slice assignment rides along with every pass, ahead of reconcile:
     // a Node without a slice stays NotReady and unschedulable, so letting
     // reconcile's early return starve assignment would wedge a fresh Node
     // behind unrelated Pod churn. The writes are independent (distinct
     // Node objects, CAS on resourceVersion), so they compose safely.
     let mut steps = assign_pod_cidrs(&s.nodes, pod_network);
+    // Cluster-IP allocation and endpoint refresh ride along the same way:
+    // independent CAS writes on distinct Service objects, and a Service
+    // without a cluster IP is invisible to the proxy and DNS until this
+    // lands, so reconcile churn must not starve it either.
+    steps.extend(service_status_steps(s, service_network));
     let mut reconcile_steps = Vec::new();
     let mut status_steps = Vec::new();
     for a in reconcile(s) {
@@ -215,6 +283,51 @@ fn assign_pod_cidrs(nodes: &[Node], cfg: &PodCidrConfig) -> Vec<Step> {
     steps
 }
 
+/// The Service status writes for this pass: Services in name order, each
+/// keeping its cluster IP when it has one (never reassigned while the
+/// Service exists, even one outside the configured range; deleting the
+/// Service is what releases the address) or taking the lowest free
+/// address of the Service CIDR, with addresses reserved earlier in this
+/// pass counted as used so two Services created together cannot take the
+/// same one. The allocator state is exactly the stored Services, so a
+/// leader restart re-lists and never reissues a live address. Exhaustion
+/// leaves `cluster_ip` unset (the proxy and DNS ignore the Service until
+/// an address frees up); the endpoint set is still refreshed. A step is
+/// planned only when the status would actually change, so a steady
+/// cluster produces no writes.
+fn service_status_steps(s: &State, cfg: &ServiceCidrConfig) -> Vec<Step> {
+    let mut used: BTreeSet<Ipv4Addr> = s
+        .services
+        .iter()
+        .filter_map(|svc| svc.status.cluster_ip.as_deref())
+        .filter_map(|ip| ip.parse().ok())
+        .collect();
+    let mut services: Vec<&Service> = s.services.iter().collect();
+    services.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let mut steps = Vec::new();
+    for svc in services {
+        let cluster_ip = match &svc.status.cluster_ip {
+            Some(ip) => Some(ip.clone()),
+            None => {
+                let allocated = lowest_free_cluster_ip(&cfg.cidr(), &used);
+                if let Some(ip) = allocated {
+                    used.insert(ip);
+                }
+                allocated.map(|ip| ip.to_string())
+            }
+        };
+        let endpoints = svc.endpoints_for(&s.pods);
+        if cluster_ip != svc.status.cluster_ip || endpoints != svc.status.endpoints {
+            steps.push(Step::UpdateServiceStatus {
+                name: svc.metadata.name.clone(),
+                cluster_ip,
+                endpoints,
+            });
+        }
+    }
+    steps
+}
+
 /// Node lease times on the leader's clock. See the module docs.
 #[derive(Debug, Default)]
 pub struct LeaseTracker {
@@ -291,6 +404,7 @@ pub async fn run_pass(
     now_ms: u64,
     lease_ttl_ms: u64,
     pod_network: &PodCidrConfig,
+    service_network: &ServiceCidrConfig,
 ) -> Result<PassReport, ClientError> {
     use fleetr_api::http::At;
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
@@ -299,6 +413,7 @@ pub async fn run_pass(
     let (leases, _) = client.list::<Lease>(At::Latest).await?;
     let (volumes, _) = client.list::<Volume>(At::Latest).await?;
     let (volume_claims, _) = client.list::<VolumeClaim>(At::Latest).await?;
+    let (services, _) = client.list::<Service>(At::Latest).await?;
     tracker.observe(&nodes, &leases, now_ms);
     let state = State {
         created_revs: created_revs(&deployments),
@@ -307,6 +422,7 @@ pub async fn run_pass(
         nodes,
         volumes,
         volume_claims,
+        services,
         leases: tracker.leases(),
         now_ms,
         lease_ttl_ms,
@@ -316,7 +432,7 @@ pub async fn run_pass(
     // Node revisions this pass's binds landed at: a second bind to the same Node
     // must expect the revision the first bind returned, not the listed one.
     let mut bound_node_versions: BTreeMap<String, u64> = BTreeMap::new();
-    for step in plan_pass(&state, pod_network) {
+    for step in plan_pass(&state, pod_network, service_network) {
         let res: Result<(), ClientError> = match &step {
             Step::AssignPodCidr { name, cidr } => {
                 let Some(node) = state.nodes.iter().find(|n| &n.metadata.name == name) else {
@@ -371,6 +487,23 @@ pub async fn run_pass(
                     .update_status(&deployment, Some("status"))
                     .await
                     .map(|_| ())
+            }
+            Step::UpdateServiceStatus {
+                name,
+                cluster_ip,
+                endpoints,
+            } => {
+                let Some(service) = state.services.iter().find(|v| &v.metadata.name == name) else {
+                    continue;
+                };
+                // Same CAS pattern as AssignPodCidr: the listed
+                // resourceVersion is the expected version, so a concurrent
+                // write conflicts, counts as a lost race, and the next pass
+                // recomputes allocation and endpoints from a fresh list.
+                let mut service = service.clone();
+                service.status.cluster_ip = cluster_ip.clone();
+                service.status.endpoints = endpoints.clone();
+                client.update_status(&service, reason).await.map(|_| ())
             }
             Step::Bind { pod, node } => {
                 // `spec.nodeName` is immutable on a plain update; the bind
@@ -480,6 +613,7 @@ mod tests {
             nodes,
             volumes: vec![],
             volume_claims: vec![],
+            services: vec![],
             leases: leases.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             now_ms: now,
             lease_ttl_ms: 3000,
@@ -491,6 +625,7 @@ mod tests {
         let steps = plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         assert_eq!(steps.len(), 2);
         assert!(steps.iter().all(|s| matches!(s, Step::CreatePod(_))));
@@ -501,6 +636,7 @@ mod tests {
         let first = plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         let pods: Vec<Pod> = first
             .into_iter()
@@ -515,6 +651,7 @@ mod tests {
         let steps = plan_pass(
             &state(vec![node("n1", 5)], pods, &[("n1", 0)], 10),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         // Both binds land in this pass; the stale status counts (0/0 observed
         // as 2 live, 0 ready) ride along instead of blocking scheduling.
@@ -542,7 +679,7 @@ mod tests {
         // the observed counts, nothing else.
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default()),
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 replicas: 2,
@@ -554,14 +691,14 @@ mod tests {
         s.deployments[0].status.replicas = 2;
         s.deployments[0].status.ready_replicas = 2;
         assert!(
-            plan_pass(&s, &PodCidrConfig::default()).is_empty(),
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()).is_empty(),
             "{:?}",
-            plan_pass(&s, &PodCidrConfig::default())
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
         );
         // One Pod not ready: ready_replicas drops, replicas does not.
         s.pods[0].status.ready = false;
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default()),
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 replicas: 2,
@@ -576,6 +713,7 @@ mod tests {
         plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         )
         .into_iter()
         .map(|s| match s {
@@ -598,7 +736,7 @@ mod tests {
         s.deployments.clear();
         s.created_revs.clear();
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default()),
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
             vec![
                 Step::DeletePod("web-0".into()),
                 Step::DeletePod("web-1".into())
@@ -615,7 +753,7 @@ mod tests {
         s.deployments[0].metadata.resource_version = 25;
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
-        let steps = plan_pass(&s, &PodCidrConfig::default());
+        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
         let deleted: Vec<&str> = steps
             .iter()
             .filter_map(|s| match s {
@@ -650,7 +788,7 @@ mod tests {
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default())
+            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
                 .iter()
                 .any(|s| matches!(s, Step::DeletePod(_))),
             "current incarnation's Pods must not be collected"
@@ -672,7 +810,7 @@ mod tests {
             s.created_revs
         );
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default())
+            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
                 .iter()
                 .any(|s| matches!(s, Step::DeletePod(_))),
             "Pods of a Deployment with unknown create revision must not be collected"
@@ -688,11 +826,13 @@ mod tests {
         let steps = plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 3000),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         assert_eq!(steps[0], Step::MarkNodeNotReady("n1".into()));
         let fresh = plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 2999),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         assert!(!fresh.contains(&Step::MarkNodeNotReady("n1".into())));
     }
@@ -720,7 +860,7 @@ mod tests {
                 condition: Condition::Ready,
             });
             s.volumes = volumes;
-            plan_pass(&s, &PodCidrConfig::default())
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
         };
         // Fully live chain: the Deployment's Pods are created.
         let steps = gated(vec![volume(&["n1"])], vec![node("n1", 5)], &[("n1", 0)]);
@@ -738,6 +878,135 @@ mod tests {
             !steps.iter().any(|s| matches!(s, Step::CreatePod(_))),
             "dead chain node must block Pod creation: {steps:?}"
         );
+    }
+
+    fn service(name: &str) -> Service {
+        Service {
+            metadata: fleetr_api::types::ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: fleetr_api::types::ServiceSpec {
+                selector: [("app".to_string(), name.to_string())].into(),
+                ports: vec![fleetr_api::types::ServicePort {
+                    name: "http".into(),
+                    port: 80,
+                    target_port: 8080,
+                    protocol: fleetr_api::types::Protocol::Tcp,
+                }],
+            },
+            ..Default::default()
+        }
+    }
+
+    fn service_steps(s: &State) -> Vec<Step> {
+        plan_pass(s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
+            .into_iter()
+            .filter(|step| matches!(step, Step::UpdateServiceStatus { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn cluster_ips_are_allocated_lowest_first_once_and_released_on_delete() {
+        let mut s = state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10);
+        // Two Services created together take distinct addresses in name
+        // order, in the same pass.
+        s.services = vec![service("web"), service("api")];
+        assert_eq!(
+            service_steps(&s),
+            vec![
+                Step::UpdateServiceStatus {
+                    name: "api".into(),
+                    cluster_ip: Some("10.96.0.1".into()),
+                    endpoints: vec![],
+                },
+                Step::UpdateServiceStatus {
+                    name: "web".into(),
+                    cluster_ip: Some("10.96.0.2".into()),
+                    endpoints: vec![],
+                },
+            ]
+        );
+        // Once written, the allocation is stable: a later pass (a leader
+        // restart re-listing the same Services) plans no rewrite and never
+        // reissues a live address to a third Service.
+        s.services[0].status.cluster_ip = Some("10.96.0.2".into());
+        s.services[1].status.cluster_ip = Some("10.96.0.1".into());
+        assert_eq!(service_steps(&s), vec![]);
+        s.services.push(service("db"));
+        assert_eq!(
+            service_steps(&s),
+            vec![Step::UpdateServiceStatus {
+                name: "db".into(),
+                cluster_ip: Some("10.96.0.3".into()),
+                endpoints: vec![],
+            }]
+        );
+        // Deleting a Service releases its address for the next allocation.
+        s.services.retain(|svc| svc.metadata.name != "api");
+        s.services
+            .iter_mut()
+            .find(|svc| svc.metadata.name == "db")
+            .unwrap()
+            .status
+            .cluster_ip = Some("10.96.0.3".into());
+        s.services.push(service("cache"));
+        assert_eq!(
+            service_steps(&s),
+            vec![Step::UpdateServiceStatus {
+                name: "cache".into(),
+                cluster_ip: Some("10.96.0.1".into()),
+                endpoints: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn service_endpoints_follow_pod_ready_and_delete() {
+        let mut pods = owned_pods();
+        for (i, pod) in pods.iter_mut().enumerate() {
+            pod.status.pod_ip = Some(format!("10.244.0.{}", i + 5));
+        }
+        let mut s = state(vec![node("n1", 5)], pods, &[("n1", 0)], 10);
+        let mut web = service("web");
+        web.status.cluster_ip = Some("10.96.0.1".into());
+        s.services = vec![web];
+        let steps = service_steps(&s);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let Step::UpdateServiceStatus { endpoints, .. } = &steps[0] else {
+            panic!("{steps:?}")
+        };
+        assert_eq!(
+            endpoints.iter().map(|e| e.pod.as_str()).collect::<Vec<_>>(),
+            vec!["web-0", "web-1"]
+        );
+        // Steady state: status already carries that endpoint set.
+        s.services[0].status.endpoints = endpoints.clone();
+        assert_eq!(service_steps(&s), vec![]);
+        // A Pod going unready, then being deleted, shrinks the set each time.
+        s.pods[1].status.ready = false;
+        let steps = service_steps(&s);
+        let Step::UpdateServiceStatus { endpoints, .. } = &steps[0] else {
+            panic!("{steps:?}")
+        };
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].pod, "web-0");
+        s.services[0].status.endpoints = endpoints.clone();
+        s.pods.retain(|pod| pod.metadata.name != "web-0");
+        let steps = service_steps(&s);
+        let Step::UpdateServiceStatus { endpoints, .. } = &steps[0] else {
+            panic!("{steps:?}")
+        };
+        assert!(endpoints.is_empty(), "{endpoints:?}");
+    }
+
+    #[test]
+    fn service_cidr_config_rejects_bad_ranges() {
+        assert!(ServiceCidrConfig::parse("10.96.0.0/16").is_ok());
+        assert!(ServiceCidrConfig::parse("10.96.0.0/30").is_ok());
+        for bad in ["10.96.0.1/16", "10.96.0.0/31", "10.96.0.0", "junk"] {
+            assert!(ServiceCidrConfig::parse(bad).is_err(), "{bad}");
+        }
     }
 
     /// The bind transaction rewrites the Node unchanged at the Pod's revision, so
@@ -796,6 +1065,7 @@ mod tests {
                 1_000,
                 3_000,
                 &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
             ))
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
@@ -809,6 +1079,7 @@ mod tests {
                 1_100,
                 3_000,
                 &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
             ))
             .unwrap();
         assert_eq!(
@@ -833,6 +1104,7 @@ mod tests {
             2_000,
             3_000,
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         ))
         .unwrap();
         assert_eq!(
@@ -860,6 +1132,7 @@ mod tests {
             2_100,
             3_000,
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         ))
         .unwrap();
         assert_eq!(tracker.leases()["n1"], 2_100, "Lease write renews");
@@ -871,6 +1144,7 @@ mod tests {
             5_099,
             3_000,
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -884,6 +1158,7 @@ mod tests {
             5_100,
             3_000,
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -897,6 +1172,7 @@ mod tests {
         let steps = plan_pass(
             &state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10),
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         );
         assert!(
             !steps.iter().any(|s| matches!(s, Step::Bind { .. })),
@@ -959,6 +1235,7 @@ mod tests {
             1_000,
             3_000,
             &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
         ))
         .unwrap();
         let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
@@ -1066,6 +1343,7 @@ mod tests {
                 now_ms,
                 3_000,
                 &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
             ))
             .unwrap()
         };
@@ -1182,6 +1460,7 @@ mod tests {
                 now_ms,
                 3_000,
                 &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
             ))
             .unwrap()
         };
@@ -1401,7 +1680,7 @@ mod tests {
         let mut fresh = node_with_cidr("n1", None);
         fresh.status.ready = false;
         let s = state(vec![fresh], vec![], &[("n1", 0)], 10);
-        let steps = plan_pass(&s, &PodCidrConfig::default());
+        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
         assert_eq!(
             steps[0],
             Step::AssignPodCidr {
@@ -1419,7 +1698,7 @@ mod tests {
         assigned.status.ready = false;
         let s = state(vec![assigned], vec![], &[("n1", 0)], 10);
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default())
+            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
                 .iter()
                 .any(|st| matches!(st, Step::AssignPodCidr { .. })),
             "assigned Node must not be reassigned"

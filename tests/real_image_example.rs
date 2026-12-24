@@ -83,6 +83,7 @@ async fn real_image_example_applies_and_reaches_running() {
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: Some("agent-a".to_string()),
         pod_network: fleetr::controller::PodCidrConfig::default(),
+        service_network: fleetr::controller::ServiceCidrConfig::default(),
     })
     .await
     .unwrap();
