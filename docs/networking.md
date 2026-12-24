@@ -424,6 +424,12 @@ nowhere else. No overlay, no host routes, no route distribution.
   IP yet, does not serve the rule's port, or has no ready endpoint on
   this Node answers `503` with the cause in the body; a backend that
   refuses or drops the connection before answering is a `502`.
+  A malformed request head is a `400` and is never forwarded:
+  duplicate `Host`, a bare CR or LF anywhere in the head, a header
+  name that is not an RFC 9110 token (e.g. space before the colon),
+  or an absolute-form target whose authority disagrees with `Host`
+  (agreeing absolute-form is forwarded rewritten to origin-form), so
+  the backend parses the forwarded head exactly as the router did.
   Rules reconcile on the agent tick and take effect on the next
   request without rebinding the listener; while the lease is fenced
   or the bridge is not ensured the listener closes, like the proxy
