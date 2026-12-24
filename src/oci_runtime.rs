@@ -112,6 +112,10 @@ pub(crate) trait InnerRuntime {
     fn log_path(&self, id: &str) -> Option<PathBuf>;
     /// Idempotently create the Pod bridge holding `gateway` for `slice`.
     fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()>;
+    /// Make the bridge's cluster-IP `/32`s exactly `desired`; returns
+    /// the addresses that had to be (re-)added (fleetr#121).
+    fn sync_cluster_ips(&self, desired: &BTreeSet<Ipv4Addr>)
+        -> std::io::Result<BTreeSet<Ipv4Addr>>;
     /// Rescan the container records for their Pod IP claims; a corrupt
     /// record is an [`IpamError`], never a guess.
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError>;
@@ -136,6 +140,13 @@ impl InnerRuntime for Runtime {
 
     fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()> {
         Runtime::ensure_bridge(self, slice, gateway, mtu)
+    }
+
+    fn sync_cluster_ips(
+        &self,
+        desired: &BTreeSet<Ipv4Addr>,
+    ) -> std::io::Result<BTreeSet<Ipv4Addr>> {
+        Runtime::sync_cluster_ips(self, desired)
     }
 
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
@@ -733,6 +744,21 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
     }
 
+    fn sync_service_addresses(
+        &mut self,
+        cluster_ips: &BTreeSet<Ipv4Addr>,
+    ) -> Result<BTreeSet<Ipv4Addr>, RuntimeError> {
+        // The /32s live on the bridge ensure_network created; without a
+        // slice there is no bridge to hold them, and the proxy must not
+        // bind cluster IPs that are not local.
+        if self.network.is_none() {
+            return Err(other(
+                "no Pod slice assigned: cluster IPs need the ensured bridge",
+            ));
+        }
+        self.rt.sync_cluster_ips(cluster_ips).map_err(other)
+    }
+
     fn start(
         &mut self,
         key: &ContainerKey,
@@ -1073,6 +1099,9 @@ mod tests {
         allocations_error: Option<IpamError>,
         /// Scripted `ensure_bridge` failure message.
         ensure_error: Option<String>,
+        /// Cluster IPs currently on the fake bridge. Interior
+        /// mutability: the real `sync_cluster_ips` takes `&self`.
+        cluster_ips: std::cell::RefCell<BTreeSet<Ipv4Addr>>,
     }
 
     impl InnerRuntime for FakeRuntime {
@@ -1164,6 +1193,16 @@ mod tests {
                 Some(e) => Err(std::io::Error::other(e.clone())),
                 None => Ok(()),
             }
+        }
+
+        fn sync_cluster_ips(
+            &self,
+            desired: &BTreeSet<Ipv4Addr>,
+        ) -> std::io::Result<BTreeSet<Ipv4Addr>> {
+            let mut current = self.cluster_ips.borrow_mut();
+            let added: BTreeSet<Ipv4Addr> = desired.difference(&current).copied().collect();
+            *current = desired.clone();
+            Ok(added)
         }
 
         fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
@@ -2170,5 +2209,25 @@ mod tests {
         rt.ensure_network(None).unwrap();
         assert_eq!(rt.network, None);
         assert!(rt.start(&key(), &spec(), false).is_err());
+    }
+
+    #[test]
+    fn sync_service_addresses_needs_a_slice_and_reports_readds() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime::default());
+        let desired: BTreeSet<Ipv4Addr> = ["10.96.0.1".parse().unwrap()].into_iter().collect();
+        // No slice: no bridge, so the sync fails visibly instead of
+        // letting the proxy bind a non-local cluster IP.
+        assert!(rt.sync_service_addresses(&desired).is_err());
+        rt.ensure_network(Some(&slice())).unwrap();
+        assert_eq!(rt.sync_service_addresses(&desired).unwrap(), desired);
+        // Steady state reports nothing; deleting the Service (empty
+        // sync) and recreating it reports the address again, which is
+        // the proxy's rebind signal.
+        assert!(rt.sync_service_addresses(&desired).unwrap().is_empty());
+        assert!(rt
+            .sync_service_addresses(&BTreeSet::new())
+            .unwrap()
+            .is_empty());
+        assert_eq!(rt.sync_service_addresses(&desired).unwrap(), desired);
     }
 }

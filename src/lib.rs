@@ -19,4 +19,5 @@ pub mod logs;
 #[cfg(target_os = "linux")]
 pub mod oci_runtime;
 pub mod peer;
+pub mod proxy;
 pub mod server;
