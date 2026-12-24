@@ -127,9 +127,11 @@ and its bridge ensured, and every Pod runs in its own network namespace with an
 address from the slice unless its spec sets `hostNetwork`. Probes dial the Pod IP.
 `fleetr agent --pod-mtu` (default 1500) sets the bridge/veth MTU. Pod IPs are reachable
 on the same Node only in this phase: no cross-Node routing or NAT egress yet.
-Services get cluster IPs proxied to ready local endpoints, and Service names
-resolve in Pods through the agent's cluster DNS on the bridge gateway
-(docs/networking.md).
+Services get cluster IPs proxied to ready local endpoints, Service names
+resolve in Pods through the agent's cluster DNS on the bridge gateway,
+and every agent serves HTTP Ingress on `0.0.0.0:8080`
+(`fleetr agent --ingress-port`, `0` disables) routing host/path to
+backend Services (`examples/ingress.k`, docs/networking.md).
 `tests/cluster.rs` starts three servers and an agent in one process and kills the leader.
 
 Talk to the cluster with `fleetr ctl` (identity `admin` unless `--identity` says otherwise;

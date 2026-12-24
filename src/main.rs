@@ -169,6 +169,10 @@ struct DevArgs {
     /// Service cluster-IP range, as `fleetr server --service-cidr`.
     #[arg(long, default_value = "10.96.0.0/16")]
     service_cidr: String,
+    /// Ingress listen port of the `--with-agent` agent
+    /// (docs/networking.md); 0 disables Ingress.
+    #[arg(long, default_value_t = agent::DEFAULT_INGRESS_PORT)]
+    ingress_port: u16,
 }
 
 #[derive(Args)]
@@ -300,6 +304,10 @@ struct AgentArgs {
     /// match the host when it runs jumbo frames or a tunnel.
     #[arg(long, default_value_t = agent::DEFAULT_POD_MTU)]
     pod_mtu: u32,
+    /// Port the Ingress controller listens on (docs/networking.md);
+    /// 0 disables Ingress on this Node.
+    #[arg(long, default_value_t = agent::DEFAULT_INGRESS_PORT)]
+    ingress_port: u16,
 }
 
 /// Validate `--pod-cidr` / `--node-cidr-mask` / `--service-cidr` at
@@ -429,6 +437,7 @@ async fn main() {
                 log_dir: a.log_dir.clone(),
                 log_addr: a.log_addr,
                 pod_mtu: a.pod_mtu,
+                ingress_port: a.ingress_port,
             };
             match a.runtime {
                 RuntimeKind::Fake => {
@@ -557,6 +566,7 @@ async fn main() {
                 agent_node: a.with_agent.then_some(a.agent_node.clone()),
                 pod_network,
                 service_network,
+                ingress_port: a.ingress_port,
             };
             let cluster = dev::start(cfg)
                 .await
@@ -722,6 +732,13 @@ mod tests {
             panic!("not agent")
         };
         assert_eq!(a.pod_mtu, agent::DEFAULT_POD_MTU);
+        assert_eq!(a.ingress_port, agent::DEFAULT_INGRESS_PORT);
+        let cli = Cli::try_parse_from(base.iter().copied().chain(["--ingress-port", "0"]))
+            .unwrap_or_else(|e| panic!("agent --ingress-port did not parse: {e}"));
+        let Command::Agent(a) = cli.command else {
+            panic!("not agent")
+        };
+        assert_eq!(a.ingress_port, 0, "0 disables Ingress");
         let cli = Cli::try_parse_from(base.iter().copied().chain(["--pod-mtu", "1450"]))
             .unwrap_or_else(|e| panic!("agent --pod-mtu did not parse: {e}"));
         let Command::Agent(a) = cli.command else {

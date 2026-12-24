@@ -412,6 +412,22 @@ nowhere else. No overlay, no host routes, no route distribution.
   Ingress on the server; the leader moves, and external traffic
   should not depend on Raft leadership. Every Node serving Ingress
   matches how the proxy already works per-Node.
+- An `Ingress` is spec-only (`spec.rules`: host, path prefix, backend
+  Service + port; no status in this phase). An empty host matches any
+  host; a non-empty host matches exactly, case-insensitively, ignoring
+  the `Host` header's port (no wildcards yet). A path prefix matches
+  on element boundaries (`/api` matches `/api` and `/api/users`, not
+  `/apix`; `/` matches all), matched raw without percent-decoding.
+  Across rules an exact host beats an any-host rule, then the longest
+  path prefix wins; one rule per (host, path) is enforced by
+  validation. A backend Service that does not exist, has no cluster
+  IP yet, does not serve the rule's port, or has no ready endpoint on
+  this Node answers `503` with the cause in the body; a backend that
+  refuses or drops the connection before answering is a `502`.
+  Rules reconcile on the agent tick and take effect on the next
+  request without rebinding the listener; while the lease is fenced
+  or the bridge is not ensured the listener closes, like the proxy
+  and DNS. See `examples/ingress.k` for a curl walkthrough.
 
 ## `hostNetwork`
 

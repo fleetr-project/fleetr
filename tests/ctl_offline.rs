@@ -151,3 +151,29 @@ fn online_commands_reject_a_bad_config() {
         stderr(&out)
     );
 }
+
+#[test]
+fn ingress_example_validates_and_renders() {
+    let ingress = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/ingress.k")
+        .to_string_lossy()
+        .into_owned();
+    let out = fleetr(&["ctl", "validate", "-f", &ingress]);
+    assert!(out.status.success(), "validate failed: {}", stderr(&out));
+    let out = fleetr(&["ctl", "render", "-f", &ingress]);
+    assert!(out.status.success(), "render failed: {}", stderr(&out));
+    let rendered: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("render prints JSON");
+    let items = rendered.as_array().expect("render prints a JSON array");
+    let mut kinds: Vec<&str> = items.iter().filter_map(|o| o["kind"].as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        ["Deployment", "Deployment", "Ingress", "Service", "Service"],
+        "{rendered}"
+    );
+    let ing = items.iter().find(|o| o["kind"] == "Ingress").unwrap();
+    assert_eq!(ing["spec"]["rules"][0]["backendService"], "web");
+    assert_eq!(ing["spec"]["rules"][1]["path"], "/api");
+    assert_eq!(ing["spec"]["rules"][1]["backendService"], "api");
+}

@@ -212,6 +212,8 @@ pub struct DevConfig {
     /// Service cluster-IP range every dev node allocates cluster IPs from
     /// (`fleetr dev --service-cidr`).
     pub service_network: ServiceCidrConfig,
+    /// Ingress listen port of the in-process agent; 0 disables Ingress.
+    pub ingress_port: u16,
 }
 
 /// The in-process agent of a dev cluster started with
@@ -363,6 +365,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 log_dir: cfg.dir.join("logs"),
                 log_addr: "127.0.0.1:0".parse().unwrap(),
                 pod_mtu: agent::DEFAULT_POD_MTU,
+                ingress_port: cfg.ingress_port,
             };
             let (stop, stopped) = oneshot::channel();
             let handle = tokio::spawn(agent::run_until(

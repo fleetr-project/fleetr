@@ -9,6 +9,20 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Ingress: an `Ingress` resource (`spec.rules`: host, path prefix,
+  backend Service + port) routes external HTTP to Services. Every
+  agent listens on `0.0.0.0:8080` (`fleetr agent --ingress-port`,
+  default 8080, `0` disables; `fleetr dev --ingress-port` for the
+  in-process agent) and routes by `Host` header and path prefix
+  (exact host beats any-host, longest prefix wins, element-boundary
+  matching) to the backend cluster IP through the local Service
+  proxy, so the same-Node endpoint rule applies: an unmatched
+  host/path answers `404`, a backend with no ready local endpoint
+  `503`, a dead backend `502`, none of them a hang. Rule updates
+  apply on the next request without restarting the listener. Plain
+  HTTP only, no TLS termination yet (`examples/ingress.k`,
+  docs/networking.md). `fleetr ctl get ing` lists Ingresses.
+
 - Services: a `Service` resource (selector + TCP ports) gets a
   controller-allocated cluster IP from the new `fleetr server`/`fleetr
   dev --service-cidr` range (default `10.96.0.0/16`, must not overlap
