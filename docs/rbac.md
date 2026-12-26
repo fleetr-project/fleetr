@@ -24,7 +24,10 @@ log as the objects it protects. A `Role` is a named set of rules
 roles. Evaluation is a pure function of (identity, verb, kind, name,
 policy snapshot); each API member keeps a snapshot built from a watch on
 the two kinds and swaps it atomically, so a binding change takes effect
-without restart once the watch delivers it.
+without restart once the watch delivers it. A snapshot is either
+`Unready` (no initial list yet) or `Ready(revision, policy)`; an empty
+policy is a ready snapshot, not the same state as `Unready`
+(section 3).
 
 Rejected:
 
@@ -57,10 +60,41 @@ deleted, or shadowed by a stored `Role/cluster-admin` or a binding for
 
 **Escalation guard.** Writing `Role` or `Binding` objects requires the
 matching verb on that kind like any other write, and additionally a
-non-`cluster-admin` identity may not create or update a Role granting a
-(verb, kind, scope) it does not itself hold, nor bind a role it could
-not itself write. Without this, `update Role` would be a silent path to
-full admin. `cluster-admin` (in practice `admin`) is exempt.
+non-`cluster-admin` identity may not grant what it does not itself
+hold. Without this, `update Role` would be a silent path to full admin.
+`cluster-admin` (in practice `admin`) is exempt. Containment is defined
+against the writer's effective grants (the union of its bound rules,
+evaluated against the same current policy revision as the write,
+section 3). A proposed rule is contained only if every grant in it is
+covered:
+
+- scope `all` for a (verb, kind) requires held `all` for that
+  (verb, kind); scope `names: [..]` requires held `all`, or held
+  `names` whose union across rules is a superset of the proposed
+  names; scope `self` requires held `self` or `all` (held `names`
+  never covers `self`: `self` on `Pod` status means Pods bound to the
+  identity, not an object named after it);
+- `history: true` requires held `history: true` for the same
+  (verb, kind) with a covering scope; a rule without `history` is
+  covered by a held grant with or without it;
+- a kindless `plan`/`audit` grant (section 2) requires holding that
+  same kindless verb; a `watch` grant is checked per kind like any
+  other (verb, kind).
+
+The guard covers every path that can widen anyone's access, checked
+against the resulting state, not the delta: creating or updating a
+`Role`, and creating or updating a `Binding` — including adding a role
+to an existing Binding, changing its subject, or binding a role to
+another identity. Binding a role requires every rule in that role, as
+stored at the evaluation revision, to be contained; if the role grew
+since the Binding was written, the next update must hold all of it.
+Two cases need no containment check, because they cannot widen access:
+deleting a `Role`/`Binding` (plain `delete` verb on the kind), and a
+shrink-only update whose resulting rules/roles are covered by the
+previously stored object (subject unchanged for a Binding); the
+matching `update` verb is still required. Pattern subjects
+(section 5) are rejected by validation on every stored write,
+including `admin`'s; only the seeding system write creates them.
 
 ## 2. Granularity
 
@@ -115,6 +149,34 @@ Rejected for now:
   grows when new verbs or kinds land. The built-in `cluster-admin` is
   the only wildcard, and it is code, not data.
 
+**Kindless verbs.** `plan` (`POST /v1/plan`) and `audit`
+(`POST /v1/audit`) act on no kind, so they are represented by a rule
+with an empty `kinds` list: `{verbs: [plan], kinds: [], scope: all}`.
+Empty `kinds` is valid only when every verb in the rule is `plan` or
+`audit`, the scope is `all`, and `history` is absent; conversely
+`plan`/`audit` may not appear in a rule with non-empty `kinds`, and
+every other verb requires non-empty `kinds`. There is no name or
+`self` scoping for kindless verbs — holding `plan` is holding all of
+it, which is why neither seeded system role (section 5) gets it.
+
+**Watch without a kind.** `GET /v1/watch` takes an optional `kind`
+query parameter; absent means all kinds. With `kind=K` it requires
+`watch` on `K` with scope `all`. Without it, it requires `watch` with
+scope `all` on every kind in the current kind list — there is no
+separate watch-all grant, so when a future kind lands, existing
+watchers lose watch-all until a rule adds the new kind
+(default-deny, as for the kind itself).
+
+**Rule validation** (at write time, fleetr-api#78; invalid is
+rejected, never stored): unknown verb or kind; empty `verbs`;
+duplicate verbs, kinds, or names; the kindless combinations above;
+`history: true` with any verb other than `get`/`list`; `list` or
+`watch` with scope other than `all` (split the rule instead);
+`self` scope with any verb other than `get`/`create`/`update`/
+`delete`/`status`; `names: []`. A rule that validates but grants
+nothing useful (for example `bind` on `Node`) is stored as written —
+validation rejects nonsense shape, not useless policy.
+
 `list` and `watch` with `names`/`self` scope: the request is allowed
 only if the scope covers the whole kind (`all`); a name-scoped grant
 does not turn into a filtered list. Filtering lists by permission is a
@@ -133,9 +195,12 @@ member for reads and re-evaluated at the leader for writes.**
   no identity, and its callers are the server's own control loop. Code
   that needs an identity goes through HTTP like any client. Adding a
   second, identity-carrying local API would duplicate the choke point.
-- Forwarded writes: a follower pre-checks against its snapshot (fast
-  denial, no forwarding of hopeless writes), but the leader's check is
-  authoritative. The origin identity already travels in the forwarded
+- Forwarded writes: a follower's snapshot check is advisory only
+  (logged, not returned, not audit-recorded): a stale follower snapshot
+  can be wrong in both directions, so it must neither resurrect a
+  revoked write nor deny a just-granted one. The leader's check is
+  authoritative and is the only one that denies or audit-records a
+  write. The origin identity already travels in the forwarded
   `Write` as its audit actor, taken from the client certificate CN at
   the follower; the leader re-evaluates that actor against its own
   snapshot before proposing. The leader trusts the actor claim only
@@ -147,15 +212,41 @@ member for reads and re-evaluated at the leader for writes.**
   local denial.
 - Reads, `watch`, `plan`, and `audit` are authorized at the serving
   member against its snapshot, which may lag the leader by the watch
-  delivery delay. That lag is accepted for reads (a just-revoked read
-  grant may work briefly on a lagging follower) and not for writes
-  (leader check). A `watch` is authorized at establishment and
+  delivery delay. That lag is accepted for reads: a just-revoked read
+  grant may work briefly on a lagging follower, and a just-granted one
+  may briefly deny. A `watch` is authorized at establishment and
   re-checked whenever the snapshot changes; if the new snapshot no
   longer allows it, the stream is terminated with a `Forbidden` line.
+- Writes have no snapshot-lag window beyond the leader's applied
+  index. Before evaluating a write, the leader brings its snapshot up
+  to its store's applied revision — refreshing synchronously from the
+  local store (list `Role`/`Binding` at the applied revision) if the
+  watch-fed snapshot is behind — and evaluates against that. A policy
+  change that was acknowledged to its writer was committed and applied
+  at the acknowledging leader, so a later write evaluated at that
+  leader, or at a successor that has applied up to the commit index it
+  was elected with, always sees it: a revocation that has been
+  acknowledged cannot still allow a write, and an acknowledged grant
+  cannot still deny one. A newly elected leader does not serve writes
+  until its applied index reaches that commit index and its snapshot
+  is refreshed to it; until then writes get the not-ready denial
+  below. The only remaining window is a policy change committed but
+  not yet acknowledged, which no client can have observed.
+- Startup is fail-closed. Until the first snapshot is `Ready`
+  (initial list delivered), every non-`admin` identity is denied with
+  the distinct reason `(policy snapshot not ready)` (section 4);
+  `admin`'s break-glass grant is code, not snapshot, and works
+  throughout, so an operator can always inspect and repair policy on a
+  starting member. Peer replication is not HTTP RBAC and is
+  unaffected. `GET /healthz` stays liveness for any authenticated
+  identity; readiness for client traffic is snapshot-`Ready`, and
+  clients (agent, ctl) retry the not-ready denial rather than
+  treating it as a policy decision.
 - Policy snapshot reads during evaluation never block on Raft: the
   snapshot is in memory, versioned by the revision it was built from,
   and that revision is included in denial audit records (section 4) so
-  a denial can be replayed against the policy that produced it.
+  a denial can be replayed against the policy that produced it. The
+  leader's synchronous refresh reads its local store, not the log.
 
 ## 4. Deny semantics, 403 shape, audit, ctl
 
@@ -166,10 +257,17 @@ what.**
 - Denial is `403` with the existing `ClientError::Forbidden` body. The
   message format is stable and parseable:
   `forbidden: identity "<id>" may not <verb> <Kind>[/<name>] (no matching rule)`,
-  with `(history)` appended for time-travel reads. Evaluation returns
-  the same fields structurally (identity, verb, kind, name, reason) so
-  fleetr-api#78 tests assert on fields, not strings; only the wire
-  message is a string, keeping the current error type.
+  with `(history)` appended for time-travel reads. Kindless verbs omit
+  the kind: `may not plan (no matching rule)`. Watch without a kind
+  names the gap: `may not watch all kinds (no matching rule; missing
+  watch on <Kind>)`, naming the first missing kind in kind-list order.
+  The startup denial replaces the reason: `may not <verb> <Kind>
+  (policy snapshot not ready)`. Evaluation returns the same fields
+  structurally (identity, verb, kind, name, reason) — kind and name
+  are `None` for kindless verbs and watch-all, and reason distinguishes
+  no-matching-rule from snapshot-not-ready — so fleetr-api#78 tests
+  assert on fields, not strings; only the wire message is a string,
+  keeping the current error type.
 - Denied and nonexistent are not conflated: a denied `get` of a missing
   object is still 403, not 404. Callers are CA-authenticated insiders,
   the name in the message is the one the caller supplied, and hiding
@@ -187,7 +285,10 @@ what.**
   way; reading the audit log never recurses into writing it.
 - ctl surfaces the 403 message verbatim plus one hint line naming the
   grant that would allow it, e.g.
-  `hint: a Binding for identity "alice" to a Role granting get Pod would allow this`.
+  `hint: a Binding for identity "alice" to a Role granting get Pod would allow this`
+  (kindless: `granting plan`; watch-all: `granting watch on <Kind>`
+  for the missing kind; no hint for the not-ready denial, which is
+  transient).
   ctl does not try to read current bindings to explain further: the
   denied identity usually cannot read policy either, and a wrong
   explanation is worse than the required grant.
@@ -197,8 +298,28 @@ what.**
 **Decision: seed default Roles/Bindings equal to today's matrix, make
 unknown identities powerless, land in the order below.**
 
+**Seeding semantics: fresh cluster only, exactly once, never
+resurrected.** Seeding is one atomic system write (all seeded objects
+in a single proposal) made by the initial leader during cluster
+formation, before the cluster accepts non-`admin` traffic, and only
+when the store is completely empty (no objects of any kind). "Fresh"
+is that empty store, not "no policy objects": a non-empty store is
+never auto-seeded, on any restart, by any member. Consequences, all
+deliberate: if an operator edits or deletes a seeded Role or Binding,
+restarting members does not restore or overwrite it — a revocation
+stays revoked; if an operator deletes all policy, the cluster stays
+admin-only until `admin` writes policy again; and upgrading a
+pre-RBAC cluster (non-empty store, no policy) is an explicit one-time
+action by `admin` applying the seeded manifests before enforcement is
+gated on (step 4 below), not something startup does silently. If the
+seeding proposal does not commit, cluster formation has not finished
+and the next initial leader retries against the still-empty store;
+there is no partial-seed state to repair.
+
 Default policy seeded at bootstrap (fleetr-api#80 seeds, fleetr#138
-wires startup):
+wires startup). The seeded Roles are expressed as several rules each,
+conforming to section 2 validation (for example `list` only ever with
+scope `all`, kindless verbs absent):
 
 - `admin` → built-in `cluster-admin` (section 1; not seeded, code).
 - Subject pattern `node-*` → Role `node`: today's Node row (read all
@@ -208,7 +329,13 @@ wires startup):
   bindings; user-created Bindings name exact identities, so a wildcard
   subject is never something an operator writes by accident. The
   pattern matches the same `node-<digits>` shape `role_of` accepts
-  today, not any string starting with `node-`.
+  today, not any string starting with `node-`. Only the seeding
+  system write can create a pattern subject (section 1); deleting the
+  seeded pattern Binding is permanent until `admin` binds nodes
+  individually or re-applies the seed manifests by hand — and
+  re-applying by hand cannot recreate the pattern Binding, which is
+  the accepted cost of keeping wildcards out of operator-written
+  policy.
 - `agent-a` → Role `agent`: today's Agent row, tightened where the
   matrix was a known shortcut: read Node/Pod/Deployment/Lease latest,
   create/update own Node and Lease (`self`), status own Node (`self`)
@@ -243,7 +370,12 @@ Landing order (each step leaves the cluster working):
 ## 6. Testing strategy
 
 - **Pure evaluation (fleetr-api#78):** exhaustive matrix tests over
-  verbs x kinds x scopes against hand-written expectations, plus
+  verbs x kinds x scopes against hand-written expectations, including
+  kindless `plan`/`audit` (empty-`kinds` rule allows, kinded rule does
+  not), watch-all (allowed only with `watch`/`all` on every kind, and
+  the denial names the first missing kind), and the section 2
+  validation table (each invalid shape rejected, each valid shape
+  accepted), plus
   property tests over generated policies: default-deny (empty policy
   denies everything except `admin`), monotonicity (adding a rule or
   binding never turns an allow into a deny), break-glass (any stored
@@ -253,15 +385,31 @@ Landing order (each step leaves the cluster working):
   where correctness is proven; no simulator is needed for it.
 - **HTTP matrix (fleetr-api#79):** every verb/kind pair allowed and
   denied over real mTLS HTTP for `admin`, a `node-*` identity, an
-  agent identity, and an unbound identity; forwarded-write denial
-  (follower would allow from a stale snapshot, leader denies; and the
-  reverse does not resurrect a denied write); watch termination on
-  revocation; history reads denied without the `history` flag.
-- **Bootstrap and recovery (fleetr-api#80):** fresh cluster, `admin`
-  creates first Role/Binding; a stored policy denying everyone else
+  agent identity, and an unbound identity; forwarded-write denial in
+  both stale directions (follower snapshot would allow, leader denies;
+  follower snapshot would deny a just-granted write, leader allows);
+  an acknowledged revocation denies the next write at the leader with
+  no lag window, including after a leader change; startup fail-closed
+  (non-`admin` denied `(policy snapshot not ready)` before the first
+  snapshot, `admin` allowed, same request allowed once ready); watch
+  termination on revocation; history reads denied without the
+  `history` flag; kindless and watch-all denials carry the section 4
+  message shapes.
+- **Bootstrap and recovery (fleetr-api#80):** fresh cluster seeds
+  exactly once and `admin` creates the first additional Role/Binding;
+  seeding is not resurrected — delete or edit a seeded Role/Binding,
+  restart every member, and the deletion/edit stands (the deleted
+  identity stays denied); a non-empty store with no policy is not
+  auto-seeded on restart; a stored policy denying everyone else
   (including attempts to shadow `cluster-admin` or bind `admin`)
   leaves `admin` able to repair; escalation guard denies granting
-  unheld permissions; binding change effective without restart.
+  unheld permissions in each containment case (`all` from `names`,
+  `names` beyond the held union, `self` from `names`, `history: true`
+  from a plain grant, kindless verbs unheld), denies updating a
+  Binding to add an unheld role or changing its subject, and allows
+  plain `delete` and shrink-only updates without containment; pattern
+  subjects rejected on stored writes; binding change effective
+  without restart.
 - **Migration (fleetr#138):** dev-cluster E2E green under seeded
   policy; agent certificate denied on an admin operation and on
   another node's Pod status; unknown identity denied everything.
@@ -276,6 +424,6 @@ Landing order (each step leaves the cluster working):
   one new distributed behavior (snapshot propagation and watch
   revocation) is covered by the HTTP tests above. Hypothesis: watch
   delivery keeps snapshot lag small enough that read-side revocation
-  lag is operationally irrelevant; verify by measuring revocation-to-
-  denial time on a 3-member cluster during fleetr#138 and record the
-  number here.
+  lag (writes have no lag window, section 3) is operationally
+  irrelevant; verify by measuring revocation-to-read-denial time on a
+  3-member cluster during fleetr#138 and record the number here.
