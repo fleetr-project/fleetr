@@ -971,6 +971,7 @@ dependencies = [
  "fleetr-api",
  "fleetr-ctl",
  "fleetr-ctrl",
+ "fleetr-logs",
  "fleetr-pki",
  "fleetr-raft",
  "fleetr-runtime",
@@ -1038,6 +1039,11 @@ dependencies = [
  "fleetr-api",
  "fleetr-sched",
 ]
+
+[[package]]
+name = "fleetr-logs"
+version = "0.0.0"
+source = "git+https://github.com/fleetr-project/fleetr-logs?branch=main#4adbe431480163c4a7904176c2133af7efde67e4"
 
 [[package]]
 name = "fleetr-pki"
@@ -5645,3 +5651,4 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+

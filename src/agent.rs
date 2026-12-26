@@ -37,10 +37,15 @@
 //! [`LOG_CAPS`] per container): every tick drains the runtime's output into
 //! the segments before applying stop ops, so a stopping container's final
 //! output is kept and sustained output rotates instead of growing without
-//! bound. Once a Pod is deleted or no longer assigned to this Node and its
-//! containers have stopped, its log directory is removed; directories left
-//! by a previous agent process are reclaimed the same way. A Failed Pod
-//! keeps its logs until it is deleted. The segments are served to the API
+//! bound. Every tick the shipper ([`crate::log_store`]) copies new records
+//! into the node-local log store (`<log_dir>/.fleetr-store/`, versioned
+//! records with a sparse time+label index, size+age retention), so logs
+//! stay queryable after the Pod is gone. Once a Pod is deleted or no
+//! longer assigned to this Node and its containers have stopped, its
+//! source log directory is removed (unless unshipped backlog remains);
+//! directories left by a previous agent process are reclaimed the same
+//! way. A Failed Pod keeps its logs until it is deleted. The segments
+//! are served to the API
 //! servers on the log listener ([`crate::logs`]); its bound address is
 //! registered in the Node's `status.logAddress` so `ctl logs` can reach it
 //! through the API.
@@ -93,6 +98,7 @@
 
 use crate::dns::ClusterDns;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
+use crate::log_store::{LogStore, STORE_DIR};
 use crate::proxy::ServiceProxy;
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -194,15 +200,23 @@ pub struct SyncState {
     pub probes: ProbeTracker,
     /// Per-Pod log segments fed from the runtime's output every tick.
     pub logs: PodLogs,
+    /// Node-local log store the shipper copies segments into every tick.
+    pub store: LogStore,
     failed: BTreeMap<String, PodSpec>,
 }
 
 impl SyncState {
-    pub fn new(backoff: BackoffConfig, probes: ProbeConfig, logs: PodLogs) -> Self {
+    pub fn new(
+        backoff: BackoffConfig,
+        probes: ProbeConfig,
+        logs: PodLogs,
+        store: LogStore,
+    ) -> Self {
         SyncState {
             restarts: RestartTracker::new(backoff),
             probes: ProbeTracker::new(probes),
             logs,
+            store,
             failed: BTreeMap::new(),
         }
     }
@@ -279,12 +293,15 @@ pub fn decide<R: ContainerRuntime>(
     }
     // Drain output into the log segments before any Stop removes the
     // container (and with it the runtime's log file), so final output is
-    // kept; then reclaim the logs of Pods that are gone from this Node.
+    // kept; ship it into the log store; then reclaim the source logs of
+    // Pods that are gone from this Node (except any with unshipped
+    // backlog, whose source must survive until it drains).
     pump_logs(state, rt);
+    let backlog = ship_logs(state, pods, now_ms);
     for (op, e) in apply(rt, ops) {
         eprintln!("fleetr agent: {op:?} failed: {e:?}");
     }
-    reclaim_logs(node, pods, rt, state);
+    reclaim_logs(node, pods, rt, state, &backlog);
     writes
 }
 
@@ -295,18 +312,41 @@ fn pump_logs<R: ContainerRuntime>(state: &mut SyncState, rt: &mut R) {
     }
 }
 
+/// Ship new source records into the log store; returns the Pods whose
+/// source directory reclaim must keep this tick (backlog or failure).
+fn ship_logs(state: &mut SyncState, pods: &[Pod], now_ms: u64) -> BTreeSet<String> {
+    let labels: BTreeMap<String, BTreeMap<String, String>> = pods
+        .iter()
+        .map(|p| (p.metadata.name.clone(), p.metadata.labels.clone()))
+        .collect();
+    let report = state.store.ship(&labels, now_ms);
+    for e in &report.errors {
+        eprintln!("fleetr agent: log shipping failed: {e}");
+    }
+    report.backlog_pods
+}
+
 /// Remove the log directory of every Pod no longer assigned to this Node
 /// whose containers have stopped. Pods still assigned (including Failed
 /// ones, whose logs are the debugging record) and Pods with a container
 /// still listed (a Stop that has not succeeded yet) keep theirs; the next
 /// tick retries once the container is gone.
-fn reclaim_logs<R: ContainerRuntime>(node: &str, pods: &[Pod], rt: &R, state: &mut SyncState) {
+fn reclaim_logs<R: ContainerRuntime>(
+    node: &str,
+    pods: &[Pod],
+    rt: &R,
+    state: &mut SyncState,
+    backlog: &BTreeSet<String>,
+) {
     let mut keep: BTreeSet<String> = pods
         .iter()
         .filter(|p| p.spec.node_name.as_deref() == Some(node))
         .map(|p| p.metadata.name.clone())
         .collect();
     keep.extend(rt.list().into_iter().map(|c| c.key.pod));
+    keep.extend(backlog.iter().cloned());
+    // The log store lives inside the log dir; it is not a Pod directory.
+    keep.insert(STORE_DIR.to_string());
     for (pod, e) in state.logs.reclaim_except(&keep) {
         eprintln!("fleetr agent: log reclaim for {pod:?} failed: {e:?}");
     }
@@ -335,6 +375,7 @@ pub fn decide_tick<R: ContainerRuntime>(
         // Keep the final output of the containers fencing is about to stop.
         // No log reclaim here: without a Pod list, deletion is unknowable.
         pump_logs(state, rt);
+        ship_logs(state, &[], now_ms);
         for (op, e) in apply(rt, fleetr_agent::sync::plan_fenced(&rt.list())) {
             eprintln!("fleetr agent: {op:?} failed: {e:?}");
         }
@@ -913,6 +954,11 @@ pub async fn sync_once<R: ContainerRuntime>(
 /// and reconciles it. Bounded by the runtime's per-container stop grace.
 pub fn shutdown<R: ContainerRuntime>(rt: &mut R, state: &mut SyncState) -> usize {
     pump_logs(state, rt);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    ship_logs(state, &[], now_ms);
     let mut stopped = 0;
     for container in rt.list() {
         match rt.stop(&container.key) {
@@ -1179,6 +1225,7 @@ pub async fn run_until<R: ContainerRuntime>(
         BackoffConfig::default(),
         ProbeConfig::default(),
         PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
+        LogStore::new(cfg.log_dir.clone()),
     );
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
@@ -1381,7 +1428,8 @@ mod tests {
                 max_restarts: 1,
                 ..ProbeConfig::default()
             },
-            PodLogs::new(root, caps),
+            PodLogs::new(root.clone(), caps),
+            LogStore::new(root),
         )
     }
 
@@ -1672,6 +1720,7 @@ mod tests {
         p.spec.containers[0].liveness = Some(Probe::Tcp { port: 80 });
         let mut pods = vec![p];
         let mut rt = FakeRuntime::default();
+        let root = log_root("liveness");
         let mut st = SyncState::new(
             BackoffConfig {
                 base_ms: 100,
@@ -1685,7 +1734,8 @@ mod tests {
                 max_restarts: 1,
                 ..ProbeConfig::default()
             },
-            PodLogs::new(log_root("liveness"), LOG_CAPS),
+            PodLogs::new(root.clone(), LOG_CAPS),
+            LogStore::new(root),
         );
         let mut r = Script {
             results: VecDeque::new(),
@@ -1762,6 +1812,7 @@ mod tests {
         p.spec.containers[0].readiness = None;
         let mut pods = vec![p];
         let mut rt = InstantExitRuntime::default();
+        let root = log_root("backoff");
         let mut st = SyncState::new(
             BackoffConfig {
                 base_ms: 1_000,
@@ -1772,7 +1823,8 @@ mod tests {
                 max_restarts: 100,
                 ..ProbeConfig::default()
             },
-            PodLogs::new(log_root("backoff"), LOG_CAPS),
+            PodLogs::new(root.clone(), LOG_CAPS),
+            LogStore::new(root),
         );
         let mut r = Script {
             results: VecDeque::new(),
@@ -2061,12 +2113,71 @@ mod tests {
             pass(&mut none, &mut rt, &mut st, &mut r, cycle * 1_000 + 200);
             assert!(rt.list().is_empty());
             assert!(!root.join("a").exists(), "cycle {cycle}: logs reclaimed");
-            assert_eq!(
-                std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0),
-                0,
-                "cycle {cycle}: no orphan log dirs"
+            // Only the log store remains under the root, and the deleted
+            // Pod's logs are still queryable from it (fleetr#144).
+            let remaining: Vec<String> = std::fs::read_dir(&root)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(remaining, vec![STORE_DIR.to_string()], "cycle {cycle}");
+            let stored = st.store.read_pod("a").unwrap().unwrap();
+            assert!(
+                stored.contains(&format!("cycle {cycle}\n")),
+                "cycle {cycle}: stored logs queryable after deletion: {stored:?}"
             );
         }
+    }
+
+    #[test]
+    fn unshipped_backlog_keeps_source_until_it_drains() {
+        // Small source segments make one pump produce many records; a
+        // 1-byte ship budget drains one record per tick, so deleting the
+        // Pod must not reclaim its source until the store has it all.
+        let root = log_root("backlog");
+        let caps = Caps {
+            segment_bytes: 64,
+            total_bytes: 1 << 20,
+        };
+        let mut st = state_with_logs(root.clone(), caps);
+        st.store = LogStore::with_caps(
+            root.clone(),
+            crate::log_store::StoreCaps {
+                ship_bytes_per_tick: 1,
+                ..crate::log_store::STORE_CAPS
+            },
+        );
+        let mut rt = FakeRuntime::default();
+        let mut r = script();
+        let mut p = pod("a", Some(NODE));
+        p.spec.containers[0].readiness = None;
+        let mut pods = vec![p];
+        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        rt.emit(&key(), &[b'x'; 200]);
+        pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        // Delete the Pod: backlog keeps the source directory alive
+        // across ticks, then reclaim proceeds once drained.
+        let mut none: Vec<Pod> = Vec::new();
+        pass(&mut none, &mut rt, &mut st, &mut r, 200);
+        assert!(
+            root.join("a").is_dir(),
+            "backlog source must survive reclaim"
+        );
+        for t in 0..20 {
+            pass(&mut none, &mut rt, &mut st, &mut r, 300 + t * 100);
+            if !root.join("a").exists() {
+                break;
+            }
+        }
+        assert!(!root.join("a").exists(), "source reclaimed after drain");
+        let stored = st.store.read_pod("a").unwrap().unwrap();
+        assert_eq!(
+            stored.matches('x').count(),
+            200,
+            "no output lost: {stored:?}"
+        );
     }
 
     #[test]

@@ -212,9 +212,15 @@ container-name order), served through the API from the agent of the Node the
 Pod is bound to. The agent captures output into on-disk log segments
 (`<log-dir>/<pod>/<container>/`, default `/var/lib/fleetr/logs`) and serves
 them on its `--log-addr` listener, registered in the Node's
-`status.logAddress`. Errors are distinct: an unknown or deleted Pod is
-not-found; an unscheduled Pod, a Node whose agent registered no log address,
-an unreachable agent, and logs already reclaimed each say so. There is no
+`status.logAddress`. Every agent tick also ships new output into a
+node-local log store (`<log-dir>/.fleetr-store/`, versioned records with a
+sparse time+label index, 64 MiB and 7 days retention per container), so
+logs remain on the Node after the Pod's source segments are reclaimed;
+shipping is bounded per tick and never blocks container output (records
+the source ring drops before they ship are lost, drop-oldest). Errors are
+distinct: an unknown or deleted Pod is not-found; an unscheduled Pod, a
+Node whose agent registered no log address, an unreachable agent, and logs
+already reclaimed and expired from the store each say so. There is no
 `--tail` yet.
 
 `-f`/`--follow` prints the existing output once, then keeps printing new

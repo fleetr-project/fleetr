@@ -9,6 +9,14 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Log store: every agent tick ships Pod output into a node-local log
+  store (`<log-dir>/.fleetr-store/`) of versioned segment records with a
+  sparse time+label index, retained 64 MiB / 7 days per container, so a
+  Pod's logs stay on its Node after the Pod is deleted and its source
+  segments are reclaimed. Shipping is bounded per tick, resumes after an
+  agent restart without re-shipping (a crash may duplicate at most one
+  tick's batch), and never blocks container output.
+
 - Ingress: an `Ingress` resource (`spec.rules`: host, path prefix,
   backend Service + port) routes external HTTP to Services. Every
   agent listens on `0.0.0.0:8080` (`fleetr agent --ingress-port`,
