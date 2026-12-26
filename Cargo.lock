@@ -999,7 +999,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#2ad8725670a932305aeafb2cb29bf9735e212537"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#0835e6252873ac0c53da96ad7f73acc88f18e496"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1034,7 +1034,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#2854ee5f7554995fde20d231bec10ae4aacd7828"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#7ec6d3e619febce1dd2bd6953dcb78a55bd5c1b3"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",
@@ -1086,7 +1086,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#3d67f897f3e8b324c8518d0e3632ac937a8574dc"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#f649caed592837e520e7c3038cce281842bfa0ea"
 dependencies = [
  "fleetr-api",
  "serde",
