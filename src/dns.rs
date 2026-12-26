@@ -534,17 +534,36 @@ mod tests {
 
     #[tokio::test]
     async fn bind_failure_is_retried_next_tick_not_fatal() {
-        // Occupy a UDP port so the DNS bind fails.
-        let occupier = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = occupier.local_addr().unwrap();
+        // Occupy a UDP port so the DNS bind fails, free it, and check
+        // the next tick binds and answers. The freed ephemeral port
+        // is not reserved for us, though: parallel tests bind
+        // ephemeral UDP and TCP ports throughout the suite, and
+        // `bind` needs the same port for both protocols, so another
+        // test can legitimately take the UDP port after the drop --
+        // or the TCP port while the UDP occupier is still held --
+        // and the retry bind then fails for a reason unrelated to
+        // the retry logic (fleetr#174: 2 failures in 25 full-suite
+        // runs). Retry the whole sequence on a fresh port when that
+        // happens; a reconcile that never retries still fails every
+        // attempt and trips the final assertion.
         let mut dns = ClusterDns::new();
-        dns.reconcile(Some(addr), &[service("web", Some("10.96.0.1"))])
-            .await;
-        assert_eq!(dns.bound_addr(), None);
-        drop(occupier);
-        dns.reconcile(Some(addr), &[service("web", Some("10.96.0.1"))])
-            .await;
-        assert_eq!(dns.bound_addr(), Some(addr));
+        let mut bound = None;
+        for _ in 0..50 {
+            let occupier = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = occupier.local_addr().unwrap();
+            dns.reconcile(Some(addr), &[service("web", Some("10.96.0.1"))])
+                .await;
+            assert_eq!(dns.bound_addr(), None, "occupied port must not bind");
+            drop(occupier);
+            dns.reconcile(Some(addr), &[service("web", Some("10.96.0.1"))])
+                .await;
+            if dns.bound_addr() == Some(addr) {
+                bound = Some(addr);
+                break;
+            }
+            assert_eq!(dns.bound_addr(), None, "failed retry stays unbound");
+        }
+        let addr = bound.expect("a retry on a fresh port must eventually bind");
         if udp_available().await {
             assert_eq!(rcode(&udp_query(addr, "web").await), RCODE_NOERROR);
         }
