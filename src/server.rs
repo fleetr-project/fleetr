@@ -4,11 +4,17 @@
 //! Layout of `data_dir`: `raft.wal` (the Raft log, hard state and snapshots) and
 //! `audit.log` (archived audit records). Starting on an existing directory resumes the
 //! node; the replica re-applies its committed log as it learns the commit index.
+//!
+//! Authorization is RBAC against the stored `Role`/`Binding` objects, enforced from
+//! startup (docs/rbac.md): the leader seeds the default policy into a fresh store, and
+//! `admin` is the break-glass identity that can always repair policy.
 
 use crate::controller::{self, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
 use crate::peer::{self, node_identity};
-use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
+use fleetr_api::api::Audit;
+use fleetr_api::cluster::{Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
+use fleetr_api::policy::PolicySnapshot;
 use fleetr_pki::{Leaf, LeafResolver, Trust};
 use fleetr_raft::{NodeId, Role};
 use fleetr_store::replica::{FileWal, Replica};
@@ -148,11 +154,7 @@ impl Tracked {
     /// and retried next tick instead of killing the server from here: a disk
     /// failure behind it surfaces on the next tick, which stops the node.
     fn compact(&mut self, out: &mut Out) {
-        let merge = |out: &mut Out, more: Out| {
-            out.messages.extend(more.messages);
-            out.writes.extend(more.writes);
-            out.reads.extend(more.reads);
-        };
+        let merge = merge_out;
         let store = self.member.store();
         if self.member.replica().node().role() == Role::Leader {
             if let Some(rev) = compaction_target(
@@ -198,6 +200,12 @@ pub fn log_compaction_due(applied: u64, snapshot: u64, retention: u64) -> bool {
     applied.saturating_sub(snapshot) > retention.saturating_add(slack)
 }
 
+fn merge_out(out: &mut Out, more: Out) {
+    out.messages.extend(more.messages);
+    out.writes.extend(more.writes);
+    out.reads.extend(more.reads);
+}
+
 impl fleetr_api::cluster::Host for Tracked {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
         self.check()?;
@@ -210,6 +218,16 @@ impl fleetr_api::cluster::Host for Tracked {
     fn tick(&mut self) -> io::Result<Out> {
         self.check()?;
         let mut out = self.member.tick()?;
+        // Seed the default RBAC Roles/Bindings on a fresh store
+        // (docs/rbac.md section 5): a no-op for a non-leader, a written
+        // store, or a seed already in flight, so calling it every tick is
+        // the cluster-formation retry. A pre-RBAC store is never seeded
+        // here; `admin` applies the policy by hand (docs/rbac.md).
+        let seed = self.member.seed_policy_if_empty(
+            &Audit::new("admin", Some("seed default RBAC policy")),
+            now_ms(),
+        )?;
+        merge_out(&mut out, seed);
         self.compact(&mut out);
         self.publish();
         Ok(out)
@@ -225,6 +243,19 @@ impl fleetr_api::cluster::Host for Tracked {
     }
     fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
         self.member.replica().audit(q)
+    }
+    // Forward the RBAC setters to the member: without these the trait
+    // defaults are no-ops and the leader would keep evaluating forwarded
+    // writes log-only against the seeded snapshot while the HTTP layer
+    // enforces the stored policy.
+    fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
+        self.member.set_rbac(mode, policy);
+    }
+    fn set_rbac_from_store(&mut self, mode: RbacMode) {
+        self.member.set_rbac_from_store(mode);
+    }
+    fn would_deny(&self) -> Vec<String> {
+        self.member.would_deny().to_vec()
     }
 }
 
@@ -364,6 +395,15 @@ pub async fn start_with(
         outbox_tx,
     );
 
+    // RBAC enforcement is on, evaluated against the stored Role/Binding
+    // objects (docs/rbac.md sections 3 and 5): a fresh store is seeded by
+    // the leader's tick with the default `node`/`agent` policy, and until
+    // that lands every non-`admin` identity is denied (fail-closed;
+    // agents and the controller retry on their next pass). A store with
+    // no policy objects — a pre-RBAC cluster, or one whose policy an
+    // operator deleted — stays `admin`-only until `admin` writes policy;
+    // startup never reseeds it.
+    server.set_rbac_from_store(RbacMode::Enforce);
     // Pod logs: the API route dials the bound Node's agent through this fetcher.
     server.set_log_fetcher(Arc::new(crate::logs::AgentLogFetcher::new(
         tls.client.clone(),

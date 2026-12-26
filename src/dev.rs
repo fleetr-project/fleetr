@@ -23,7 +23,9 @@ use crate::creds;
 use crate::peer::node_identity;
 use crate::server::{self, NodeConfig, Running, Tls, Wire};
 use fleetr_api::cluster::Envelope;
-use fleetr_api::http::Server;
+use fleetr_api::http::{At, Client, Server};
+use fleetr_api::policy::Subject;
+use fleetr_api::types::{Binding, BindingSpec, ObjectMeta, Role};
 use fleetr_raft::NodeId;
 use fleetr_sim::{Faults, Rng};
 use std::collections::BTreeMap;
@@ -223,6 +225,9 @@ pub struct DevAgent {
     node: String,
     stop: Option<oneshot::Sender<()>>,
     handle: JoinHandle<()>,
+    /// Binds a custom agent identity to the seeded `agent` Role; `None`
+    /// for `agent-a`, which the seed already binds.
+    binding: Option<JoinHandle<()>>,
 }
 
 impl Drop for DevAgent {
@@ -231,6 +236,9 @@ impl Drop for DevAgent {
             let _ = stop.send(());
         }
         self.handle.abort();
+        if let Some(binding) = &self.binding {
+            binding.abort();
+        }
     }
 }
 
@@ -264,6 +272,9 @@ impl Dev {
     /// containers, as on SIGTERM), then stop the servers by dropping them.
     pub async fn shutdown(mut self) {
         if let Some(mut agent) = self.agent.take() {
+            if let Some(binding) = agent.binding.take() {
+                binding.abort();
+            }
             if let Some(stop) = agent.stop.take() {
                 let _ = stop.send(());
             }
@@ -277,6 +288,59 @@ impl Dev {
             }
         }
     }
+}
+
+/// Bind a custom dev agent identity to the seeded `agent` Role, as
+/// `admin`. Only `agent-a` is bound by the seed (docs/rbac.md section 5);
+/// any other `--with-agent` name is an identity dev minted itself, so dev
+/// also writes its Binding — a real agent gets the same Binding from an
+/// operator before it starts. The write waits until the seeded `agent`
+/// Role is visible: creating the Binding first would make the store
+/// non-empty and the seed would never land. An existing Binding is left
+/// as found, and a cluster whose policy was deleted is not repaired:
+/// after the wait below the agent simply stays denied, like any unbound
+/// identity.
+async fn bind_dev_agent(node: String, servers: Vec<(SocketAddr, String)>, tls: Tls) {
+    let clients: Vec<Client> = servers
+        .iter()
+        .filter_map(|(addr, identity)| Client::new(*addr, identity, tls.client.clone()).ok())
+        .collect();
+    // Cluster formation plus seeding takes seconds; two minutes also
+    // covers a fault-injected election. Past that, stop retrying.
+    for _ in 0..1200 {
+        for client in &clients {
+            if client.get::<Binding>(&node, At::Latest).await.is_ok() {
+                return;
+            }
+            if client.get::<Role>("agent", At::Latest).await.is_err() {
+                continue;
+            }
+            let binding = Binding {
+                metadata: ObjectMeta {
+                    name: node.clone(),
+                    ..Default::default()
+                },
+                spec: BindingSpec {
+                    subject: Subject::Exact(node.clone()),
+                    roles: vec!["agent".to_string()],
+                },
+            };
+            match client.create(&binding, Some("dev agent binding")).await {
+                Ok(_) => return,
+                // Another member's copy landed first, or an operator
+                // Binding already exists under this name.
+                Err(fleetr_api::http::ClientError::Api(fleetr_api::api::Error::AlreadyExists)) => {
+                    return
+                }
+                Err(_) => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!(
+        "fleetr dev: agent {node} is not bound to the agent Role; \
+         it will be denied until an admin creates the Binding"
+    );
 }
 
 fn leaf_tls(dir: &Path, identity: &str) -> io::Result<Tls> {
@@ -372,6 +436,20 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 pod_cidr: agent::DEFAULT_POD_CIDR.into(),
                 service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),
             };
+            let binding = if node == AGENT {
+                None
+            } else {
+                let admin_tls = leaf_tls(&cfg.dir, ADMIN)?;
+                let servers: Vec<(SocketAddr, String)> = voters
+                    .iter()
+                    .map(|(id, addr)| (*addr, node_identity(*id)))
+                    .collect();
+                Some(tokio::spawn(bind_dev_agent(
+                    node.clone(),
+                    servers,
+                    admin_tls,
+                )))
+            };
             let (stop, stopped) = oneshot::channel();
             let handle = tokio::spawn(agent::run_until(
                 agent_cfg,
@@ -386,6 +464,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 node: node.clone(),
                 stop: Some(stop),
                 handle,
+                binding,
             })
         }
     };
