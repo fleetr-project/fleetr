@@ -13,7 +13,7 @@
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
 use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
 use fleetr_api::types::{
-    Deployment, Ingress, Kind, Lease, Node, Pod, Service, Volume, VolumeClaim,
+    Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Role, Service, Volume, VolumeClaim,
 };
 use fleetr_ctl::{Client, Error, Flow};
 use serde::de::DeserializeOwned;
@@ -257,6 +257,14 @@ macro_rules! by_kind {
             }
             Kind::VolumeClaim => {
                 type $t = VolumeClaim;
+                $body
+            }
+            Kind::Role => {
+                type $t = Role;
+                $body
+            }
+            Kind::Binding => {
+                type $t = Binding;
                 $body
             }
         }
