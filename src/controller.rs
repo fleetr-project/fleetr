@@ -22,8 +22,8 @@
 
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
-    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, Endpoint, Ingress, Lease, Node, Pod,
-    Service, Volume, VolumeClaim,
+    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress,
+    Lease, Node, Pod, Service, Volume, VolumeClaim,
 };
 use fleetr_ctrl::{reconcile, Action, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,10 +150,11 @@ pub enum Step {
         pod: String,
         node: String,
     },
+    /// Write the Deployment's whole status: observed counts plus the
+    /// scale-to-zero state computed by reconcile (fleetr-ctrl#28).
     UpdateDeploymentStatus {
         name: String,
-        replicas: u64,
-        ready_replicas: u64,
+        status: DeploymentStatus,
     },
     /// Write a Service's status: its cluster IP (allocated in this pass
     /// when it had none) and its recomputed endpoint set.
@@ -195,15 +196,9 @@ pub fn plan_pass(
             Action::MarkNodeNotReady { node } => reconcile_steps.push(Step::MarkNodeNotReady(node)),
             Action::DeletePod { name } => reconcile_steps.push(Step::DeletePod(name)),
             Action::CreatePod(p) => reconcile_steps.push(Step::CreatePod(p)),
-            Action::UpdateDeploymentStatus {
-                name,
-                replicas,
-                ready_replicas,
-            } => status_steps.push(Step::UpdateDeploymentStatus {
-                name,
-                replicas,
-                ready_replicas,
-            }),
+            Action::UpdateDeploymentStatus { name, status } => {
+                status_steps.push(Step::UpdateDeploymentStatus { name, status })
+            }
         }
     }
     if !reconcile_steps.is_empty() {
@@ -428,6 +423,10 @@ pub async fn run_pass(
         leases: tracker.leases(),
         now_ms,
         lease_ttl_ms,
+        // fleetr#141 fills this from the agents' activity reports; until
+        // then no Deployment has activity data, which fails awake and
+        // never wakes (docs/scale-to-zero.md section 2).
+        activity: BTreeMap::new(),
     };
     let reason = Some("controller");
     let mut report = PassReport::default();
@@ -469,11 +468,7 @@ pub async fn run_pass(
                 client.delete::<Pod>(name, rv, reason).await.map(|_| ())
             }
             Step::CreatePod(pod) => client.create(pod, reason).await.map(|_| ()),
-            Step::UpdateDeploymentStatus {
-                name,
-                replicas,
-                ready_replicas,
-            } => {
+            Step::UpdateDeploymentStatus { name, status } => {
                 let Some(deployment) = state.deployments.iter().find(|d| &d.metadata.name == name)
                 else {
                     continue;
@@ -483,8 +478,7 @@ pub async fn run_pass(
                 // write conflicts, counts as a lost race, and the next pass
                 // recomputes the counts from a fresh list.
                 let mut deployment = deployment.clone();
-                deployment.status.replicas = *replicas;
-                deployment.status.ready_replicas = *ready_replicas;
+                deployment.status = status.clone();
                 client
                     .update_status(&deployment, Some("status"))
                     .await
@@ -622,6 +616,7 @@ mod tests {
             leases: leases.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             now_ms: now,
             lease_ttl_ms: 3000,
+            activity: BTreeMap::new(),
         }
     }
 
@@ -671,8 +666,11 @@ mod tests {
         assert!(
             steps.contains(&Step::UpdateDeploymentStatus {
                 name: "web".into(),
-                replicas: 2,
-                ready_replicas: 0,
+                status: DeploymentStatus {
+                    replicas: 2,
+                    ready_replicas: 0,
+                    ..Default::default()
+                },
             }),
             "{steps:?}"
         );
@@ -687,8 +685,11 @@ mod tests {
             plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
-                replicas: 2,
-                ready_replicas: 2,
+                status: DeploymentStatus {
+                    replicas: 2,
+                    ready_replicas: 2,
+                    ..Default::default()
+                },
             }]
         );
         // Once status matches the observation, a steady pass plans nothing:
@@ -706,8 +707,11 @@ mod tests {
             plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
-                replicas: 2,
-                ready_replicas: 1,
+                status: DeploymentStatus {
+                    replicas: 2,
+                    ready_replicas: 1,
+                    ..Default::default()
+                },
             }]
         );
     }
