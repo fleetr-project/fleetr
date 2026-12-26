@@ -972,6 +972,7 @@ dependencies = [
  "fleetr-ctl",
  "fleetr-ctrl",
  "fleetr-logs",
+ "fleetr-metrics",
  "fleetr-pki",
  "fleetr-raft",
  "fleetr-runtime",
@@ -1044,6 +1045,11 @@ dependencies = [
 name = "fleetr-logs"
 version = "0.0.0"
 source = "git+https://github.com/fleetr-project/fleetr-logs?branch=main#4adbe431480163c4a7904176c2133af7efde67e4"
+
+[[package]]
+name = "fleetr-metrics"
+version = "0.0.0"
+source = "git+https://github.com/fleetr-project/fleetr-metrics?branch=main#9543f7a2fb703f6cca3f882acd43b8abfb48cab4"
 
 [[package]]
 name = "fleetr-pki"

@@ -71,13 +71,15 @@
 
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::sync::RuntimeError;
-use fleetr_agent::{ContainerKey, ContainerRuntime, ContainerState, RunningContainer};
+use fleetr_agent::{
+    ContainerKey, ContainerRuntime, ContainerState, ContainerStats, RunningContainer,
+};
 use fleetr_api::types::{Container, Resources};
 use fleetr_runtime::cache::{DockerConfig, ImageCache, PullPolicy, RegistryCredentials};
 use fleetr_runtime::ipam::{self, IpamError, RecordAllocation};
 use fleetr_runtime::oci::ImageConfig;
 use fleetr_runtime::registry::{HttpTransport, ImageReference, Transport};
-use fleetr_runtime::{Info, Ipv4Net, Limits, Network, Runtime, Spec, State};
+use fleetr_runtime::{Info, Ipv4Net, Limits, Network, Runtime, Spec, State, Stats};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
@@ -109,6 +111,8 @@ pub(crate) trait InnerRuntime {
     fn stop(&mut self, id: &str, grace: Duration) -> std::io::Result<()>;
     /// Every registered container, running or exited, with its Pod IP.
     fn list(&self) -> Vec<Info>;
+    /// Current cgroup usage of container `id` (fleetr#146).
+    fn stats(&self, id: &str) -> Option<Stats>;
     fn log_path(&self, id: &str) -> Option<PathBuf>;
     /// Idempotently create the Pod bridge holding `gateway` for `slice`.
     fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()>;
@@ -141,6 +145,10 @@ impl InnerRuntime for Runtime {
 
     fn list(&self) -> Vec<Info> {
         Runtime::list(self)
+    }
+
+    fn stats(&self, id: &str) -> Option<Stats> {
+        Runtime::stats(self, id)
     }
 
     fn log_path(&self, id: &str) -> Option<PathBuf> {
@@ -811,6 +819,13 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         self.rt.local_ipv4_addrs().map_err(other)
     }
 
+    fn stats(&self, key: &ContainerKey) -> Option<ContainerStats> {
+        self.rt.stats(&id(key)).map(|s| ContainerStats {
+            cpu_usage_usec: s.cpu_usage_usec,
+            memory_bytes: s.memory_bytes,
+        })
+    }
+
     fn start(
         &mut self,
         key: &ContainerKey,
@@ -1163,6 +1178,8 @@ mod tests {
         /// Cluster IPs currently on the fake bridge. Interior
         /// mutability: the real `sync_cluster_ips` takes `&self`.
         cluster_ips: std::cell::RefCell<BTreeSet<Ipv4Addr>>,
+        /// Scripted cgroup usage by container id (fleetr#146).
+        stats: BTreeMap<String, Stats>,
     }
 
     impl InnerRuntime for FakeRuntime {
@@ -1234,6 +1251,10 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+
+        fn stats(&self, id: &str) -> Option<Stats> {
+            self.stats.get(id).copied()
         }
 
         fn log_path(&self, _id: &str) -> Option<PathBuf> {
