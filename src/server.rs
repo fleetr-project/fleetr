@@ -14,7 +14,7 @@ use crate::peer::{self, node_identity};
 use fleetr_api::api::Audit;
 use fleetr_api::cluster::{Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
-use fleetr_api::policy::PolicySnapshot;
+use fleetr_api::policy::{DenialRecord, PolicySnapshot};
 use fleetr_pki::{Leaf, LeafResolver, Trust};
 use fleetr_raft::{NodeId, Role};
 use fleetr_store::replica::{FileWal, Replica};
@@ -210,6 +210,10 @@ impl fleetr_api::cluster::Host for Tracked {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
         self.check()?;
         self.member.submit(write)
+    }
+    fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
+        self.check()?;
+        self.member.submit_denial(record, at_ms)
     }
     fn read(&mut self) -> io::Result<(ReqId, Out)> {
         self.check()?;

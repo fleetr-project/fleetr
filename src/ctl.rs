@@ -63,8 +63,49 @@ fn convert(e: ClientError) -> Error {
         ClientError::BadRequest(m) => Error::Manifest(format!("bad request: {m}")),
         ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
         ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
-        ClientError::Forbidden(m) => Error::Manifest(format!("permission denied: {m}")),
+        ClientError::Forbidden(m) => Error::Manifest(match denial_hint(&m) {
+            Some(hint) => format!("permission denied: {m}\n{hint}"),
+            None => format!("permission denied: {m}"),
+        }),
     }
+}
+
+/// The grant that would allow a denied request, as one hint line
+/// (docs/rbac.md section 4): ctl surfaces the 403 verbatim plus this line.
+/// It does not read current bindings to explain further: the denied
+/// identity usually cannot read policy either. `None` for a message that
+/// is not the stable RBAC denial shape, and for the transient
+/// snapshot-not-ready denial.
+fn denial_hint(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("forbidden: identity ")?;
+    // The identity is a JSON-quoted string; parse it as one.
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+    let identity = stream.next()?.ok()?;
+    let rest = rest[stream.byte_offset()..].strip_prefix(" may not ")?;
+    if rest.contains("(policy snapshot not ready)") || !rest.contains("(no matching rule") {
+        return None;
+    }
+    let (verb, rest) = rest.split_once(' ')?;
+    let grant = if let Some(missing) = rest
+        .strip_prefix("all kinds (no matching rule; missing watch on ")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        // Watch-all names the first missing kind.
+        format!("watch on {missing}")
+    } else if rest.starts_with('(') {
+        // Kindless verb (plan, audit).
+        verb.to_string()
+    } else {
+        let target = rest.split_whitespace().next()?;
+        let kind = target.split('/').next()?;
+        // Only a real kind name earns a hint; anything else is not the
+        // stable shape (e.g. the escalation guard's message).
+        fleetr_ctl::parse_kind(kind).ok()?;
+        format!("{verb} {kind}")
+    };
+    Some(format!(
+        "hint: a Binding for identity {identity:?} to a Role granting {grant} would allow this"
+    ))
 }
 
 /// Run one ctl command, writing its output to `out` (flushed per chunk when streaming).
@@ -190,13 +231,33 @@ async fn collect_watch(
 /// An audit record as the ctl library prints it.
 fn event_of(e: AuditEntry) -> Result<Event, Error> {
     let corrupt = |m: String| Error::Api(ApiError::Corrupt(m));
+    if let Some(denial) = e.denial {
+        // A denial record (fleetr#139): kindless denials have no kind.
+        return Ok(Event {
+            rev: e.revision,
+            kind: denial
+                .kind
+                .as_deref()
+                .map(fleetr_ctl::parse_kind)
+                .transpose()
+                .map_err(corrupt)?,
+            name: denial.name.clone().unwrap_or_default(),
+            event_type: EventType::Denied,
+            object: None,
+            audit: Audit {
+                actor: e.actor,
+                reason: e.reason,
+            },
+            denial: Some(denial),
+        });
+    }
     let (kind, name) = e
         .key
         .split_once('/')
         .ok_or_else(|| corrupt(format!("audit key {:?}", e.key)))?;
     Ok(Event {
         rev: e.revision,
-        kind: fleetr_ctl::parse_kind(kind).map_err(corrupt)?,
+        kind: Some(fleetr_ctl::parse_kind(kind).map_err(corrupt)?),
         name: name.to_string(),
         event_type: if e.delete {
             EventType::Delete
@@ -208,6 +269,7 @@ fn event_of(e: AuditEntry) -> Result<Event, Error> {
             actor: e.actor,
             reason: e.reason,
         },
+        denial: None,
     })
 }
 
@@ -386,6 +448,7 @@ mod tests {
             actor: "alice".into(),
             reason: Some("why".into()),
             time_ms: 0,
+            denial: None,
         }
     }
 
@@ -394,21 +457,21 @@ mod tests {
         let put = event_of(entry("Pod/web-0", false)).unwrap();
         assert_eq!(
             (put.rev, put.kind, put.name.as_str()),
-            (7, Kind::Pod, "web-0")
+            (7, Some(Kind::Pod), "web-0")
         );
         assert_eq!(put.event_type, EventType::Put);
         assert_eq!(put.audit, Audit::new("alice", Some("why")));
         let vol = event_of(entry("Volume/data", false)).unwrap();
-        assert_eq!((vol.kind, vol.name.as_str()), (Kind::Volume, "data"));
+        assert_eq!((vol.kind, vol.name.as_str()), (Some(Kind::Volume), "data"));
         let claim = event_of(entry("VolumeClaim/data", true)).unwrap();
         assert_eq!(
             (claim.kind, claim.name.as_str(), claim.event_type),
-            (Kind::VolumeClaim, "data", EventType::Delete)
+            (Some(Kind::VolumeClaim), "data", EventType::Delete)
         );
         let del = event_of(entry("Deployment/web", true)).unwrap();
         assert_eq!(
             (del.kind, del.event_type),
-            (Kind::Deployment, EventType::Delete)
+            (Some(Kind::Deployment), EventType::Delete)
         );
     }
 
@@ -598,7 +661,7 @@ mod tests {
             Ok((
                 vec![Event {
                     rev,
-                    kind: Kind::Pod,
+                    kind: Some(Kind::Pod),
                     name: "web-0".into(),
                     event_type: EventType::Put,
                     object: Some(
@@ -610,6 +673,7 @@ mod tests {
                         .to_string(),
                     ),
                     audit: Audit::new("alice", None),
+                    denial: None,
                 }],
                 rev,
             ))
@@ -828,5 +892,73 @@ mod tests {
         );
         // The denied delete wrote nothing: an agent may still read it back.
         assert!(c.get(Kind::Deployment, "web", None).is_ok());
+    }
+
+    /// ctl surfaces a 403 verbatim plus one hint line naming the grant that
+    /// would allow it (docs/rbac.md section 4, fleetr#139). Exact text for
+    /// kinded, kindless, logs, and watch-all denials; no hint for the
+    /// transient snapshot-not-ready denial or a non-RBAC message.
+    #[test]
+    fn forbidden_surfaces_hint_naming_the_required_grant() {
+        let cases = [
+            (
+                "forbidden: identity \"alice\" may not get Pod/web (no matching rule)",
+                "permission denied: forbidden: identity \"alice\" may not get Pod/web (no matching rule)\n\
+                 hint: a Binding for identity \"alice\" to a Role granting get Pod would allow this",
+            ),
+            (
+                "forbidden: identity \"alice\" may not list Pod (no matching rule)",
+                "permission denied: forbidden: identity \"alice\" may not list Pod (no matching rule)\n\
+                 hint: a Binding for identity \"alice\" to a Role granting list Pod would allow this",
+            ),
+            (
+                "forbidden: identity \"alice\" may not logs Pod/web (no matching rule)",
+                "permission denied: forbidden: identity \"alice\" may not logs Pod/web (no matching rule)\n\
+                 hint: a Binding for identity \"alice\" to a Role granting logs Pod would allow this",
+            ),
+            (
+                "forbidden: identity \"alice\" may not plan (no matching rule)",
+                "permission denied: forbidden: identity \"alice\" may not plan (no matching rule)\n\
+                 hint: a Binding for identity \"alice\" to a Role granting plan would allow this",
+            ),
+            (
+                "forbidden: identity \"alice\" may not watch all kinds (no matching rule; missing watch on Lease)",
+                "permission denied: forbidden: identity \"alice\" may not watch all kinds (no matching rule; missing watch on Lease)\n\
+                 hint: a Binding for identity \"alice\" to a Role granting watch on Lease would allow this",
+            ),
+            (
+                "forbidden: identity \"alice\" may not get Pod/web (policy snapshot not ready)",
+                "permission denied: forbidden: identity \"alice\" may not get Pod/web (policy snapshot not ready)",
+            ),
+            (
+                "Agent identity \"agent-a\" may not DELETE Deployment web",
+                "permission denied: Agent identity \"agent-a\" may not DELETE Deployment web",
+            ),
+        ];
+        for (message, want) in cases {
+            let err = convert(ClientError::Forbidden(message.to_string()));
+            assert_eq!(
+                err.to_string(),
+                format!("manifest: {want}"),
+                "message: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn denial_audit_entries_become_denied_events() {
+        let mut e = entry("", false);
+        e.denial = Some(fleetr_api::api::DenialInfo {
+            verb: "audit".into(),
+            kind: None,
+            name: None,
+            reason: "no matching rule".into(),
+            policy_revision: Some(9),
+            count: 2,
+        });
+        let ev = event_of(e).unwrap();
+        assert_eq!(ev.event_type, EventType::Denied);
+        assert_eq!(ev.kind, None);
+        assert_eq!(ev.denial.as_ref().unwrap().count, 2);
     }
 }

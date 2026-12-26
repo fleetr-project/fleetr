@@ -1,8 +1,7 @@
 # RBAC design
 
 Status: decided (fleetr#137, epic fleetr-api#48) and implemented through
-identity migration (fleetr#138); denial audit plus ctl surfacing
-(fleetr#139) is still open. This document is the contract for the
+denial audit plus ctl surfacing (fleetr#139). This document is the contract for the
 implementation chain: policy types and evaluation (fleetr-api#78),
 enforcement (fleetr-api#79), Role/Binding resources and bootstrap
 (fleetr-api#80), identity migration (fleetr#138), and denial audit plus
@@ -337,7 +336,13 @@ what.**
   (identity, verb, kind) over a one-minute window with a count, and a
   member caps denial proposals per window, dropping (and counting
   locally) beyond the cap. Denied `audit` reads are logged the same
-  way; reading the audit log never recurses into writing it.
+  way; reading the audit log never recurses into writing it. One
+  exception: a denial is never recorded into a fresh store (revision 0),
+  whose seeding depends on never having been written (section 5), so a
+  startup denial before seeding is not audit-logged. A coalesced record
+  lands when its window expires (tick, next authorization, or audit
+  query), or on the shutdown flush; watch polls never deliver denial
+  records, so an all-kinds watch can see revision gaps where they land.
 - ctl surfaces the 403 message verbatim plus one hint line naming the
   grant that would allow it, e.g.
   `hint: a Binding for identity "alice" to a Role granting get Pod would allow this`
