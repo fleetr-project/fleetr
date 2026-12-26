@@ -11,6 +11,7 @@
 //! - [`agent`]: the node agent loop.
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - [`log_store`]: the node-local log store and its shipper (fleetr#144).
+//! - [`metrics`]: agent-side Pod/Node metrics collection into `fleetr-metrics` (fleetr#146).
 //! - `oci_runtime` (Linux only): the agent's container runtime on `fleetr-runtime`.
 //! - [`ctl`]: `fleetr ctl` over the mutual-TLS API.
 
@@ -23,6 +24,7 @@ pub mod dns;
 pub mod ingress;
 pub mod log_store;
 pub mod logs;
+pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod oci_runtime;
 pub mod peer;

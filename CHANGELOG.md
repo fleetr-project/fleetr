@@ -9,6 +9,12 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Metrics: the agent now collects Pod CPU/memory/restart and Node
+  capacity/usage series into a node-local `fleetr-metrics` store
+  every 15 s (docs/metrics.md), with stated cardinality/retention
+  bounds and missing data as gaps, not zeros. The store is
+  in-memory and node-local for now; query/transport is fleetr#147.
+
 - Log store: every agent tick ships Pod output into a node-local log
   store (`<log-dir>/.fleetr-store/`) of versioned segment records with a
   sparse time+label index, retained 64 MiB / 7 days per container, so a

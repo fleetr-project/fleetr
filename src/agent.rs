@@ -115,6 +115,7 @@
 use crate::dns::ClusterDns;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
 use crate::log_store::{LogStore, STORE_DIR};
+use crate::metrics::{ContainerSample, MetricsCollector};
 use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -218,6 +219,12 @@ pub struct SyncState {
     pub logs: PodLogs,
     /// Node-local log store the shipper copies segments into every tick.
     pub store: LogStore,
+    /// Node-local metrics TSDB fed by the collector on the tick
+    /// (fleetr#146, [`crate::metrics`]).
+    pub metrics: MetricsCollector,
+    /// This Node's capacity, for the node capacity series; set from
+    /// `AgentConfig` by `run_until` (zero until then).
+    pub capacity: Resources,
     failed: BTreeMap<String, PodSpec>,
 }
 
@@ -233,6 +240,8 @@ impl SyncState {
             probes: ProbeTracker::new(probes),
             logs,
             store,
+            metrics: MetricsCollector::new(),
+            capacity: Resources::default(),
             failed: BTreeMap::new(),
         }
     }
@@ -318,7 +327,49 @@ pub fn decide<R: ContainerRuntime>(
         eprintln!("fleetr agent: {op:?} failed: {e:?}");
     }
     reclaim_logs(node, pods, rt, state, &backlog);
+    collect_metrics(node, pods, rt, state, now_ms);
     writes
+}
+
+/// Sample every running container's cgroup usage into the node-local
+/// metrics store (fleetr#146), gated to the collection interval
+/// inside the collector. A container the runtime reports no stats
+/// for still contributes its restart count; its CPU/memory series
+/// get a gap, not a zero.
+fn collect_metrics<R: ContainerRuntime>(
+    node: &str,
+    pods: &[Pod],
+    rt: &R,
+    state: &mut SyncState,
+    now_ms: u64,
+) {
+    let samples: Vec<ContainerSample> = rt
+        .list()
+        .into_iter()
+        .filter(|c| c.state == ContainerState::Running)
+        .map(|c| ContainerSample {
+            deployment: pods
+                .iter()
+                .find(|p| p.metadata.name == c.key.pod)
+                .and_then(|p| p.metadata.labels.get("app").cloned()),
+            stats: rt.stats(&c.key).unwrap_or_default(),
+            restarts: state.restarts.restart_count(&c.key),
+            pod: c.key.pod.clone(),
+            container: c.key.container.clone(),
+        })
+        .collect();
+    if let Some(report) = state
+        .metrics
+        .collect_if_due(now_ms, node, state.capacity, &samples)
+    {
+        if report.rejected > 0 {
+            eprintln!(
+                "fleetr agent: metrics collection rejected {} sample(s), {} total",
+                report.rejected,
+                state.metrics.rejected_total()
+            );
+        }
+    }
 }
 
 /// Drain every listed container's new output into its log segments.
@@ -1300,6 +1351,7 @@ pub async fn run_until<R: ContainerRuntime>(
         PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
         LogStore::new(cfg.log_dir.clone()),
     );
+    state.capacity = cfg.capacity;
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
     // One activity tracker for proxy + Ingress (fleetr#141).
@@ -1555,6 +1607,72 @@ mod tests {
             pod: "a".into(),
             container: "c".into(),
         }
+    }
+
+    #[test]
+    fn running_pod_metrics_are_collected_into_the_store() {
+        // fleetr#146 acceptance: a running Pod produces queryable
+        // CPU/memory series through the agent tick.
+        use fleetr_agent::ContainerStats;
+        use fleetr_metrics::SeriesKey;
+        let mut pods = vec![pod("web-0", Some(NODE))];
+        pods[0].metadata.labels.insert("app".into(), "web".into());
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        st.capacity = Resources {
+            cpu_millis: 2_000,
+            memory_bytes: 4_000_000,
+        };
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        let key = ContainerKey {
+            pod: "web-0".into(),
+            container: "c".into(),
+        };
+        rt.set_stats(
+            &key,
+            ContainerStats {
+                cpu_usage_usec: Some(1_000_000),
+                memory_bytes: Some(1_024),
+            },
+        );
+        pass(&mut pods, &mut rt, &mut st, &mut r, 1_000);
+        assert_eq!(rt.list()[0].state, ContainerState::Running);
+        rt.set_stats(
+            &key,
+            ContainerStats {
+                cpu_usage_usec: Some(2_500_000),
+                memory_bytes: Some(2_048),
+            },
+        );
+        // Inside the 15 s interval: gated, no second point yet.
+        pass(&mut pods, &mut rt, &mut st, &mut r, 2_000);
+        pass(&mut pods, &mut rt, &mut st, &mut r, 16_000);
+        let labels = |name: &str| {
+            SeriesKey::new(
+                name,
+                vec![
+                    ("pod".into(), "web-0".into()),
+                    ("container".into(), "c".into()),
+                    ("node".into(), NODE.into()),
+                    ("deployment".into(), "web".into()),
+                ],
+            )
+            .unwrap()
+        };
+        let store = st.metrics.store();
+        // 1.5 CPU-seconds over the 15 s between collections.
+        let rate = store
+            .rate(&labels("pod_cpu_seconds_total"), 0, 20_000)
+            .expect("cpu series queryable");
+        assert!((rate - 0.1).abs() < 1e-9, "rate {rate}");
+        assert_eq!(
+            store.gauge_mean(&labels("pod_memory_bytes"), 0, 20_000),
+            Some(1_536.0)
+        );
+        assert_eq!(st.metrics.rejected_total(), 0);
     }
 
     #[test]
