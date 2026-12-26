@@ -573,6 +573,7 @@ mod tests {
                 // Already assigned, so passes in tests that are not about
                 // slice assignment plan no AssignPodCidr step.
                 pod_cidr: Some("10.244.0.0/24".into()),
+                address: None,
             },
         }
     }

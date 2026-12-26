@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use fleetr::oci_runtime;
 use fleetr::{agent, controller, creds, ctl, dev, peer, server};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -308,6 +308,18 @@ struct AgentArgs {
     /// 0 disables Ingress on this Node.
     #[arg(long, default_value_t = agent::DEFAULT_INGRESS_PORT)]
     ingress_port: u16,
+    /// Host address registered in the Node's status as the next hop for
+    /// its Pod slice (docs/cross-node-networking.md). Default: the local
+    /// address of the route to the first --server. Must be assigned to a
+    /// host interface and on-link from every other Node.
+    #[arg(long)]
+    node_address: Option<Ipv4Addr>,
+    /// Cluster Pod CIDR, as `fleetr server --pod-cidr`.
+    #[arg(long, default_value = agent::DEFAULT_POD_CIDR)]
+    pod_cidr: String,
+    /// Service cluster-IP range, as `fleetr server --service-cidr`.
+    #[arg(long, default_value = agent::DEFAULT_SERVICE_CIDR)]
+    service_cidr: String,
 }
 
 /// Validate `--pod-cidr` / `--node-cidr-mask` / `--service-cidr` at
@@ -438,6 +450,9 @@ async fn main() {
                 log_addr: a.log_addr,
                 pod_mtu: a.pod_mtu,
                 ingress_port: a.ingress_port,
+                node_address: a.node_address,
+                pod_cidr: a.pod_cidr,
+                service_cidr: a.service_cidr,
             };
             match a.runtime {
                 RuntimeKind::Fake => {
