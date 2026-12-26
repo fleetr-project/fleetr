@@ -300,6 +300,11 @@ cluster-scoped, created through the API, and already store objects.
 **Explicitly single-Node in this phase.** Pod IPs are reachable
 from Pods, the proxy, probes and the host on the same Node, and
 nowhere else. No overlay, no host routes, no route distribution.
+The follow-up design is decided in `docs/cross-node-networking.md`
+(fleetr#132): host routes per slice, NAT masquerade egress, and
+cluster-wide Service endpoints, implemented by fleetr-runtime#38,
+fleetr-runtime#39 and fleetr#133. Until those land, the single-Node
+behaviour below is what the code does.
 
 - Rejected for now: host routes (each Node routes other slices via
   the owning Node's host IP). It is the likely next step — no
@@ -481,9 +486,10 @@ nowhere else. No overlay, no host routes, no route distribution.
 ## Out of scope, with revisit triggers
 
 - Network policies — revisit when a multi-tenant workload exists.
-- Cross-Node Pod routing — host routes first; trigger above.
-- NAT egress and upstream DNS — together, when a Pod needs the
-  internet.
+- Cross-Node Pod routing — decided in
+  `docs/cross-node-networking.md` (fleetr#132), host routes first.
+- NAT egress and upstream DNS — decided together in
+  `docs/cross-node-networking.md`; implementation sequencing there.
 - UDP Services, headless Services, session affinity — per above.
 - IPv6 — beside v4, when a target network requires it.
 - TLS Ingress — with fleetr-pki-issued certificates.
