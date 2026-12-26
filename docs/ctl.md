@@ -227,7 +227,7 @@ object per print (the one-shot fields plus `"type":"describe"` and
 ### `logs` — show a Pod's container output
 
 ```
-fleetr ctl logs <POD> [-f | --follow]
+fleetr ctl logs <POD> [-f | --follow] [--since TIME] [--until TIME] [-l KEY=VALUE]...
 ```
 
 Prints the Pod's whole captured container output (all containers, in
@@ -245,6 +245,17 @@ distinct: an unknown or deleted Pod is not-found; an unscheduled Pod, a
 Node whose agent registered no log address, an unreachable agent, and logs
 already reclaimed and expired from the store each say so. There is no
 `--tail` yet.
+
+`--since`/`--until` (RFC 3339 or epoch milliseconds, inclusive bounds over
+the stored records' ship timestamps) and repeatable `-l`/`--selector
+KEY=VALUE` (every pair must match the labels snapshotted with the stored
+segment) make it a historical query over the node-local store instead of
+the live fetch: it also answers for a deleted Pod (the API asks every Node
+with a registered log address and concatenates the matches), and prints
+nothing when nothing matches. Records not yet shipped by the agent tick
+(at most one tick behind) are invisible to a query; the plain form still
+serves them live. `-f` is live-only and cannot be combined with the query
+flags.
 
 `-f`/`--follow` prints the existing output once, then keeps printing new
 output as the container writes it, until interrupted (Ctrl-C). It polls the

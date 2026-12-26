@@ -7,8 +7,10 @@
 //! ([`fleetr_agent::PodLogs`] under the agent's `--log-dir`).
 //!
 //! The wire is the peer transport's shape: one length-prefixed frame each way
-//! over mutual TLS. The request frame is the Pod name; the response frame is a
-//! JSON [`Response`]. Only a server member certificate (`node-<id>`, as on the
+//! over mutual TLS. The request frame is a JSON [`Request`] (Pod name plus the
+//! historical [`LogQuery`], fleetr#145; a bare Pod name from an older server
+//! still parses as the empty query); the response frame is a JSON
+//! [`Response`]. Only a server member certificate (`node-<id>`, as on the
 //! peer port) may fetch: the API route is Admin-only, and the agent does not
 //! serve logs to admin or agent identities directly, so authorization has one
 //! door. The dialing side verifies the agent's certificate against the Node
@@ -24,7 +26,7 @@ use crate::agent::LOG_CAPS;
 use crate::log_store::LogStore;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
 use fleetr_agent::{ContainerKey, PodLogs};
-use fleetr_api::http::LogFetcher;
+use fleetr_api::http::{LogFetcher, LogQuery};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,14 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the agent side's TLS handshake and request frame.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One request frame to the agent's log listener.
+#[derive(Debug, Serialize, Deserialize)]
+struct Request {
+    pod: String,
+    #[serde(default)]
+    query: LogQuery,
+}
+
 /// One response frame from the agent's log listener.
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
@@ -78,7 +88,13 @@ impl AgentLogFetcher {
         AgentLogFetcher { tls }
     }
 
-    async fn fetch_inner(&self, node: &str, address: &str, pod: &str) -> Result<String, String> {
+    async fn fetch_inner(
+        &self,
+        node: &str,
+        address: &str,
+        pod: &str,
+        query: &LogQuery,
+    ) -> Result<String, String> {
         let addr: SocketAddr = address
             .parse()
             .map_err(|_| format!("registered log address {address:?} is not a socket address"))?;
@@ -91,8 +107,13 @@ impl AgentLogFetcher {
             .connect(name, tcp)
             .await
             .map_err(|e| format!("agent TLS handshake failed: {e}"))?;
+        let request = serde_json::to_vec(&Request {
+            pod: pod.to_string(),
+            query: query.clone(),
+        })
+        .expect("request always serializes");
         stream
-            .write_all(&frame(pod.as_bytes()))
+            .write_all(&frame(&request))
             .await
             .map_err(|e| format!("sending the log request failed: {e}"))?;
         stream
@@ -118,9 +139,10 @@ impl LogFetcher for AgentLogFetcher {
         node: &'a str,
         address: &'a str,
         pod: &'a str,
+        query: &'a LogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
-            tokio::time::timeout(FETCH_TIMEOUT, self.fetch_inner(node, address, pod))
+            tokio::time::timeout(FETCH_TIMEOUT, self.fetch_inner(node, address, pod, query))
                 .await
                 .map_err(|_| format!("agent did not answer within {FETCH_TIMEOUT:?}"))?
         })
@@ -162,14 +184,24 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathB
             let Ok(Ok(Some(body))) = request else {
                 return;
             };
-            let response = match std::str::from_utf8(&body) {
-                Ok(pod) => match read_pod_logs(&log_dir, pod) {
+            let request = if body.first() == Some(&b'{') {
+                serde_json::from_slice::<Request>(&body)
+                    .map_err(|e| format!("log request is malformed: {e}"))
+            } else {
+                // An older server sends the bare Pod name: the empty query.
+                std::str::from_utf8(&body)
+                    .map(|pod| Request {
+                        pod: pod.to_string(),
+                        query: LogQuery::default(),
+                    })
+                    .map_err(|_| "log request is not a UTF-8 Pod name".to_string())
+            };
+            let response = match request {
+                Ok(request) => match read_pod_logs_query(&log_dir, &request.pod, &request.query) {
                     Ok(logs) => Response::Logs { logs },
                     Err(error) => Response::Error { error },
                 },
-                Err(_) => Response::Error {
-                    error: "log request is not a UTF-8 Pod name".into(),
-                },
+                Err(error) => Response::Error { error },
             };
             let body = serde_json::to_vec(&response).expect("response always serializes");
             let _ = stream.write_all(&frame(&body)).await;
@@ -221,6 +253,42 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
         for (_, record) in records {
             out.extend(record);
         }
+    }
+    Ok(cap_tail(String::from_utf8_lossy(&out).into_owned()))
+}
+
+/// [`read_pod_logs`] with a historical query (fleetr#145). The empty query
+/// is the plain live fetch. A non-empty query reads only the node-local log
+/// store: records whose ship timestamp is inside the inclusive window and
+/// whose segment label snapshot carries every selector pair, containers in
+/// name order. Nothing matching — including a Pod this Node never held —
+/// is `Ok("")`, not an error, so the API's deleted-Pod fan-out can ask
+/// every Node and concatenate. shortcut: records not yet shipped by the
+/// agent tick (at most one tick behind) are invisible to a query; the
+/// plain fetch still serves them live.
+pub fn read_pod_logs_query(log_dir: &Path, pod: &str, query: &LogQuery) -> Result<String, String> {
+    if query.is_empty() {
+        return read_pod_logs(log_dir, pod);
+    }
+    if pod.is_empty() || pod == "." || pod == ".." || pod.contains(['/', '\0']) {
+        return Err(format!("invalid Pod name {pod:?}"));
+    }
+    if let (Some(since), Some(until)) = (query.since_ms, query.until_ms) {
+        if since > until {
+            return Err(format!(
+                "log query since_ms {since} is after until_ms {until}"
+            ));
+        }
+    }
+    let records = LogStore::new(log_dir).query(&fleetr_logs::Query {
+        pod: Some(pod.to_string()),
+        labels: query.labels.clone(),
+        from_ms: query.since_ms.unwrap_or(0),
+        to_ms: query.until_ms.unwrap_or(u64::MAX),
+    })?;
+    let mut out = Vec::new();
+    for record in records {
+        out.extend(record.payload);
     }
     Ok(cap_tail(String::from_utf8_lossy(&out).into_owned()))
 }
@@ -334,6 +402,60 @@ mod tests {
     }
 
     #[test]
+    fn query_over_deleted_pod_filters_by_time_and_labels() {
+        let root = tmp("query");
+        capture(&root, "web-0", "main", b"hello\n");
+        let labels = std::collections::BTreeMap::from([(
+            "web-0".to_string(),
+            std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]),
+        )]);
+        let report = LogStore::new(&root).ship(&labels, 1_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // Deleted Pod: source segments reclaimed, only the store answers.
+        std::fs::remove_dir_all(root.join("web-0")).unwrap();
+        let query = |since, until, app: Option<&str>| LogQuery {
+            since_ms: since,
+            until_ms: until,
+            labels: app
+                .map(|v| std::collections::BTreeMap::from([("app".to_string(), v.to_string())]))
+                .unwrap_or_default(),
+        };
+        // Inclusive bounds: shipped at 1000, both ends include it.
+        assert_eq!(
+            read_pod_logs_query(
+                &root,
+                "web-0",
+                &query(Some(1_000), Some(1_000), Some("web"))
+            )
+            .unwrap(),
+            "started img\nhello\n"
+        );
+        // Just outside the window on either side: empty, not an error.
+        assert_eq!(
+            read_pod_logs_query(&root, "web-0", &query(Some(1_001), None, None)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_pod_logs_query(&root, "web-0", &query(None, Some(999), None)).unwrap(),
+            ""
+        );
+        // Label mismatch and a Pod this Node never held: empty, not an error
+        // (the API fan-out asks every Node).
+        assert_eq!(
+            read_pod_logs_query(&root, "web-0", &query(None, None, Some("db"))).unwrap(),
+            ""
+        );
+        assert_eq!(
+            read_pod_logs_query(&root, "gone-0", &query(Some(0), None, None)).unwrap(),
+            ""
+        );
+        // Inverted window is a clear error, never a silent empty.
+        let err = read_pod_logs_query(&root, "web-0", &query(Some(2_000), Some(1_000), None))
+            .unwrap_err();
+        assert!(err.contains("since_ms"), "{err}");
+    }
+
+    #[test]
     fn cap_tail_keeps_the_newest_bytes_and_marks_truncation() {
         assert_eq!(cap_tail("short\n".into()), "short\n");
         let big = format!("HEAD{}TAIL", "x".repeat(MAX_LOG_BYTES));
@@ -393,7 +515,7 @@ mod tests {
             fleetr_pki::client_config(ca.cert(), &leaf).unwrap(),
         ));
         let got = fetcher
-            .fetch("agent-a", &addr.to_string(), "web-0")
+            .fetch("agent-a", &addr.to_string(), "web-0", &LogQuery::default())
             .await
             .unwrap();
         assert!(
@@ -429,27 +551,27 @@ mod tests {
         let fetcher = AgentLogFetcher::new(client("node-1"));
         assert_eq!(
             fetcher
-                .fetch("agent-a", &addr.to_string(), "web-0")
+                .fetch("agent-a", &addr.to_string(), "web-0", &LogQuery::default())
                 .await
                 .unwrap(),
             "started img\nhello\n"
         );
         // Reclaimed Pod: the agent's own error, not a transport failure.
         let err = fetcher
-            .fetch("agent-a", &addr.to_string(), "gone-0")
+            .fetch("agent-a", &addr.to_string(), "gone-0", &LogQuery::default())
             .await
             .unwrap_err();
         assert!(err.contains("no longer on this Node"), "{err}");
         // Wrong Node name: the certificate does not match, handshake fails.
         let err = fetcher
-            .fetch("agent-b", &addr.to_string(), "web-0")
+            .fetch("agent-b", &addr.to_string(), "web-0", &LogQuery::default())
             .await
             .unwrap_err();
         assert!(err.contains("TLS handshake"), "{err}");
         // Admin may not fetch directly from the agent.
         let admin = AgentLogFetcher::new(client("admin"));
         let err = admin
-            .fetch("agent-a", &addr.to_string(), "web-0")
+            .fetch("agent-a", &addr.to_string(), "web-0", &LogQuery::default())
             .await
             .unwrap_err();
         assert!(err.contains("without answering"), "{err}");
@@ -458,12 +580,17 @@ mod tests {
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);
         let err = fetcher
-            .fetch("agent-a", &dead_addr.to_string(), "web-0")
+            .fetch(
+                "agent-a",
+                &dead_addr.to_string(),
+                "web-0",
+                &LogQuery::default(),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("agent unreachable"), "{err}");
         let err = fetcher
-            .fetch("agent-a", "not-an-addr", "web-0")
+            .fetch("agent-a", "not-an-addr", "web-0", &LogQuery::default())
             .await
             .unwrap_err();
         assert!(err.contains("not a socket address"), "{err}");

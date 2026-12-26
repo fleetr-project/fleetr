@@ -11,7 +11,7 @@
 //! the output from the agent of the Node the Pod is bound to.
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
-use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError};
+use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError, LogQuery};
 use fleetr_api::types::{
     Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Role, Service, Volume, VolumeClaim,
 };
@@ -393,7 +393,7 @@ impl Client for NetClient {
         entries.into_iter().map(event_of).collect()
     }
 
-    fn logs(&self, pod: &str) -> Result<String, Error> {
+    fn logs(&self, pod: &str, query: &LogQuery) -> Result<String, Error> {
         // Not `try_each`: an `Unavailable` here is the route's answer (Pod not
         // scheduled, agent unreachable, logs reclaimed), and retrying it on the
         // next server would only repeat the same agent fetch. Only a transport
@@ -401,7 +401,11 @@ impl Client for NetClient {
         let mut last = ClientError::Transport("no API server configured".into());
         for c in &self.servers {
             let pod = pod.to_string();
-            match self.handle.block_on(async move { c.pod_logs(&pod).await }) {
+            let query = query.clone();
+            match self
+                .handle
+                .block_on(async move { c.pod_logs_query(&pod, &query).await })
+            {
                 Err(e @ ClientError::Transport(_)) => last = e,
                 Err(e) => return Err(convert(e)),
                 Ok(v) => return Ok(v),
@@ -640,7 +644,7 @@ mod tests {
         fn audit(&self, _from: Option<u64>) -> Result<Vec<Event>, Error> {
             unimplemented!()
         }
-        fn logs(&self, _pod: &str) -> Result<String, Error> {
+        fn logs(&self, _pod: &str, _query: &LogQuery) -> Result<String, Error> {
             unimplemented!()
         }
         fn list_with_rev(&self, _kind: Kind) -> Result<(Vec<Value>, u64), Error> {

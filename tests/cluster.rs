@@ -544,7 +544,7 @@ async fn ctl_logs_returns_container_output_through_the_api() {
     let via_ctl = tokio::task::spawn_blocking(move || {
         use fleetr_ctl::Client as _;
         let net = fleetr::ctl::NetClient::new(handle, vec![ctl_client]);
-        net.logs(&pod_name)
+        net.logs(&pod_name, &fleetr_api::http::LogQuery::default())
     })
     .await
     .unwrap()
@@ -582,6 +582,38 @@ async fn ctl_logs_returns_container_output_through_the_api() {
         api.pod_logs(&pod).await.unwrap_err(),
         ClientError::Api(fleetr_api::api::Error::NotFound)
     );
+    // But a historical query still reaches the deleted Pod's stored logs
+    // on the Node that ran it (fleetr#145), and a label selector that
+    // matches nothing is an empty answer, not an error.
+    let stored = eventually("deleted pod stored logs", || async {
+        let logs = api
+            .pod_logs_query(
+                &pod,
+                &fleetr_api::http::LogQuery {
+                    since_ms: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()?;
+        logs.contains("started static-test").then_some(logs)
+    })
+    .await;
+    assert!(stored.contains("started static-test"), "{stored:?}");
+    let none = api
+        .pod_logs_query(
+            &pod,
+            &fleetr_api::http::LogQuery {
+                labels: std::collections::BTreeMap::from([(
+                    "app".to_string(),
+                    "no-such-app".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(none, "");
 }
 
 /// Scale-to-zero synthetic-traffic E2E (fleetr#143, docs/scale-to-zero.md
