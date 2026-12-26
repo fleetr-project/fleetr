@@ -57,10 +57,11 @@ GitHub Release notes, so write it for operators, not for the commit log.
   are reachable on the same Node only; there is no NAT egress yet
   (docs/networking.md).
 
-- Release tarballs for Linux x86_64, aarch64 and s390x (glibc 2.17
-  floor), plus static musl builds for x86_64, aarch64, riscv64gc and
-  powerpc64le, all cross-compiled on `ubuntu-latest`. No macOS,
-  Windows, or 32-bit (armv7/i686) binaries.
+- Release tarballs now cover Linux x86_64, aarch64 and riscv64
+  only: x86_64/aarch64 glibc (2.17 floor) plus static musl builds
+  for x86_64, aarch64 and riscv64gc, all cross-compiled on
+  `ubuntu-latest`. powerpc64le and s390x tarballs are dropped; no
+  macOS, Windows, or 32-bit (armv7/i686) binaries.
 
 - Container image: `ghcr.io/fleetr-project/fleetr` for linux/amd64
   and linux/arm64, built `FROM scratch` around one static binary and
