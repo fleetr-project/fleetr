@@ -116,6 +116,15 @@ pub(crate) trait InnerRuntime {
     /// the addresses that had to be (re-)added (fleetr#121).
     fn sync_cluster_ips(&self, desired: &BTreeSet<Ipv4Addr>)
         -> std::io::Result<BTreeSet<Ipv4Addr>>;
+    /// Reconcile cross-Node Pod routes (fleetr-runtime#38).
+    fn sync_node_routes(
+        &self,
+        desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+        pod_cidr: Ipv4Net,
+        keep: &BTreeSet<Ipv4Net>,
+    ) -> std::io::Result<Vec<String>>;
+    /// This host's IPv4 interface addresses (fleetr#132).
+    fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>>;
     /// Rescan the container records for their Pod IP claims; a corrupt
     /// record is an [`IpamError`], never a guess.
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError>;
@@ -147,6 +156,19 @@ impl InnerRuntime for Runtime {
         desired: &BTreeSet<Ipv4Addr>,
     ) -> std::io::Result<BTreeSet<Ipv4Addr>> {
         Runtime::sync_cluster_ips(self, desired)
+    }
+
+    fn sync_node_routes(
+        &self,
+        desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+        pod_cidr: Ipv4Net,
+        keep: &BTreeSet<Ipv4Net>,
+    ) -> std::io::Result<Vec<String>> {
+        Runtime::sync_node_routes(self, desired, pod_cidr, keep)
+    }
+
+    fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>> {
+        Runtime::local_ipv4_addrs(self)
     }
 
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
@@ -759,6 +781,36 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         self.rt.sync_cluster_ips(cluster_ips).map_err(other)
     }
 
+    fn sync_node_routes(
+        &mut self,
+        desired: &BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+        pod_cidr: (Ipv4Addr, u8),
+        keep: &BTreeSet<(Ipv4Addr, u8)>,
+    ) -> Result<Vec<String>, RuntimeError> {
+        if self.network.is_none() {
+            return Err(other(
+                "no Pod slice assigned: cross-Node routes wait for the ensured bridge",
+            ));
+        }
+        let desired: BTreeMap<Ipv4Net, Ipv4Addr> = desired
+            .iter()
+            .filter_map(|((addr, prefix), gw)| Ipv4Net::new(*addr, *prefix).map(|net| (net, *gw)))
+            .collect();
+        let pod_cidr = Ipv4Net::new(pod_cidr.0, pod_cidr.1)
+            .ok_or_else(|| other(format!("bad Pod CIDR {}/{}", pod_cidr.0, pod_cidr.1)))?;
+        let keep: BTreeSet<Ipv4Net> = keep
+            .iter()
+            .filter_map(|(addr, prefix)| Ipv4Net::new(*addr, *prefix))
+            .collect();
+        self.rt
+            .sync_node_routes(&desired, pod_cidr, &keep)
+            .map_err(other)
+    }
+
+    fn host_ipv4_addrs(&self) -> Result<Vec<(Ipv4Addr, u8)>, RuntimeError> {
+        self.rt.local_ipv4_addrs().map_err(other)
+    }
+
     fn start(
         &mut self,
         key: &ContainerKey,
@@ -1212,6 +1264,19 @@ mod tests {
             let added: BTreeSet<Ipv4Addr> = desired.difference(&current).copied().collect();
             *current = desired.clone();
             Ok(added)
+        }
+
+        fn sync_node_routes(
+            &self,
+            _desired: &BTreeMap<Ipv4Net, Ipv4Addr>,
+            _pod_cidr: Ipv4Net,
+            _keep: &BTreeSet<Ipv4Net>,
+        ) -> std::io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>> {
+            Ok(Vec::new())
         }
 
         fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {

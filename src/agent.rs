@@ -105,7 +105,7 @@ use fleetr_api::types::{
     PodStatus, Resources, Service,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -132,7 +132,23 @@ pub struct AgentConfig {
     /// Port the Ingress controller listens on (`--ingress-port`,
     /// docs/networking.md); 0 disables Ingress on this Node.
     pub ingress_port: u16,
+    /// Host address to register in `status.address` (`--node-address`,
+    /// docs/cross-node-networking.md); `None` derives it from the local
+    /// address of the route to the first API server. Verified assigned
+    /// to a host interface and outside the Pod/Service CIDRs before
+    /// registration; an address failing either check is not registered.
+    pub node_address: Option<Ipv4Addr>,
+    /// Cluster Pod CIDR (`--pod-cidr`, as on the server): bounds stale
+    /// cross-Node route withdrawal and the address check above.
+    pub pod_cidr: String,
+    /// Service cluster-IP range (`--service-cidr`, as on the server).
+    pub service_cidr: String,
 }
+
+/// Default cluster Pod CIDR, as `fleetr server --pod-cidr`.
+pub const DEFAULT_POD_CIDR: &str = "10.244.0.0/16";
+/// Default Service CIDR, as `fleetr server --service-cidr`.
+pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/16";
 
 /// Default Ingress listen port (docs/networking.md): every agent serves
 /// Ingress on `0.0.0.0:8080` unless `--ingress-port` says otherwise.
@@ -334,6 +350,8 @@ pub struct NetworkState {
     /// The mismatch's `ready=false` write has landed; reset when the
     /// mismatch clears so a later one writes again.
     mismatch_ready_cleared: bool,
+    /// Last node-address registration refusal, logged on change only.
+    address_warning: Option<String>,
 }
 
 impl NetworkState {
@@ -382,6 +400,27 @@ impl NetworkState {
                 );
             }
             self.slice = parsed;
+        }
+    }
+
+    /// The host address to register in `status.address` this renewal,
+    /// recomputed so a DHCP/cabling change re-registers (peers replace
+    /// their next hop next tick). Refusals log on change only.
+    fn node_address<R: ContainerRuntime>(&mut self, cfg: &AgentConfig, rt: &R) -> Option<String> {
+        let candidate = cfg.node_address.or_else(|| derived_node_address(cfg));
+        let assigned = rt.host_ipv4_addrs().unwrap_or_default();
+        match registered_node_address(candidate, &assigned, &cfg.pod_cidr, &cfg.service_cidr) {
+            Ok(addr) => {
+                self.address_warning = None;
+                addr
+            }
+            Err(warning) => {
+                if self.address_warning.as_deref() != Some(&warning) {
+                    eprintln!("fleetr agent: WARNING: {warning}");
+                    self.address_warning = Some(warning);
+                }
+                None
+            }
         }
     }
 
@@ -579,6 +618,7 @@ async fn renew_once<R: ContainerRuntime>(
             // desired value below reflects this read, not the last tick's.
             network.learn_slice(n.status.pod_cidr.as_deref(), cfg.pod_mtu);
             network.refresh(rt);
+            let node_address = network.node_address(cfg, rt);
             let desired_ready = network.desired_ready(n.status.ready);
             if n.spec.capacity != cfg.capacity {
                 n.spec.capacity = cfg.capacity;
@@ -596,12 +636,16 @@ async fn renew_once<R: ContainerRuntime>(
                     }
                 }
             }
-            if n.status.ready != desired_ready || n.status.log_address.as_deref() != log_address {
+            if n.status.ready != desired_ready
+                || n.status.log_address.as_deref() != log_address
+                || n.status.address != node_address
+            {
                 // Mutate the read object: `status.podCidr` is the
                 // controller's, and writing back what was read preserves
                 // it (the API also restores it server-side).
                 n.status.ready = desired_ready;
                 n.status.log_address = log_address.map(String::from);
+                n.status.address = node_address;
                 if let Err(e) = servers
                     .try_each(|c| {
                         let n = n.clone();
@@ -616,6 +660,7 @@ async fn renew_once<R: ContainerRuntime>(
         Err(ClientError::Api(ApiError::NotFound)) => {
             network.learn_slice(None, cfg.pod_mtu);
             network.refresh(rt);
+            let node_address = network.node_address(cfg, rt);
             let n = Node {
                 metadata: ObjectMeta {
                     name: cfg.node.clone(),
@@ -629,6 +674,7 @@ async fn renew_once<R: ContainerRuntime>(
                     ready: false,
                     log_address: log_address.map(String::from),
                     pod_cidr: None,
+                    address: node_address.clone(),
                 },
             };
             let created = servers
@@ -644,6 +690,7 @@ async fn renew_once<R: ContainerRuntime>(
                     // waits for its slice. Ready stays false.
                     created.status.ready = false;
                     created.status.log_address = log_address.map(String::from);
+                    created.status.address = node_address;
                     if let Err(e) = servers
                         .try_each(|c| {
                             let n = created.clone();
@@ -808,6 +855,30 @@ pub async fn sync_once<R: ContainerRuntime>(
         // Ingress routes to cluster IPs through the proxy, so it
         // reconciles only in the same ensured state, from the live
         // Ingress list plus the Service list above.
+        // Cross-Node routes from the live Node list. A list failure
+        // leaves the installed routes in place (last known good) and
+        // is reported like any sync error; the next tick retries.
+        let (nodes, _) = servers
+            .try_each(|c| async move { c.list::<Node>(At::Latest).await })
+            .await?;
+        let (desired, keep, warnings) = desired_node_routes(&nodes, &servers_cfg.node);
+        for warning in &warnings {
+            eprintln!("fleetr agent: {warning}");
+        }
+        match parse_cidr(&servers_cfg.pod_cidr) {
+            Some(pod_cidr) => match rt.sync_node_routes(&desired, pod_cidr, &keep) {
+                Ok(warnings) => {
+                    for warning in warnings {
+                        eprintln!("fleetr agent: {warning}");
+                    }
+                }
+                Err(e) => eprintln!("fleetr agent: syncing cross-Node routes failed: {e:?}"),
+            },
+            None => eprintln!(
+                "fleetr agent: --pod-cidr {:?} does not parse; cross-Node routes not synced",
+                servers_cfg.pod_cidr
+            ),
+        }
         let (ingresses, _) = servers
             .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
             .await?;
@@ -905,6 +976,139 @@ fn registered_log_address(bound: SocketAddr) -> Result<String, String> {
     } else {
         Ok(bound.to_string())
     }
+}
+
+/// Parse `"10.244.0.0/16"` into `(network, prefix_len)`; host bits masked.
+fn parse_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let addr: Ipv4Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Some((Ipv4Addr::from(u32::from(addr) & mask), prefix))
+}
+
+fn cidr_contains(cidr: (Ipv4Addr, u8), ip: Ipv4Addr) -> bool {
+    let mask = if cidr.1 == 0 {
+        0
+    } else {
+        u32::MAX << (32 - cidr.1)
+    };
+    u32::from(ip) & mask == u32::from(cidr.0)
+}
+
+/// The address to register in `status.address`, or why nothing may be
+/// registered (docs/cross-node-networking.md): never unspecified or
+/// loopback, must be assigned to a host interface, and must lie outside
+/// the Pod and Service CIDRs -- a wrong next hop black-holes this
+/// Node's slice cluster-wide, worse than no route.
+fn registered_node_address(
+    candidate: Option<Ipv4Addr>,
+    assigned: &[(Ipv4Addr, u8)],
+    pod_cidr: &str,
+    service_cidr: &str,
+) -> Result<Option<String>, String> {
+    let Some(addr) = candidate else {
+        return Err(
+            "no node address: --node-address unset and none derivable from the              route to the first API server; not registering status.address, so              this Node's Pods are unreachable cross-Node"
+                .into(),
+        );
+    };
+    if addr.is_unspecified() || addr.is_loopback() {
+        return Err(format!(
+            "node address {addr} is unspecified/loopback and cannot be a next hop;              not registering status.address -- set --node-address to the host's              LAN address"
+        ));
+    }
+    if !assigned.iter().any(|(a, _)| *a == addr) {
+        return Err(format!(
+            "node address {addr} is not assigned to any host interface;              not registering status.address"
+        ));
+    }
+    for (name, cidr) in [("Pod", pod_cidr), ("Service", service_cidr)] {
+        if let Some(net) = parse_cidr(cidr) {
+            if cidr_contains(net, addr) {
+                return Err(format!(
+                    "node address {addr} lies inside the {name} CIDR {cidr};                      not registering status.address"
+                ));
+            }
+        }
+    }
+    Ok(Some(addr.to_string()))
+}
+
+/// Local address of the route to the first API server (a UDP `connect`
+/// sends nothing; it only makes the kernel pick a source address).
+fn derived_node_address(cfg: &AgentConfig) -> Option<Ipv4Addr> {
+    let (server, _) = cfg.servers.first()?;
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect(server).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+/// Desired cross-Node routes from the Node list (docs/
+/// cross-node-networking.md): one `slice -> host address` per other
+/// Node with both `status.podCidr` and `status.address`. Pure. Returns
+/// `(desired, keep, warnings)`: a slice claimed by two Nodes goes in
+/// `keep` (no route installed, existing one not withdrawn) rather than
+/// flapping the next hop; a Node missing either field contributes a
+/// warning naming what is missing.
+#[allow(clippy::type_complexity)]
+fn desired_node_routes(
+    nodes: &[Node],
+    own: &str,
+) -> (
+    BTreeMap<(Ipv4Addr, u8), Ipv4Addr>,
+    BTreeSet<(Ipv4Addr, u8)>,
+    Vec<String>,
+) {
+    let mut desired = BTreeMap::new();
+    let mut keep = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for node in nodes {
+        if node.metadata.name == own {
+            continue;
+        }
+        let (Some(cidr), Some(address)) = (&node.status.pod_cidr, &node.status.address) else {
+            let missing = match (&node.status.pod_cidr, &node.status.address) {
+                (None, None) => "status.podCidr and status.address",
+                (None, Some(_)) => "status.podCidr",
+                _ => "status.address",
+            };
+            warnings.push(format!(
+                "Node {} has no {missing}; its Pods are unreachable cross-Node",
+                node.metadata.name
+            ));
+            continue;
+        };
+        let (Some(slice), Ok(gateway)) = (parse_cidr(cidr), address.parse::<Ipv4Addr>()) else {
+            warnings.push(format!(
+                "Node {} has unparsable status.podCidr {cidr:?} or status.address {address:?};                  no route installed",
+                node.metadata.name
+            ));
+            continue;
+        };
+        if keep.contains(&slice) {
+            continue;
+        }
+        if desired.insert(slice, gateway).is_some() {
+            desired.remove(&slice);
+            keep.insert(slice);
+            warnings.push(format!(
+                "Pod slice {}/{} is claimed by two Nodes; installing no route for it                  and keeping any existing one",
+                slice.0, slice.1
+            ));
+        }
+    }
+    (desired, keep, warnings)
 }
 
 /// Run the agent until `stop` resolves, then shut down gracefully (see
@@ -1202,6 +1406,81 @@ mod tests {
                 registered_log_address(bound.parse().unwrap()).unwrap(),
                 bound
             );
+        }
+    }
+
+    #[test]
+    fn desired_node_routes_join_leave_missing_and_duplicate() {
+        let node = |name: &str, cidr: Option<&str>, addr: Option<&str>| Node {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            status: NodeStatus {
+                pod_cidr: cidr.map(String::from),
+                address: addr.map(String::from),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let nodes = vec![
+            node("n1", Some("10.244.0.0/24"), Some("192.168.1.10")), // own: excluded
+            node("n2", Some("10.244.1.0/24"), Some("192.168.1.11")),
+            node("n3", Some("10.244.2.0/24"), None), // missing address
+            node("n4", None, Some("192.168.1.13")),  // missing slice
+        ];
+        let (desired, keep, warnings) = desired_node_routes(&nodes, "n1");
+        assert_eq!(
+            desired,
+            BTreeMap::from([(
+                ("10.244.1.0".parse().unwrap(), 24),
+                "192.168.1.11".parse().unwrap()
+            )])
+        );
+        assert!(keep.is_empty());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("n3") && warnings[0].contains("status.address"));
+        assert!(warnings[1].contains("n4") && warnings[1].contains("status.podCidr"));
+        // Duplicate slice: no route, slice kept (existing route survives),
+        // never flapping between the two claimants.
+        let nodes = vec![
+            node("n2", Some("10.244.1.0/24"), Some("192.168.1.11")),
+            node("n3", Some("10.244.1.0/24"), Some("192.168.1.12")),
+        ];
+        let (desired, keep, warnings) = desired_node_routes(&nodes, "n1");
+        assert!(desired.is_empty(), "{desired:?}");
+        assert_eq!(keep, BTreeSet::from([("10.244.1.0".parse().unwrap(), 24)]));
+        assert!(warnings[0].contains("claimed by two Nodes"), "{warnings:?}");
+    }
+
+    #[test]
+    fn node_address_registration_refuses_unusable_addresses() {
+        let assigned = vec![
+            ("192.168.1.10".parse().unwrap(), 24),
+            ("10.244.0.1".parse().unwrap(), 24),
+        ];
+        let ok = registered_node_address(
+            Some("192.168.1.10".parse().unwrap()),
+            &assigned,
+            DEFAULT_POD_CIDR,
+            DEFAULT_SERVICE_CIDR,
+        );
+        assert_eq!(ok.unwrap().as_deref(), Some("192.168.1.10"));
+        for (candidate, why) in [
+            (None, "no node address"),
+            (Some("127.0.0.1".parse().unwrap()), "loopback"),
+            (Some("0.0.0.0".parse().unwrap()), "unspecified"),
+            (Some("192.168.1.99".parse().unwrap()), "not assigned"),
+            (Some("10.244.0.1".parse().unwrap()), "inside the Pod CIDR"),
+        ] {
+            let err = registered_node_address(
+                candidate,
+                &assigned,
+                DEFAULT_POD_CIDR,
+                DEFAULT_SERVICE_CIDR,
+            )
+            .unwrap_err();
+            assert!(err.contains(why), "{candidate:?}: {err}");
         }
     }
 
@@ -1600,6 +1879,9 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
         };
         let mut rt = FakeRuntime::default();
         rt.ensure_network(Some(
@@ -1889,6 +2171,7 @@ mod tests {
                     ready: false,
                     log_address: None,
                     pod_cidr: None,
+                    address: None,
                 },
             },
             Audit::new("admin", None),
@@ -1933,6 +2216,9 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         let mut fake = FakeRuntime::default();
@@ -2328,6 +2614,9 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
