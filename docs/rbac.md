@@ -1,18 +1,25 @@
 # RBAC design
 
-Status: decided (fleetr#137, epic fleetr-api#48). This document is the
-contract for the implementation chain: policy types and evaluation
-(fleetr-api#78), enforcement (fleetr-api#79), Role/Binding resources and
-bootstrap (fleetr-api#80), identity migration (fleetr#138), and denial
-audit plus ctl surfacing (fleetr#139). Where an implementation Issue and
-this document disagree, this document wins and the Issue is updated.
+Status: decided (fleetr#137, epic fleetr-api#48) and implemented through
+identity migration (fleetr#138); denial audit plus ctl surfacing
+(fleetr#139) is still open. This document is the contract for the
+implementation chain: policy types and evaluation (fleetr-api#78),
+enforcement (fleetr-api#79), Role/Binding resources and bootstrap
+(fleetr-api#80), identity migration (fleetr#138), and denial audit plus
+ctl surfacing (fleetr#139). Where an implementation Issue and this
+document disagree, this document wins and the Issue is updated.
 
-Today authorization is a hard-coded matrix in fleetr-api's HTTP layer:
-identity `admin` may do everything, `node-<digits>` gets the control-loop
-row, every other CA-signed identity gets the agent row, and an empty
-identity gets nothing. RBAC replaces that matrix with data. Authentication
-does not change: the mTLS certificate subject CN is the identity, issued
-by fleetr-pki, and no request field can override it.
+Before RBAC, authorization was a hard-coded matrix in fleetr-api's HTTP
+layer: identity `admin` may do everything, `node-<digits>` gets the
+control-loop row, every other CA-signed identity gets the agent row, and
+an empty identity gets nothing. RBAC replaces that matrix with data on
+the production path: `fleetr server` (and `fleetr dev`, which runs the
+same nodes) enforces the stored policy from startup and the leader seeds
+the section 5 defaults into a fresh store. The matrix code remains in
+fleetr-api as its log-only mode for local, non-replicated hosts; no
+`fleetr server` path selects it. Authentication does not change: the
+mTLS certificate subject CN is the identity, issued by fleetr-pki, and
+no request field can override it.
 
 ## 1. Policy model
 
@@ -366,7 +373,9 @@ and the next initial leader retries against the still-empty store;
 there is no partial-seed state to repair.
 
 Default policy seeded at bootstrap (fleetr-api#80 seeds, fleetr#138
-wires startup). The seeded Roles are expressed as several rules each,
+wires startup: every server evaluates the stored policy in enforce mode
+from startup, and the leader proposes the seed on its tick while the
+store is fresh). The seeded Roles are expressed as several rules each,
 conforming to section 2 validation (for example `list` only ever with
 scope `all`, kindless verbs absent):
 
@@ -407,7 +416,36 @@ What breaks, deliberately:
   nodes.
 - Dev clusters keep working unchanged: `fleetr dev` already issues
   `admin`, `agent-a`, and `node-{id}` identities, which map onto the
-  seeded policy.
+  seeded policy. A custom `fleetr dev --with-agent <name>` identity is
+  bound to the `agent` Role by dev itself once the seed is visible; a
+  real agent under a new name needs the same Binding from an operator
+  before it starts, or it is denied like any unbound identity.
+
+**Upgrade order for an existing (pre-RBAC) cluster.** A non-empty store
+is never auto-seeded, so upgrading the servers first leaves the cluster
+`admin`-only: controllers (`node-<id>`) and agents are denied until
+policy exists, while `admin` keeps working through the break-glass
+grant. Avoid the gap, in this order:
+
+1. While the old servers still run (they must already know the
+   `Role`/`Binding` kinds), `admin` applies the `node` and `agent`
+   Roles and one Binding per identity that must keep working:
+   `agent-a` (and every other agent name) to `agent`, and each
+   `node-<id>` server identity to `node` individually — the seeded
+   `node-*` pattern Binding cannot be recreated by a stored write, so
+   per-node Bindings are the upgrade path for server identities.
+2. Confirm the policy reads back (`ctl get role`, `ctl get binding`).
+3. Upgrade and restart the servers. They enforce the stored policy
+   from startup; no seeding happens on the non-empty store.
+4. Restart agents. An agent whose name has no Binding yet is denied
+   and retries; creating its Binding as `admin` unblocks it without
+   another restart.
+
+If the servers were upgraded first, the same steps still repair the
+cluster — `admin` was never locked out — but controllers and agents
+stay denied until step 1 lands. Deleting all policy on a running
+cluster has the same effect and the same repair; restarting members
+does not reseed.
 
 Landing order (each step leaves the cluster working):
 
@@ -417,8 +455,10 @@ Landing order (each step leaves the cluster working):
    and the new evaluation can be compared on real traffic.
 3. fleetr-api#80: Role/Binding resources, bootstrap seeding of the
    defaults above, escalation guard, bad-policy recovery test.
-4. fleetr#138: startup wiring, enforcement gate on, hard-coded
-   `role_of` matrix deleted, agent-denied E2E proof.
+4. fleetr#138: startup wiring, enforcement gate on, agent-denied E2E
+   proof. The hard-coded `role_of` matrix remains in fleetr-api as its
+   log-only mode for local hosts; deleting it is fleetr-api work that
+   first migrates those hosts and their tests to seeded enforcement.
 5. fleetr#139: denial audit records and ctl surfacing (may land any
    time after step 2; listed last because nothing depends on it).
 
