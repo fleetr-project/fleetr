@@ -77,7 +77,16 @@
 //! 8443) for HTTPS termination when `--ingress-tls-cert` names SNI
 //! certificates -- and reconciles from the same tick's Ingress and
 //! Service lists, routing host/path to backend cluster IPs through the
-//! proxy; it clears with the proxy and DNS.
+//! proxy; it clears with the proxy and DNS. The proxy and Ingress
+//! share one activity tracker (fleetr#141): every tick the agent
+//! publishes its per-Service last-connection report in its own Node
+//! status (`status.serviceActivity`, docs/scale-to-zero.md section
+//! 2) -- immediately when new activity was recorded, otherwise as a
+//! 1 s heartbeat, well under the 5 s minimum idle window -- and the
+//! controller aggregates the reports into reconcile. While fenced
+//! or unaddressed nothing is published and the tracker is cleared,
+//! so the report goes stale and fails awake instead of claiming
+//! idleness nobody observed.
 //!
 //! Self-fencing: while [`LeaseRenewer::fenced`] is true (no renewal ever succeeded, or
 //! the last one is older than `ttl - margin`) the agent stops every container and starts
@@ -99,7 +108,7 @@
 use crate::dns::ClusterDns;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
 use crate::log_store::{LogStore, STORE_DIR};
-use crate::proxy::ServiceProxy;
+use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
@@ -730,6 +739,7 @@ async fn renew_once<R: ContainerRuntime>(
                     log_address: log_address.map(String::from),
                     pod_cidr: None,
                     address: node_address.clone(),
+                    service_activity: None,
                 },
             };
             let created = servers
@@ -905,7 +915,9 @@ pub async fn sync_once<R: ContainerRuntime>(
         let (services, _) = servers
             .try_each(|c| async move { c.list::<Service>(At::Latest).await })
             .await?;
-        proxy.reconcile(&servers_cfg.node, &services, rt).await;
+        proxy
+            .reconcile_at(&servers_cfg.node, &services, rt, now_ms)
+            .await;
         dns.reconcile(dns_addr, &services).await;
         // Ingress routes to cluster IPs through the proxy, so it
         // reconciles only in the same ensured state, from the live
@@ -938,6 +950,32 @@ pub async fn sync_once<R: ContainerRuntime>(
             .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
             .await?;
         ingress.reconcile(&ingresses, &services).await;
+        // Publish the activity report into this Node's status
+        // (fleetr#141). The Node object from the list above carries
+        // the CAS revision; a conflict (the controller assigned a
+        // slice meanwhile) leaves the report unmarked and the next
+        // tick retries from a fresh list. A publish failure never
+        // fails the tick: Pods keep running, the report goes stale,
+        // and scale-to-zero fails awake.
+        if let Some((report, generation)) = proxy.activity_publish(now_ms) {
+            if let Some(node) = nodes.iter().find(|n| n.metadata.name == servers_cfg.node) {
+                let mut node = node.clone();
+                node.status.service_activity = Some(report.clone());
+                match servers
+                    .try_each(|c| {
+                        let node = node.clone();
+                        async move { c.update_status(&node, Some("activity")).await }
+                    })
+                    .await
+                {
+                    Ok(_) => proxy.mark_activity_published(report.reported_at_ms, generation),
+                    Err(ClientError::Api(_)) => {}
+                    Err(e) => {
+                        eprintln!("fleetr agent: publishing activity report failed: {e:?}")
+                    }
+                }
+            }
+        }
     } else {
         proxy.clear();
         dns.clear();
@@ -1229,7 +1267,9 @@ pub async fn run_until<R: ContainerRuntime>(
     );
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
-    let mut proxy = ServiceProxy::new();
+    // One activity tracker for proxy + Ingress (fleetr#141).
+    let activity = std::sync::Arc::new(ActivityTracker::new());
+    let mut proxy = ServiceProxy::with_activity(activity.clone());
     let mut dns = ClusterDns::new();
     // Ingress TLS certificates load at startup and rotate on the tick
     // when their PEM files change (fleetr#136). The CLI validates them
@@ -1250,10 +1290,11 @@ pub async fn run_until<R: ContainerRuntime>(
             }
         }
     };
-    let mut ingress = IngressController::new(
+    let mut ingress = IngressController::with_activity(
         (cfg.ingress_port != 0)
             .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_port))),
         ingress_tls,
+        activity,
     );
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2317,6 +2358,7 @@ mod tests {
                     log_address: None,
                     pod_cidr: None,
                     address: None,
+                    service_activity: None,
                 },
             },
             Audit::new("admin", None),
@@ -2728,6 +2770,24 @@ mod tests {
             },
         };
         api.create(ing, Audit::new("admin", None)).unwrap();
+        // This agent's Node object: the same pass must publish the
+        // activity report into its status (fleetr#141), as the
+        // agent identity.
+        let node = Node {
+            metadata: ObjectMeta {
+                name: "agent-a".into(),
+                ..Default::default()
+            },
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: 1_000,
+                    memory_bytes: 1_000_000,
+                },
+                unschedulable: false,
+            },
+            status: NodeStatus::default(),
+        };
+        api.create(node, Audit::new("admin", None)).unwrap();
 
         let now = SystemTime::now();
         let validity = Duration::from_secs(3600);
@@ -2839,6 +2899,112 @@ mod tests {
         assert!(
             answer("other.example.com").contains("404"),
             "unmatched host"
+        );
+        // Activity report published into the Node status on the
+        // first tick (fleetr#141): web is reported from observed
+        // 0 with no connection yet, heartbeat at the tick time.
+        let stored_node = rt
+            .block_on(clients[0].get::<Node>("agent-a", At::Latest))
+            .unwrap();
+        let report = stored_node
+            .status
+            .service_activity
+            .clone()
+            .expect("activity report published");
+        assert_eq!(report.reported_at_ms, 0);
+        assert_eq!(report.services["web"].last_connection_ms, 0);
+        assert_eq!(report.services["web"].observed_since_ms, 0);
+        // Publish cadence across ticks:
+        let tick = |proxy: &mut ServiceProxy,
+                    dns: &mut ClusterDns,
+                    ingress: &mut IngressController,
+                    fake: &mut FakeRuntime,
+                    st: &mut SyncState,
+                    r: &mut Script,
+                    now_ms: u64| {
+            rt.block_on(sync_once(
+                &cfg,
+                &clients,
+                fake,
+                st,
+                r,
+                &lease,
+                true,
+                proxy,
+                dns,
+                Some("127.0.0.1:0".parse().unwrap()),
+                ingress,
+                now_ms,
+            ))
+            .unwrap();
+        };
+        // The Ingress request above dialled the cluster IP, so the
+        // proxy recorded a connection: that new activity publishes
+        // on this tick, heartbeat or not (the wake path).
+        tick(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+            200,
+        );
+        let after_connection = rt
+            .block_on(clients[0].get::<Node>("agent-a", At::Latest))
+            .unwrap();
+        assert!(
+            after_connection.metadata.resource_version > stored_node.metadata.resource_version,
+            "new activity must publish before the heartbeat"
+        );
+        assert!(
+            after_connection
+                .status
+                .service_activity
+                .as_ref()
+                .is_some_and(|r| r.services["web"].last_connection_ms > 0),
+            "proxy connection recorded in the published report"
+        );
+        // A further unchanged tick inside the heartbeat interval
+        // does not rewrite the Node status.
+        tick(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+            400,
+        );
+        let after_quiet = rt
+            .block_on(clients[0].get::<Node>("agent-a", At::Latest))
+            .unwrap();
+        assert_eq!(
+            after_quiet.metadata.resource_version, after_connection.metadata.resource_version,
+            "unchanged activity must not churn the Node status"
+        );
+        // And recorded activity publishes again on the next tick.
+        proxy.activity().record_connection("web", 600);
+        tick(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+            600,
+        );
+        let after_activity = rt
+            .block_on(clients[0].get::<Node>("agent-a", At::Latest))
+            .unwrap();
+        let report = after_activity
+            .status
+            .service_activity
+            .expect("activity report republished");
+        assert_eq!(report.reported_at_ms, 600);
+        assert!(
+            after_activity.metadata.resource_version > after_quiet.metadata.resource_version,
+            "recorded activity republishes on the next tick"
         );
         ingress.clear();
         proxy.clear();

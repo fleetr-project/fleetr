@@ -27,6 +27,17 @@
 //! listener. Until the bridge is ensured the agent does not reconcile at
 //! all and no listener is bound (see [`crate::agent`]).
 //!
+//! Activity (fleetr#141, docs/scale-to-zero.md section 2): every
+//! accepted connection is recorded per Service in an
+//! [`ActivityTracker`] shared with the Ingress controller, and the
+//! agent publishes the tracker's report in its Node status on its
+//! tick (see [`ServiceProxy::activity_publish`]). While a connection
+//! is open its Service's last-connection time keeps advancing, so a
+//! long-lived connection is never scaled out from under. A Service
+//! is reported only while this Node holds a bound listener for it:
+//! absent from the report means "not reporting", distinct from
+//! reported with no connection ever seen.
+//!
 //! Known cost, accepted in the design: the endpoint Pod sees this
 //! Node's address as the connection source (the gateway address for a
 //! local endpoint, the host address for a remote one), not the client
@@ -34,11 +45,11 @@
 //! `protocol: Udp`).
 
 use fleetr_agent::ContainerRuntime;
-use fleetr_api::types::{Protocol, Service};
+use fleetr_api::types::{Protocol, Service, ServiceActivity, ServiceActivityReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -48,6 +59,194 @@ use tokio::task::JoinHandle;
 /// seconds; bounding it keeps a stale endpoint from hanging clients
 /// while the endpoint list catches up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the agent re-publishes an unchanged activity report.
+/// The report is generated every tick (200 ms by default) and a new
+/// connection publishes on the next tick, but rewriting the Node
+/// status five times a second per agent just to advance the
+/// heartbeat would churn revisions and audit for nothing: the
+/// freshness bound is the Deployment's idle window, whose minimum
+/// is 5 s (docs/scale-to-zero.md section 1), so a 1 s heartbeat is
+/// well under it and a stale report still fails awake.
+const ACTIVITY_PUBLISH_INTERVAL_MS: u64 = 1_000;
+
+/// Wall-clock now in milliseconds, the activity times' clock.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct Tracked {
+    last_connection_ms: u64,
+    observed_since_ms: u64,
+    open: usize,
+}
+
+#[derive(Debug, Default)]
+struct ActivityState {
+    services: BTreeMap<String, Tracked>,
+    /// Bumped on every recorded connection and reporting-set change,
+    /// so the publisher can tell "new activity" from "same report,
+    /// newer heartbeat" without diffing times that advance while a
+    /// connection is open.
+    generation: u64,
+}
+
+/// Per-Service connection activity on this Node (fleetr#141),
+/// shared between the Service proxy (accepted connections) and the
+/// Ingress controller (routed requests, including ones refused
+/// because the backend has no ready endpoint). All methods take the
+/// caller's clock so tests drive a fake one; the accept paths pass
+/// [`now_ms`].
+#[derive(Debug, Default)]
+pub struct ActivityTracker {
+    state: Mutex<ActivityState>,
+}
+
+impl ActivityTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one connection/request to `service` at `now_ms`
+    /// (Ingress path: the request itself is the activity, however
+    /// it is answered).
+    pub fn record_connection(&self, service: &str, now_ms: u64) {
+        let mut state = self.state.lock().unwrap();
+        let tracked = state
+            .services
+            .entry(service.to_string())
+            .or_insert(Tracked {
+                last_connection_ms: 0,
+                observed_since_ms: now_ms,
+                open: 0,
+            });
+        tracked.last_connection_ms = tracked.last_connection_ms.max(now_ms);
+        state.generation += 1;
+    }
+
+    /// Record an accepted proxy connection and keep it counted as
+    /// open until the returned guard drops: while it is open, every
+    /// report advances the Service's last-connection time to the
+    /// report time.
+    fn connection_opened(self: &Arc<Self>, service: &str, now_ms: u64) -> OpenConnection {
+        {
+            let mut state = self.state.lock().unwrap();
+            let tracked = state
+                .services
+                .entry(service.to_string())
+                .or_insert(Tracked {
+                    last_connection_ms: 0,
+                    observed_since_ms: now_ms,
+                    open: 0,
+                });
+            tracked.last_connection_ms = tracked.last_connection_ms.max(now_ms);
+            tracked.open += 1;
+            state.generation += 1;
+        }
+        OpenConnection {
+            tracker: self.clone(),
+            service: service.to_string(),
+        }
+    }
+
+    fn connection_closed(&self, service: &str, now_ms: u64) {
+        let mut state = self.state.lock().unwrap();
+        // A clear() (lease fenced) may have forgotten the Service
+        // while the connection was open; closing must not resurrect
+        // a report entry for a Service no longer being proxied.
+        if let Some(tracked) = state.services.get_mut(service) {
+            tracked.open = tracked.open.saturating_sub(1);
+            tracked.last_connection_ms = tracked.last_connection_ms.max(now_ms);
+        }
+    }
+
+    /// Make the reporting set exactly `bound` (Services with a bound
+    /// listener on this Node): a Service first appearing starts its
+    /// observed-since clock at `now_ms`, a vanished one is forgotten
+    /// (its next appearance restarts the clock, fail-awake).
+    fn sync_reporting(&self, bound: &BTreeSet<String>, now_ms: u64) {
+        let mut state = self.state.lock().unwrap();
+        let before = state.services.len();
+        state.services.retain(|name, _| bound.contains(name));
+        let mut changed = state.services.len() != before;
+        for name in bound {
+            if !state.services.contains_key(name) {
+                state.services.insert(
+                    name.clone(),
+                    Tracked {
+                        last_connection_ms: 0,
+                        observed_since_ms: now_ms,
+                        open: 0,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if changed {
+            state.generation += 1;
+        }
+    }
+
+    /// Forget everything (lease fenced, network lost, shutdown):
+    /// the next reconcile re-registers Services with a fresh
+    /// observed-since, so a fenced interval is never claimed as
+    /// observed idleness.
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.services.is_empty() {
+            state.services.clear();
+            state.generation += 1;
+        }
+    }
+
+    /// The report to publish at `now_ms`, with the generation it was
+    /// taken at. Open connections advance their Service's
+    /// last-connection time to `now_ms` in the report (and in the
+    /// tracker, so it never goes backwards after they close).
+    pub fn report(&self, now_ms: u64) -> (ServiceActivityReport, u64) {
+        let mut state = self.state.lock().unwrap();
+        let services = state
+            .services
+            .iter_mut()
+            .map(|(name, tracked)| {
+                if tracked.open > 0 {
+                    tracked.last_connection_ms = tracked.last_connection_ms.max(now_ms);
+                }
+                (
+                    name.clone(),
+                    ServiceActivity {
+                        last_connection_ms: tracked.last_connection_ms,
+                        observed_since_ms: tracked.observed_since_ms,
+                    },
+                )
+            })
+            .collect();
+        (
+            ServiceActivityReport {
+                reported_at_ms: now_ms,
+                services,
+            },
+            state.generation,
+        )
+    }
+}
+
+/// One open proxy connection's activity record; dropping it closes
+/// the record at the drop time.
+struct OpenConnection {
+    tracker: Arc<ActivityTracker>,
+    service: String,
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.tracker.connection_closed(&self.service, now_ms());
+    }
+}
 
 /// One wanted listener: `clusterIP:port` of one Service port, with the
 /// ready endpoints it may forward to (as `podIP:targetPort`, by Pod
@@ -119,6 +318,7 @@ pub fn desired_listeners(node: &str, services: &[Service]) -> BTreeMap<SocketAdd
 #[derive(Debug)]
 struct ListenerState {
     spec: RwLock<ListenerSpec>,
+    activity: Arc<ActivityTracker>,
     /// Round-robin cursor: the next connection starts at
     /// `next % endpoints.len()` and walks from there on connect failure.
     next: AtomicUsize,
@@ -131,9 +331,14 @@ struct Listener {
 
 /// The agent's Service proxy listeners. Owned by the agent loop;
 /// reconciled every tick, cleared on lease fencing and shutdown.
-#[derive(Default)]
 pub struct ServiceProxy {
     listeners: BTreeMap<SocketAddr, Listener>,
+    /// Connection activity for the Services proxied here, shared
+    /// with the Ingress controller.
+    activity: Arc<ActivityTracker>,
+    /// `(reported_at_ms, generation)` of the last report the agent
+    /// successfully published; `None` before the first.
+    last_published: Option<(u64, u64)>,
     /// Last address-sync failure, logged on change only: the tick
     /// retries every few hundred milliseconds and one line per tick
     /// would bury the transition that matters.
@@ -145,9 +350,59 @@ pub struct ServiceProxy {
     refusing: BTreeSet<SocketAddr>,
 }
 
+impl Default for ServiceProxy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ServiceProxy {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_activity(Arc::new(ActivityTracker::new()))
+    }
+
+    /// A proxy recording activity into the shared `activity`
+    /// tracker (the agent shares one with the Ingress controller).
+    pub fn with_activity(activity: Arc<ActivityTracker>) -> Self {
+        ServiceProxy {
+            listeners: BTreeMap::new(),
+            activity,
+            last_published: None,
+            sync_error: None,
+            bind_errors: BTreeMap::new(),
+            refusing: BTreeSet::new(),
+        }
+    }
+
+    /// The shared activity tracker.
+    pub fn activity(&self) -> &Arc<ActivityTracker> {
+        &self.activity
+    }
+
+    /// The activity report to publish at `now_ms`, if one is due:
+    /// the first report, any report after new activity or a
+    /// reporting-set change (so a wake connection is published on
+    /// the next tick, not up to a heartbeat later), and otherwise
+    /// one heartbeat per [`ACTIVITY_PUBLISH_INTERVAL_MS`]. Returns
+    /// the report with its generation; pass both to
+    /// [`Self::mark_activity_published`] once the write lands, so a
+    /// failed write is retried next tick instead of being forgotten.
+    pub fn activity_publish(&self, now_ms: u64) -> Option<(ServiceActivityReport, u64)> {
+        let (report, generation) = self.activity.report(now_ms);
+        let due = match self.last_published {
+            None => true,
+            Some((published_at, published_generation)) => {
+                generation != published_generation
+                    || now_ms >= published_at.saturating_add(ACTIVITY_PUBLISH_INTERVAL_MS)
+            }
+        };
+        due.then_some((report, generation))
+    }
+
+    /// Record that the report taken at `reported_at_ms` /
+    /// `generation` was published.
+    pub fn mark_activity_published(&mut self, reported_at_ms: u64, generation: u64) {
+        self.last_published = Some((reported_at_ms, generation));
     }
 
     /// Close every listener (lease fenced, network lost, shutdown).
@@ -162,6 +417,8 @@ impl ServiceProxy {
         }
         self.bind_errors.clear();
         self.refusing.clear();
+        self.activity.clear();
+        self.last_published = None;
     }
 
     /// One reconcile pass over the live Service list: sync the cluster
@@ -174,6 +431,19 @@ impl ServiceProxy {
         node: &str,
         services: &[Service],
         rt: &mut R,
+    ) {
+        self.reconcile_at(node, services, rt, now_ms()).await;
+    }
+
+    /// [`Self::reconcile`] at a caller-supplied clock (the agent
+    /// tick's `now_ms`, so the activity observed-since times and the
+    /// report the same tick publishes share one clock reading).
+    pub async fn reconcile_at<R: ContainerRuntime>(
+        &mut self,
+        node: &str,
+        services: &[Service],
+        rt: &mut R,
+        now_ms: u64,
     ) {
         let desired = desired_listeners(node, services);
         let cluster_ips: BTreeSet<Ipv4Addr> = desired
@@ -250,6 +520,7 @@ impl ServiceProxy {
                     self.bind_errors.remove(&addr);
                     let state = Arc::new(ListenerState {
                         spec: RwLock::new(spec),
+                        activity: self.activity.clone(),
                         next: AtomicUsize::new(0),
                     });
                     let task = tokio::spawn(accept_loop(socket, state.clone()));
@@ -268,6 +539,16 @@ impl ServiceProxy {
                 }
             }
         }
+        // Activity reporting covers exactly the Services with a
+        // bound listener here: a Service whose bind keeps failing
+        // is not observed, so it must not appear in the report
+        // claiming idleness nobody watched.
+        let bound: BTreeSet<String> = self
+            .listeners
+            .values()
+            .map(|listener| listener.state.spec.read().unwrap().service.clone())
+            .collect();
+        self.activity.sync_reporting(&bound, now_ms);
     }
 
     /// Log entering/leaving the zero-ready-endpoint state (the design's
@@ -320,6 +601,12 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
 /// prompt refusal the design promises instead of a hang.
 async fn forward(mut client: TcpStream, state: &ListenerState) {
     let spec = state.spec.read().unwrap().clone();
+    // Activity first, whatever happens next: a connection refused
+    // for lack of a ready endpoint is exactly the wake signal for
+    // an asleep backend (docs/scale-to-zero.md sections 2-3), and
+    // the guard keeps the Service's last-connection time advancing
+    // for as long as the connection stays open.
+    let _open = state.activity.connection_opened(&spec.service, now_ms());
     if spec.endpoints.is_empty() {
         return; // drop: accept-and-close
     }
@@ -831,5 +1118,133 @@ mod tests {
             .reconcile(NODE, &[service_to(listen, &[("web-0", a)])], &mut rt)
             .await;
         assert_eq!(fetch(addr).await, "a");
+    }
+
+    /// Fake-clock activity lifecycle (fleetr#141): reporting starts
+    /// observed-since, a never-connected Service reports
+    /// `lastConnectionMs: 0` (distinct from absent), an open
+    /// connection keeps advancing last-connection in every report,
+    /// closing stamps the close time, and forgetting a Service
+    /// restarts its clock on reappearance. Fails if any of the
+    /// three times is conflated with another.
+    #[test]
+    fn activity_tracker_distinguishes_reported_never_connected_and_open() {
+        let tracker = Arc::new(ActivityTracker::new());
+        let bound: BTreeSet<String> = ["web".to_string()].into();
+        tracker.sync_reporting(&bound, 1_000);
+        let (report, _) = tracker.report(2_000);
+        assert_eq!(report.reported_at_ms, 2_000);
+        assert_eq!(
+            report.services["web"],
+            ServiceActivity {
+                last_connection_ms: 0,
+                observed_since_ms: 1_000,
+            }
+        );
+        assert!(
+            !report.services.contains_key("api"),
+            "absent = not reporting"
+        );
+        // A connection opens at 3_000 and stays open: reports at
+        // 4_000 and 9_000 advance last-connection, observed-since
+        // does not move.
+        let open = tracker.connection_opened("web", 3_000);
+        for now in [4_000, 9_000] {
+            let (report, _) = tracker.report(now);
+            assert_eq!(report.services["web"].last_connection_ms, now);
+            assert_eq!(report.services["web"].observed_since_ms, 1_000);
+        }
+        // Closing stamps the close time (real clock here, so only
+        // monotonicity is asserted) and later reports stop advancing.
+        drop(open);
+        let (closed, _) = tracker.report(10_000);
+        assert!(closed.services["web"].last_connection_ms >= 9_000);
+        let (later, _) = tracker.report(20_000);
+        assert_eq!(
+            later.services["web"].last_connection_ms, closed.services["web"].last_connection_ms,
+            "a closed connection must not keep advancing"
+        );
+        // The Service vanishes and reappears: observed-since and
+        // last-connection restart (fail-awake, never inherited).
+        tracker.sync_reporting(&BTreeSet::new(), 21_000);
+        assert!(tracker.report(21_000).0.services.is_empty());
+        tracker.sync_reporting(&bound, 22_000);
+        let (report, _) = tracker.report(23_000);
+        assert_eq!(
+            report.services["web"],
+            ServiceActivity {
+                last_connection_ms: 0,
+                observed_since_ms: 22_000,
+            }
+        );
+        // clear() forgets everything the same way (lease fenced).
+        tracker.record_connection("web", 24_000);
+        tracker.clear();
+        assert!(tracker.report(25_000).0.services.is_empty());
+    }
+
+    /// Publish cadence (fleetr#141): first report due at once, an
+    /// unchanged report only once per heartbeat interval, and new
+    /// activity due on the next tick however recent the last
+    /// publish was (the wake path must not wait out the heartbeat).
+    #[test]
+    fn activity_publish_is_immediate_on_activity_and_throttled_otherwise() {
+        let mut proxy = ServiceProxy::new();
+        let (report, generation) = proxy.activity_publish(1_000).expect("first report due");
+        proxy.mark_activity_published(report.reported_at_ms, generation);
+        assert!(
+            proxy.activity_publish(1_200).is_none(),
+            "unchanged, inside heartbeat"
+        );
+        assert!(proxy.activity_publish(1_999).is_none());
+        let (report, generation) = proxy.activity_publish(2_000).expect("heartbeat due");
+        proxy.mark_activity_published(report.reported_at_ms, generation);
+        // A connection 100 ms after the heartbeat publishes at once.
+        proxy.activity.record_connection("web", 2_100);
+        let (report, generation) = proxy
+            .activity_publish(2_100)
+            .expect("new activity publishes immediately");
+        assert_eq!(report.services["web"].last_connection_ms, 2_100);
+        // Unmarked (the write failed): still due next tick.
+        assert!(proxy.activity_publish(2_200).is_some());
+        proxy.mark_activity_published(report.reported_at_ms, generation);
+        assert!(proxy.activity_publish(2_300).is_none());
+    }
+
+    /// A connection refused for lack of a ready endpoint is still
+    /// recorded activity (the asleep-backend wake signal), and the
+    /// Service is reported from when its listener bound.
+    #[tokio::test]
+    async fn refused_connection_is_recorded_as_activity() {
+        let listen = free_port().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+        let mut proxy = ServiceProxy::new();
+        let mut rt = FakeRuntime::default();
+        proxy
+            .reconcile_at(NODE, &[service_to(listen, &[])], &mut rt, 1_000)
+            .await;
+        let (report, _) = proxy.activity.report(1_500);
+        assert_eq!(
+            report.services["web"],
+            ServiceActivity {
+                last_connection_ms: 0,
+                observed_since_ms: 1_000,
+            },
+            "bound listener reports the Service before any connection"
+        );
+        assert_eq!(fetch(addr).await, "", "no endpoints: prompt refusal");
+        // The accept task records asynchronously; wait for it.
+        let mut last = 0;
+        for _ in 0..50 {
+            last = proxy.activity.report(now_ms()).0.services["web"].last_connection_ms;
+            if last > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(last > 0, "refused connection must be recorded as activity");
+        // Deleting the Service removes it from the report.
+        proxy.reconcile_at(NODE, &[], &mut rt, 2_000).await;
+        assert!(proxy.activity.report(2_000).0.services.is_empty());
     }
 }
