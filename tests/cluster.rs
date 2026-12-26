@@ -27,6 +27,7 @@ const LEASE_TTL: Duration = Duration::from_secs(3);
 
 struct Cluster {
     retention_revisions: u64,
+    service_cidr: String,
     dir: PathBuf,
     tls: BTreeMap<u64, Tls>,
     peers: BTreeMap<u64, SocketAddr>,
@@ -47,6 +48,14 @@ impl Cluster {
     }
 
     async fn start_with_retention(name: &str, retention_revisions: u64) -> Cluster {
+        Cluster::start_full(name, retention_revisions, agent::DEFAULT_SERVICE_CIDR).await
+    }
+
+    async fn start_with_service_cidr(name: &str, service_cidr: &str) -> Cluster {
+        Cluster::start_full(name, server::DEFAULT_RETENTION_REVISIONS, service_cidr).await
+    }
+
+    async fn start_full(name: &str, retention_revisions: u64, service_cidr: &str) -> Cluster {
         let dir = std::env::temp_dir().join(format!("fleetr-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut ids: Vec<String> = IDS.iter().map(|i| peer::node_identity(*i)).collect();
@@ -65,6 +74,7 @@ impl Cluster {
         }
         let mut c = Cluster {
             retention_revisions,
+            service_cidr: service_cidr.into(),
             tls: IDS
                 .iter()
                 .map(|i| (*i, leaf_tls(&dir, &peer::node_identity(*i))))
@@ -92,6 +102,8 @@ impl Cluster {
         cfg.heartbeat_ticks = 2;
         cfg.lease_ttl = LEASE_TTL;
         cfg.retention_revisions = self.retention_revisions;
+        cfg.service_network =
+            fleetr::controller::ServiceCidrConfig::parse(&self.service_cidr).unwrap();
         cfg
     }
 
@@ -131,7 +143,7 @@ impl Cluster {
             ingress_tls_certs: Vec::new(),
             node_address: None,
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
-            service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),
+            service_cidr: self.service_cidr.clone(),
         };
         tokio::spawn(agent::run(
             cfg,
@@ -570,4 +582,206 @@ async fn ctl_logs_returns_container_output_through_the_api() {
         api.pod_logs(&pod).await.unwrap_err(),
         ClientError::Api(fleetr_api::api::Error::NotFound)
     );
+}
+
+/// Scale-to-zero synthetic-traffic E2E (fleetr#143, docs/scale-to-zero.md
+/// section 8): sparse traffic inside the idle window never sleeps
+/// (zero false scale-downs), silence past the window sleeps inside the
+/// detection bound, a connection to the asleep Service is held and
+/// wakes it well inside the 60 s hold cap, and the `force-wake-ms`
+/// label wakes it again. Timings are measured and printed; the bounds
+/// asserted are the design's, with CI slack on top.
+///
+/// The Service CIDR is 127.1.0.0/16 so the allocated cluster IP is
+/// bindable by the agent's proxy on loopback (Linux routes all of
+/// 127/8 there; CI is ubuntu-latest). FakeRuntime Pods have no Pod IP,
+/// so the Service has zero endpoints throughout: connections are
+/// refused promptly while awake and held while asleep, and activity
+/// is recorded either way. Byte forwarding to a ready endpoint is
+/// covered by the proxy/agent unit tests (fleetr#142); this test
+/// measures the control plane end to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_to_zero_synthetic_traffic_e2e() {
+    use tokio::io::AsyncReadExt;
+    const IDLE: Duration = Duration::from_secs(5);
+    let c = Cluster::start_with_service_cidr("scale-to-zero", "127.1.0.0/16").await;
+    c.wait_leader().await;
+    let _agent = c.start_agent();
+    let api = c.client(1);
+
+    let mut d = deployment(2);
+    d.spec.scale_to_zero = Some(ScaleToZero {
+        idle_after_seconds: IDLE.as_secs() as i64,
+        wake_replicas: 1,
+    });
+    let svc = Service {
+        metadata: ObjectMeta {
+            name: "web".into(),
+            ..Default::default()
+        },
+        spec: ServiceSpec {
+            selector: [("app".to_string(), "web".to_string())].into(),
+            ports: vec![ServicePort {
+                name: "http".into(),
+                port: 18099,
+                target_port: 8080,
+                protocol: Protocol::Tcp,
+            }],
+        },
+        status: Default::default(),
+    };
+    eventually("deployment+service create", || async {
+        api.create(&d, Some("test")).await.ok()?;
+        api.create(&svc, Some("test")).await.ok()
+    })
+    .await;
+    eventually("2 ready pods", || async { ready_pods(&api, 2).await }).await;
+    let cluster_ip = eventually("cluster IP allocated", || async {
+        api.get::<Service>("web", At::Latest)
+            .await
+            .ok()?
+            .status
+            .cluster_ip
+    })
+    .await;
+    let addr: SocketAddr = format!("{cluster_ip}:18099").parse().unwrap();
+
+    let asleep = |api: &Client| {
+        let api = api.clone();
+        async move {
+            api.get::<Deployment>("web", At::Latest)
+                .await
+                .map(|d| d.status.scaled_to_zero)
+                .unwrap_or(false)
+        }
+    };
+    let connect = |addr: SocketAddr| async move {
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("proxy listener accepts")
+            .expect("proxy listener accepts")
+    };
+
+    // Sparse traffic: a connection every 2 s inside the 5 s window.
+    // Every connection resets the idle clock, so no false scale-down.
+    let mut false_scale_downs = 0;
+    for _ in 0..4 {
+        drop(connect(addr).await);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if asleep(&api).await {
+            false_scale_downs += 1;
+        }
+    }
+    assert_eq!(false_scale_downs, 0, "sparse traffic must never sleep");
+    assert!(
+        ready_pods(&api, 2).await.is_some(),
+        "still at replicas under sparse traffic"
+    );
+
+    // Silence: detection delay from the last connection to asleep.
+    let last_traffic = Instant::now();
+    drop(connect(addr).await);
+    let detection = loop {
+        if asleep(&api).await {
+            break last_traffic.elapsed();
+        }
+        assert!(
+            last_traffic.elapsed() < IDLE + Duration::from_secs(15),
+            "not asleep {:?} after last traffic",
+            last_traffic.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    eprintln!("scale-to-zero E2E: detection delay {detection:?} (idle window {IDLE:?})");
+    assert!(
+        detection >= IDLE - Duration::from_secs(1),
+        "slept before the idle window elapsed: {detection:?}"
+    );
+    // Design bound: idle window + one agent tick + one controller
+    // period; asserted with generous CI slack.
+    assert!(
+        detection <= IDLE + Duration::from_secs(10),
+        "detection delay {detection:?} past the bound"
+    );
+    eventually("pods deleted while asleep", || async {
+        let (pods, _) = api.list::<Pod>(At::Latest).await.ok()?;
+        pods.is_empty().then_some(())
+    })
+    .await;
+
+    // Wake on connect: the connection is held (not refused), and the
+    // Deployment is back to one ready Pod well inside the hold cap.
+    // Wait for the endpoint set to empty and the agent to sync it, so
+    // the connect below meets the asleep state, not stale endpoints.
+    eventually("endpoints empty while asleep", || async {
+        let svc = api.get::<Service>("web", At::Latest).await.ok()?;
+        svc.status.endpoints.is_empty().then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let wake_start = Instant::now();
+    let mut held = None;
+    for _ in 0..3 {
+        let mut conn = connect(addr).await;
+        let mut byte = [0u8; 1];
+        // Held: no EOF while asleep. (Once woken, the proxy forwards
+        // to the new endpoint; FakeRuntime's Pod IP is unroutable
+        // here, so that forward fails and closes -- an EOF after the
+        // wake is the held connection being served, not a refusal.
+        // A refusal while the agent's proxy view still lags the
+        // asleep state is retried; systematic prompt refusal fails.)
+        if tokio::time::timeout(Duration::from_millis(300), conn.read(&mut byte))
+            .await
+            .is_err()
+            || !asleep(&api).await
+        {
+            held = Some(conn);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let held = held.expect("connection to an asleep backend must be held, not refused");
+    eventually("woken to wakeReplicas", || async {
+        (!asleep(&api).await).then_some(())
+    })
+    .await;
+    eventually("1 ready pod after wake", || async {
+        ready_pods(&api, 1).await
+    })
+    .await;
+    let wake_latency = wake_start.elapsed();
+    eprintln!("scale-to-zero E2E: wake-to-ready {wake_latency:?} (hold cap 60s)");
+    assert!(
+        wake_latency < Duration::from_secs(60),
+        "wake-to-ready {wake_latency:?} past the 60s hold cap"
+    );
+    drop(held);
+
+    // It sleeps again after warm-up + idle window, then the
+    // force-wake-ms label (docs/scale-to-zero.md section 6) wakes it
+    // with no connection at all.
+    eventually("asleep again", || async {
+        asleep(&api).await.then_some(())
+    })
+    .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    eventually("force-wake label applied", || async {
+        let mut d = api.get::<Deployment>("web", At::Latest).await.ok()?;
+        d.metadata
+            .labels
+            .insert("force-wake-ms".into(), now_ms.to_string());
+        api.update(&d, Some("force-wake")).await.ok()
+    })
+    .await;
+    eventually("force-woken", || async {
+        (!asleep(&api).await).then_some(())
+    })
+    .await;
+    eventually("1 ready pod after force-wake", || async {
+        ready_pods(&api, 1).await
+    })
+    .await;
 }
