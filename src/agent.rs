@@ -68,7 +68,9 @@
 //! proxy, so a fenced or unaddressed Node stops answering from stale
 //! Service state too. The Ingress controller (fleetr#123,
 //! [`crate::ingress`]) listens on `0.0.0.0:--ingress-port` (default
-//! 8080, `0` disables) and reconciles from the same tick's Ingress and
+//! 8080, `0` disables) -- plus `0.0.0.0:--ingress-tls-port` (default
+//! 8443) for HTTPS termination when `--ingress-tls-cert` names SNI
+//! certificates -- and reconciles from the same tick's Ingress and
 //! Service lists, routing host/path to backend cluster IPs through the
 //! proxy; it clears with the proxy and DNS.
 //!
@@ -90,7 +92,7 @@
 //! delay lease renewal; renewal has `lease_ttl` of slack today.
 
 use crate::dns::ClusterDns;
-use crate::ingress::IngressController;
+use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
 use crate::proxy::ServiceProxy;
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -131,8 +133,15 @@ pub struct AgentConfig {
     /// MTU of the Pod bridge and veth interfaces (`--pod-mtu`).
     pub pod_mtu: u32,
     /// Port the Ingress controller listens on (`--ingress-port`,
-    /// docs/networking.md); 0 disables Ingress on this Node.
+    /// docs/networking.md); 0 disables plain-HTTP Ingress on this Node.
     pub ingress_port: u16,
+    /// Port the Ingress TLS listener binds (`--ingress-tls-port`);
+    /// 0 disables it. It binds only when `ingress_tls_certs` is
+    /// non-empty.
+    pub ingress_tls_port: u16,
+    /// SNI certificates for Ingress TLS termination
+    /// (`--ingress-tls-cert`, repeatable); empty means no HTTPS.
+    pub ingress_tls_certs: Vec<TlsCertSpec>,
     /// Host address to register in `status.address` (`--node-address`,
     /// docs/cross-node-networking.md); `None` derives it from the local
     /// address of the route to the first API server. Verified assigned
@@ -154,6 +163,10 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/16";
 /// Default Ingress listen port (docs/networking.md): every agent serves
 /// Ingress on `0.0.0.0:8080` unless `--ingress-port` says otherwise.
 pub const DEFAULT_INGRESS_PORT: u16 = 8080;
+
+/// Default Ingress TLS listen port (docs/networking.md): bound on
+/// `0.0.0.0:8443` only when at least one `--ingress-tls-cert` is given.
+pub const DEFAULT_INGRESS_TLS_PORT: u16 = 8443;
 
 /// Default Pod interface MTU: no overlay, so no encapsulation overhead to
 /// subtract from the usual Ethernet MTU (docs/networking.md).
@@ -1171,9 +1184,29 @@ pub async fn run_until<R: ContainerRuntime>(
     let mut network = NetworkState::default();
     let mut proxy = ServiceProxy::new();
     let mut dns = ClusterDns::new();
+    // Ingress TLS certificates load once at startup. The CLI validates
+    // them before starting (a typo is a startup error there); a load
+    // failure here -- a file removed since -- logs and serves plain
+    // HTTP only, because Pods must keep running.
+    let ingress_tls = if cfg.ingress_tls_port == 0 || cfg.ingress_tls_certs.is_empty() {
+        None
+    } else {
+        match crate::ingress::load_tls(&cfg.ingress_tls_certs) {
+            Ok(Some(config)) => Some(TlsListener {
+                bind: std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_tls_port)),
+                config,
+            }),
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("fleetr agent: {e}; Ingress TLS disabled on this Node");
+                None
+            }
+        }
+    };
     let mut ingress = IngressController::new(
         (cfg.ingress_port != 0)
             .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_port))),
+        ingress_tls,
     );
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1878,6 +1911,8 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
@@ -1911,7 +1946,7 @@ mod tests {
             &mut ServiceProxy::new(),
             &mut ClusterDns::new(),
             None,
-            &mut IngressController::new(None),
+            &mut IngressController::new(None, None),
             0,
         )
         .await;
@@ -1931,7 +1966,7 @@ mod tests {
             &mut ServiceProxy::new(),
             &mut ClusterDns::new(),
             None,
-            &mut IngressController::new(None),
+            &mut IngressController::new(None, None),
             100_000,
         )
         .await;
@@ -2215,6 +2250,8 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
@@ -2613,6 +2650,8 @@ mod tests {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: DEFAULT_POD_MTU,
             ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
@@ -2634,7 +2673,7 @@ mod tests {
         lease.renewed(0);
         let mut proxy = ServiceProxy::new();
         let mut dns = ClusterDns::new();
-        let mut ingress = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
+        let mut ingress = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
         rt.block_on(sync_once(
             &cfg,
             &clients,

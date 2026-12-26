@@ -8,8 +8,23 @@
 //! same-Node preference (fleetr#133): a backend with no ready endpoint
 //! anywhere answers `503`, an unmatched
 //! host/path `404`, and a backend that refuses or drops the connection
-//! before answering `502`; none of them hangs. HTTP only: no TLS
-//! termination, HTTP/2, or websockets beyond plain proxying in this phase.
+//! before answering `502`; none of them hangs.
+//!
+//! TLS termination (fleetr#135, design in docs/networking.md, "Ingress"):
+//! with one or more `--ingress-tls-cert HOST=CERT_PEM,KEY_PEM` the agent
+//! also listens on `0.0.0.0:--ingress-tls-port` (default 8443, `0`
+//! disables the TLS listener) and terminates HTTPS there, selecting the
+//! certificate by SNI host; the backend stays plain HTTP to the Service.
+//! Certificates are PEM files on the agent host, like the `fleetr pki`
+//! credentials: there is no Secret-like resource kind, and a private key
+//! does not belong in the replicated store. An absent or unknown SNI
+//! fails the handshake cleanly (no default certificate is presented),
+//! and a `Host` header disagreeing with the SNI is `421`. Plain HTTP
+//! keeps serving alongside HTTPS -- no redirect -- so existing clients
+//! and health checks do not break when a certificate appears; the
+//! operator (or a load balancer in front) decides when HTTP closes.
+//! No HTTP/2 (ALPN offers only `http/1.1`) or websockets beyond plain
+//! proxying in this phase.
 //!
 //! [`IngressController::reconcile`] runs on the agent tick with the live
 //! Ingress and Service lists and swaps the routing snapshot in place, so
@@ -28,12 +43,20 @@
 //! the design names.
 
 use fleetr_api::types::{Ingress, IngressRule, Protocol, Service};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::ServerConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 
 /// Largest request head (request line + headers) accepted; a larger head
 /// is answered `431` instead of buffering without bound.
@@ -46,6 +69,225 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the backend may take to produce its first response byte
 /// before the client is answered `502` instead of hanging.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One `--ingress-tls-cert HOST=CERT_PEM,KEY_PEM`: the SNI host (exact,
+/// or `*.example.com` for one label under a domain) and the PEM files
+/// holding its certificate chain and private key on the agent host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsCertSpec {
+    pub host: String,
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// Whether `host` is a usable SNI host pattern: a hostname, optionally
+/// prefixed with `*.` (one wildcard label, as in a wildcard certificate).
+fn valid_tls_host(host: &str) -> bool {
+    fleetr_api::types::is_hostname(host.strip_prefix("*.").unwrap_or(host))
+}
+
+/// Parse one `--ingress-tls-cert` value. The certificate path may not
+/// contain a comma (the separator); the key path is the rest, commas
+/// included.
+pub fn parse_tls_cert_spec(value: &str) -> Result<TlsCertSpec, String> {
+    let (host, paths) = value
+        .split_once('=')
+        .ok_or_else(|| format!("{value:?}: expected HOST=CERT_PEM,KEY_PEM"))?;
+    let (cert_path, key_path) = paths
+        .split_once(',')
+        .ok_or_else(|| format!("{value:?}: expected HOST=CERT_PEM,KEY_PEM"))?;
+    if !valid_tls_host(host) {
+        return Err(format!(
+            "{value:?}: {host:?} is not a hostname or *.hostname"
+        ));
+    }
+    if cert_path.is_empty() || key_path.is_empty() {
+        return Err(format!(
+            "{value:?}: certificate and key paths must not be empty"
+        ));
+    }
+    Ok(TlsCertSpec {
+        host: host.to_ascii_lowercase(),
+        cert_path: PathBuf::from(cert_path),
+        key_path: PathBuf::from(key_path),
+    })
+}
+
+/// Whether SNI host `sni` matches configured pattern `pattern` (exact,
+/// or `*.domain` covering exactly one label). Case-insensitive. Pure.
+pub fn tls_host_matches(pattern: &str, sni: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let sni = sni.to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        None => pattern == sni,
+        Some(domain) => match sni.strip_suffix(domain).and_then(|p| p.strip_suffix('.')) {
+            Some(label) => !label.is_empty() && !label.contains('.'),
+            None => false,
+        },
+    }
+}
+
+/// Whether a certificate SAN covers the configured host pattern: the
+/// SAN is the pattern itself, or a wildcard SAN covering an exact
+/// configured host. Pure.
+fn san_covers(san: &str, host_pattern: &str) -> bool {
+    san.eq_ignore_ascii_case(host_pattern) || tls_host_matches(san, host_pattern)
+}
+
+/// The certificate for `sni` among `certs`: an exact host beats a
+/// wildcard; absent or unknown SNI selects nothing, so the handshake
+/// fails instead of presenting a certificate for the wrong host. Pure.
+fn select_cert<'a, T>(certs: &'a [(String, T)], sni: Option<&str>) -> Option<&'a T> {
+    let sni = sni?;
+    certs
+        .iter()
+        .find(|(host, _)| !host.starts_with("*.") && tls_host_matches(host, sni))
+        .or_else(|| certs.iter().find(|(host, _)| tls_host_matches(host, sni)))
+        .map(|(_, cert)| cert)
+}
+
+/// SNI certificate selection for the TLS listener (see [`select_cert`]).
+struct SniResolver {
+    certs: Vec<(String, Arc<CertifiedKey>)>,
+}
+
+impl fmt::Debug for SniResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SniResolver")
+            .field(
+                "hosts",
+                &self.certs.iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for SniResolver {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        select_cert(&self.certs, hello.server_name()).cloned()
+    }
+}
+
+/// Load every spec's PEM files into one rustls server config (rustls
+/// defaults: TLS 1.2 and 1.3, ALPN `http/1.1` only). `Ok(None)` when no
+/// certificate is configured. Every failure names the host and file, so
+/// a typo is a startup error, not a silently missing HTTPS listener.
+/// The leaf's SANs must cover the configured host: pairing a host with
+/// another host's certificate is exactly the mistake this catches.
+pub fn load_tls(specs: &[TlsCertSpec]) -> Result<Option<Arc<ServerConfig>>, String> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut certs: Vec<(String, Arc<CertifiedKey>)> = Vec::new();
+    for spec in specs {
+        if certs.iter().any(|(host, _)| host == &spec.host) {
+            return Err(format!(
+                "duplicate --ingress-tls-cert for host {}",
+                spec.host
+            ));
+        }
+        let cert_pem = std::fs::read(&spec.cert_path).map_err(|e| {
+            format!(
+                "Ingress TLS {}: cannot read {}: {e}",
+                spec.host,
+                spec.cert_path.display()
+            )
+        })?;
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                format!(
+                    "Ingress TLS {}: {} is not a PEM certificate chain: {e}",
+                    spec.host,
+                    spec.cert_path.display()
+                )
+            })?;
+        let Some(leaf) = chain.first() else {
+            return Err(format!(
+                "Ingress TLS {}: {} holds no certificate",
+                spec.host,
+                spec.cert_path.display()
+            ));
+        };
+        let (_, parsed) = x509_parser::parse_x509_certificate(leaf).map_err(|e| {
+            format!(
+                "Ingress TLS {}: {} leaf does not parse: {e}",
+                spec.host,
+                spec.cert_path.display()
+            )
+        })?;
+        let sans: Vec<String> = parsed
+            .subject_alternative_name()
+            .ok()
+            .flatten()
+            .map(|san| {
+                san.value
+                    .general_names
+                    .iter()
+                    .filter_map(|name| match name {
+                        x509_parser::extensions::GeneralName::DNSName(dns) => Some(dns.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !sans.iter().any(|san| san_covers(san, &spec.host)) {
+            return Err(format!(
+                "Ingress TLS {}: certificate in {} does not cover that host \
+                 (DNS SANs: {})",
+                spec.host,
+                spec.cert_path.display(),
+                if sans.is_empty() {
+                    "none".to_string()
+                } else {
+                    sans.join(", ")
+                }
+            ));
+        }
+        let key_pem = std::fs::read(&spec.key_path).map_err(|e| {
+            format!(
+                "Ingress TLS {}: cannot read {}: {e}",
+                spec.host,
+                spec.key_path.display()
+            )
+        })?;
+        let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+            format!(
+                "Ingress TLS {}: {} is not a PEM private key: {e}",
+                spec.host,
+                spec.key_path.display()
+            )
+        })?;
+        let signing = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| format!("Ingress TLS {}: unusable private key: {e}", spec.host))?;
+        let certified = CertifiedKey::new(chain, signing);
+        certified.keys_match().map_err(|e| {
+            format!(
+                "Ingress TLS {}: key does not match certificate: {e}",
+                spec.host
+            )
+        })?;
+        certs.push((spec.host.clone(), Arc::new(certified)));
+    }
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Ingress TLS: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SniResolver { certs }));
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Some(Arc::new(config)))
+}
+
+/// The TLS listener the controller binds alongside the HTTP one.
+pub struct TlsListener {
+    pub bind: SocketAddr,
+    pub config: Arc<ServerConfig>,
+}
 
 /// The live routing state one connection reads, swapped whole by each
 /// reconcile so a request never sees half an update.
@@ -58,79 +300,127 @@ struct Snapshot {
 /// The agent's Ingress listener. Owned by the agent loop; reconciled
 /// every tick, cleared on lease fencing, network loss, and shutdown.
 pub struct IngressController {
-    /// Address to bind, or `None` when disabled (`--ingress-port 0`).
+    /// HTTP address to bind, or `None` when disabled (`--ingress-port 0`).
     bind: Option<SocketAddr>,
+    /// TLS listener, or `None` when no certificate is configured (or
+    /// `--ingress-tls-port 0`).
+    tls: Option<TlsListener>,
     state: Arc<RwLock<Snapshot>>,
     task: Option<JoinHandle<()>>,
+    tls_task: Option<JoinHandle<()>>,
     bound: Option<SocketAddr>,
-    /// Last bind failure, logged on change only (the tick retries).
+    tls_bound: Option<SocketAddr>,
+    /// Last bind failures, logged on change only (the tick retries).
     bind_error: Option<String>,
+    tls_bind_error: Option<String>,
 }
 
 impl IngressController {
-    /// A controller binding `bind` (`None` disables Ingress entirely).
-    pub fn new(bind: Option<SocketAddr>) -> Self {
+    /// A controller binding the HTTP `bind` and the TLS listener, each
+    /// independently optional.
+    pub fn new(bind: Option<SocketAddr>, tls: Option<TlsListener>) -> Self {
         IngressController {
             bind,
+            tls,
             state: Arc::new(RwLock::new(Snapshot::default())),
             task: None,
+            tls_task: None,
             bound: None,
+            tls_bound: None,
             bind_error: None,
+            tls_bind_error: None,
         }
     }
 
-    /// The address the listener is bound to, once bound.
+    /// The address the HTTP listener is bound to, once bound.
     pub fn bound_addr(&self) -> Option<SocketAddr> {
         self.bound
     }
 
-    /// Close the listener and forget the routing snapshot (lease fenced,
-    /// network lost, shutdown). Established connections are separate
-    /// tasks and finish on their own; new connections are refused by the
-    /// kernel. The next reconcile rebinds.
+    /// The address the TLS listener is bound to, once bound.
+    pub fn tls_bound_addr(&self) -> Option<SocketAddr> {
+        self.tls_bound
+    }
+
+    /// Close the listeners and forget the routing snapshot (lease
+    /// fenced, network lost, shutdown). Established connections are
+    /// separate tasks and finish on their own; new connections are
+    /// refused by the kernel. The next reconcile rebinds.
     pub fn clear(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        if let Some(task) = self.tls_task.take() {
+            task.abort();
+        }
         self.bound = None;
+        self.tls_bound = None;
         *self.state.write().unwrap() = Snapshot::default();
     }
 
     /// One reconcile pass over the live Ingress and Service lists: swap
-    /// the snapshot, and bind the listener if it is not bound yet. Never
-    /// fails the agent tick: a bind failure is logged on change and
-    /// retried next tick, because Pods must keep running while the
+    /// the snapshot, and bind each listener if it is not bound yet.
+    /// Never fails the agent tick: a bind failure is logged on change
+    /// and retried next tick, because Pods must keep running while an
     /// Ingress port is taken.
     pub async fn reconcile(&mut self, ingresses: &[Ingress], services: &[Service]) {
         *self.state.write().unwrap() = Snapshot {
             ingresses: ingresses.to_vec(),
             services: services.to_vec(),
         };
-        let Some(bind) = self.bind else {
-            return;
-        };
-        if self.task.is_some() {
-            return;
+        if self.task.is_none() {
+            if let Some(bind) = self.bind {
+                if let Some(listener) = try_bind(bind, "Ingress", &mut self.bind_error).await {
+                    self.bound = listener.local_addr().ok();
+                    let state = self.state.clone();
+                    self.task = Some(tokio::spawn(accept_loop(listener, state, None)));
+                }
+            }
         }
-        match TcpListener::bind(bind).await {
-            Ok(listener) => {
-                self.bound = listener.local_addr().ok();
-                if self.bind_error.take().is_some() {
-                    eprintln!("fleetr agent: Ingress listener bound on {bind}");
-                }
-                let state = self.state.clone();
-                self.task = Some(tokio::spawn(accept_loop(listener, state)));
-            }
-            Err(e) => {
-                let message = e.to_string();
-                if self.bind_error.as_deref() != Some(&message) {
-                    eprintln!(
-                        "fleetr agent: Ingress cannot bind {bind}: {message}; \
-                         retrying on the next tick"
-                    );
-                    self.bind_error = Some(message);
+        if self.tls_task.is_none() {
+            if let Some(tls) = &self.tls {
+                let bind = tls.bind;
+                let config = tls.config.clone();
+                if let Some(listener) =
+                    try_bind(bind, "Ingress TLS", &mut self.tls_bind_error).await
+                {
+                    self.tls_bound = listener.local_addr().ok();
+                    let state = self.state.clone();
+                    self.tls_task = Some(tokio::spawn(accept_loop(
+                        listener,
+                        state,
+                        Some(TlsAcceptor::from(config)),
+                    )));
                 }
             }
+        }
+    }
+}
+
+/// Bind `bind`, logging a failure (or a recovery after one) on change
+/// only; `None` means retry next tick.
+async fn try_bind(
+    bind: SocketAddr,
+    label: &str,
+    bind_error: &mut Option<String>,
+) -> Option<TcpListener> {
+    match TcpListener::bind(bind).await {
+        Ok(listener) => {
+            if bind_error.take().is_some() {
+                eprintln!("fleetr agent: {label} listener bound on {bind}");
+            }
+            Some(listener)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            if bind_error.as_deref() != Some(&message) {
+                eprintln!(
+                    "fleetr agent: {label} cannot bind {bind}: {message}; \
+                     retrying on the next tick"
+                );
+                *bind_error = Some(message);
+            }
+            None
         }
     }
 }
@@ -212,12 +502,34 @@ pub fn backend(services: &[Service], rule: &IngressRule) -> Result<SocketAddr, S
 /// Accept connections forever, handling each in its own task so a slow
 /// backend never blocks the next accept and established connections
 /// survive rule updates and listener clears.
-async fn accept_loop(listener: TcpListener, state: Arc<RwLock<Snapshot>>) {
+async fn accept_loop(
+    listener: TcpListener,
+    state: Arc<RwLock<Snapshot>>,
+    tls: Option<TlsAcceptor>,
+) {
     loop {
         match listener.accept().await {
             Ok((client, _peer)) => {
                 let state = state.clone();
-                tokio::spawn(async move { handle(client, &state).await });
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    match tls {
+                        None => handle(client, &state, None).await,
+                        Some(acceptor) => {
+                            // A failed handshake (absent/unknown SNI, a
+                            // client that is not speaking TLS) closes
+                            // cleanly and is not logged per connection:
+                            // port scans would otherwise flood the log.
+                            if let Ok(Ok(stream)) =
+                                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(client))
+                                    .await
+                            {
+                                let sni = stream.get_ref().1.server_name().map(str::to_string);
+                                handle(stream, &state, sni.as_deref()).await;
+                            }
+                        }
+                    }
+                });
             }
             Err(e) => {
                 // Transient (e.g. EMFILE under a connection burst): keep
@@ -404,7 +716,10 @@ fn strip_port(host: &str) -> String {
     }
 }
 
-/// Answer a plain-text error; the caller closes the connection.
+/// Answer a plain-text error and shut the write side down; the caller
+/// then drops the connection. The shutdown matters on the TLS
+/// listener: dropping the stream without it closes TCP with no
+/// `close_notify`, which clients report as a truncated response.
 async fn respond_error(
     client: &mut (impl AsyncWriteExt + Unpin),
     status: u16,
@@ -418,14 +733,21 @@ async fn respond_error(
         body.len()
     );
     let _ = client.write_all(response.as_bytes()).await;
+    let _ = client.shutdown().await;
 }
 
-/// Handle one connection: read the head, route it, and proxy to the
-/// backend cluster IP. The request head is forwarded with
-/// `Connection: close` (hop-by-hop headers dropped) and the rest of the
-/// connection is a byte copy both ways, so bodies -- Content-Length or
-/// chunked -- and `Expect: 100-continue` pass through untouched.
-async fn handle(mut client: TcpStream, state: &RwLock<Snapshot>) {
+/// Handle one connection (plain HTTP, or HTTPS after TLS termination;
+/// `sni` is the handshake's server name on the TLS listener): read the
+/// head, route it, and proxy to the backend cluster IP. The request
+/// head is forwarded with `Connection: close` (hop-by-hop headers
+/// dropped) and the rest of the connection is a byte copy both ways,
+/// so bodies -- Content-Length or chunked -- and
+/// `Expect: 100-continue` pass through untouched. The backend always
+/// sees plain HTTP.
+async fn handle<S>(mut client: S, state: &RwLock<Snapshot>, sni: Option<&str>)
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+{
     // Read until the blank line ending the head, keeping any body bytes
     // that arrived with it for forwarding.
     let mut buf = Vec::new();
@@ -457,13 +779,34 @@ async fn handle(mut client: TcpStream, state: &RwLock<Snapshot>) {
             Ok(Err(_)) | Err(_) => return,
         }
     };
-    let request = match parse_head(&buf[..head_end]) {
+    let mut request = match parse_head(&buf[..head_end]) {
         Ok(r) => r,
         Err(status) => {
             respond_error(&mut client, status, "Bad Request", "malformed request head").await;
             return;
         }
     };
+    if let Some(sni) = sni {
+        // The certificate was selected for the SNI host; a Host header
+        // naming another host is a misdirected request (RFC 9110
+        // 421), never routed under a certificate it did not ask for.
+        // No Host at all (HTTP/1.0) routes by the SNI host.
+        if request.host.is_empty() {
+            request.host = sni.to_string();
+        } else if !request.host.eq_ignore_ascii_case(sni) {
+            respond_error(
+                &mut client,
+                421,
+                "Misdirected Request",
+                &format!(
+                    "Host {:?} does not match the TLS server name {sni:?}",
+                    request.host
+                ),
+            )
+            .await;
+            return;
+        }
+    }
     let snapshot = state.read().unwrap().clone();
     let Some((ingress, rule)) = route(&snapshot.ingresses, &request.host, &request.path) else {
         respond_error(
@@ -552,7 +895,7 @@ async fn handle(mut client: TcpStream, state: &RwLock<Snapshot>) {
     // backend that accepts (through the proxy) and then drops without
     // answering -- a Pod that died before its endpoint was removed --
     // is a visible 502, not an empty reply.
-    let (mut client_read, mut client_write) = client.into_split();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
     let upload = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
@@ -906,7 +1249,7 @@ mod tests {
                 rule("shop.example.com", "/api", "api", api_addr.port()),
             ],
         )];
-        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
         controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().expect("listener bound");
 
@@ -993,7 +1336,7 @@ mod tests {
                 rule("", "/", "web", web_addr.port()),
             ],
         )];
-        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
         controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().unwrap();
         for raw in [
@@ -1040,7 +1383,7 @@ mod tests {
             "shop",
             vec![rule("shop.example.com", "/", "web", dead_port)],
         )];
-        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
         controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().unwrap();
         let out = request(
@@ -1050,5 +1393,268 @@ mod tests {
         .await;
         assert!(out.contains("502 Bad Gateway"), "{out}");
         controller.clear();
+    }
+
+    #[test]
+    fn tls_spec_parse_and_host_matching() {
+        let spec =
+            parse_tls_cert_spec("Shop.Example.com=/etc/fleetr/shop.crt,/etc/fleetr/shop.key")
+                .unwrap();
+        assert_eq!(spec.host, "shop.example.com");
+        assert_eq!(spec.cert_path, PathBuf::from("/etc/fleetr/shop.crt"));
+        assert_eq!(spec.key_path, PathBuf::from("/etc/fleetr/shop.key"));
+        assert!(parse_tls_cert_spec("*.example.com=c.pem,k.pem").is_ok());
+        for bad in [
+            "shop.example.com",
+            "shop.example.com=only-cert.pem",
+            "=c.pem,k.pem",
+            "not a host=c.pem,k.pem",
+            "*.=c.pem,k.pem",
+            "shop.example.com=,k.pem",
+            "shop.example.com=c.pem,",
+        ] {
+            assert!(parse_tls_cert_spec(bad).is_err(), "{bad}");
+        }
+        assert!(tls_host_matches("shop.example.com", "SHOP.example.com"));
+        assert!(!tls_host_matches("shop.example.com", "other.example.com"));
+        assert!(tls_host_matches("*.example.com", "shop.example.com"));
+        // One label only, and the bare domain is not covered.
+        assert!(!tls_host_matches("*.example.com", "a.b.example.com"));
+        assert!(!tls_host_matches("*.example.com", "example.com"));
+        assert!(san_covers("*.example.com", "shop.example.com"));
+        assert!(san_covers("*.example.com", "*.example.com"));
+        assert!(!san_covers("shop.example.com", "*.example.com"));
+        // Exact beats wildcard; absent/unknown SNI selects nothing.
+        let certs = vec![
+            ("*.example.com".to_string(), "wild"),
+            ("shop.example.com".to_string(), "exact"),
+        ];
+        assert_eq!(
+            select_cert(&certs, Some("shop.example.com")),
+            Some(&"exact")
+        );
+        assert_eq!(select_cert(&certs, Some("api.example.com")), Some(&"wild"));
+        assert_eq!(select_cert(&certs, Some("example.com")), None);
+        assert_eq!(select_cert(&certs, None), None);
+    }
+
+    /// A spec whose PEM files hold a fresh leaf for `host` from `ca`,
+    /// written under a per-test temp directory.
+    fn tls_spec(dir_name: &str, ca: &fleetr_pki::Ca, host: &str) -> TlsCertSpec {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-ingress-tls-{}-{dir_name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaf = ca
+            .issue_with(
+                host,
+                fleetr_pki::Usage::Server,
+                std::time::SystemTime::now(),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        let pem = leaf.to_pem();
+        let split = pem.find("-----BEGIN PRIVATE KEY-----").unwrap();
+        let cert_path = dir.join(format!("{host}.crt"));
+        let key_path = dir.join(format!("{host}.key"));
+        std::fs::write(&cert_path, &pem[..split]).unwrap();
+        std::fs::write(&key_path, &pem[split..]).unwrap();
+        TlsCertSpec {
+            host: host.into(),
+            cert_path,
+            key_path,
+        }
+    }
+
+    fn test_ca() -> fleetr_pki::Ca {
+        fleetr_pki::Ca::generate(
+            "ingress-test-ca",
+            std::time::SystemTime::now(),
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn load_tls_rejects_bad_specs_by_name() {
+        assert!(load_tls(&[]).unwrap().is_none());
+        let ca = test_ca();
+        let good = tls_spec("load", &ca, "shop.example.com");
+        assert!(load_tls(std::slice::from_ref(&good)).unwrap().is_some());
+        // Duplicate host.
+        let err = load_tls(&[good.clone(), good.clone()]).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        // Missing file names the host and path.
+        let mut missing = good.clone();
+        missing.cert_path = PathBuf::from("/nonexistent/shop.crt");
+        let err = load_tls(&[missing]).unwrap_err();
+        assert!(
+            err.contains("shop.example.com") && err.contains("shop.crt"),
+            "{err}"
+        );
+        // Garbage PEM.
+        let dir = good.cert_path.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("garbage.crt"), "not a pem\n").unwrap();
+        let mut garbage = good.clone();
+        garbage.cert_path = dir.join("garbage.crt");
+        assert!(load_tls(&[garbage]).is_err());
+        // A certificate for another host paired with this host.
+        let other = tls_spec("load", &ca, "other.example.com");
+        let mut mismatched = good.clone();
+        mismatched.cert_path = other.cert_path.clone();
+        mismatched.key_path = other.key_path.clone();
+        let err = load_tls(&[mismatched]).unwrap_err();
+        assert!(err.contains("does not cover"), "{err}");
+        // Right certificate, wrong key.
+        let mut wrong_key = good.clone();
+        wrong_key.key_path = other.key_path;
+        let err = load_tls(&[wrong_key]).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        // A wildcard host needs a wildcard (or exact-pattern) SAN; a
+        // single-host certificate does not cover it.
+        let mut wild = good;
+        wild.host = "*.example.com".into();
+        assert!(load_tls(&[wild]).is_err());
+    }
+
+    fn tls_client(ca: &fleetr_pki::Ca) -> tokio_rustls::TlsConnector {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert().clone()).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+    }
+
+    async fn https_request(
+        addr: SocketAddr,
+        connector: &tokio_rustls::TlsConnector,
+        server_name: rustls_pki_types::ServerName<'static>,
+        raw: &str,
+    ) -> Result<String, String> {
+        let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| "handshake timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+        stream
+            .write_all(raw.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut out))
+            .await
+            .map_err(|_| "response timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn https_terminates_by_sni_and_http_keeps_serving() {
+        let web_addr = backend_server("web").await;
+        let services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            web_addr.port(),
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", web_addr.port())],
+        )];
+        let ca = test_ca();
+        let spec = tls_spec("e2e", &ca, "shop.example.com");
+        let config = load_tls(&[spec]).unwrap().expect("TLS configured");
+        let mut controller = IngressController::new(
+            Some("127.0.0.1:0".parse().unwrap()),
+            Some(TlsListener {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                config,
+            }),
+        );
+        controller.reconcile(&ingresses, &services).await;
+        let http_addr = controller.bound_addr().unwrap();
+        let tls_addr = controller.tls_bound_addr().expect("TLS listener bound");
+        let connector = tls_client(&ca);
+        let shop: rustls_pki_types::ServerName<'static> = "shop.example.com".try_into().unwrap();
+
+        // HTTPS with matching SNI and Host reaches the plain-HTTP backend.
+        let out = https_request(
+            tls_addr,
+            &connector,
+            shop.clone(),
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+        // No Host header: routes by the SNI host.
+        let out = https_request(tls_addr, &connector, shop.clone(), "GET / HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+        // Host disagreeing with SNI: 421, backend never reached.
+        let out = https_request(
+            tls_addr,
+            &connector,
+            shop,
+            "GET / HTTP/1.1\r\nHost: other.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("421 Misdirected Request"), "{out}");
+        assert!(!out.contains("web /"), "backend reached: {out}");
+        // Wrong SNI: the handshake fails cleanly, no certificate for
+        // another host is presented.
+        let other: rustls_pki_types::ServerName<'static> = "other.example.com".try_into().unwrap();
+        assert!(
+            https_request(tls_addr, &connector, other, "GET / HTTP/1.1\r\n\r\n")
+                .await
+                .is_err(),
+            "unknown SNI must fail the handshake"
+        );
+        // Absent SNI (an IP server name sends none): also fails.
+        let ip: rustls_pki_types::ServerName<'static> =
+            std::net::IpAddr::from([127, 0, 0, 1]).into();
+        assert!(
+            https_request(tls_addr, &connector, ip, "GET / HTTP/1.1\r\n\r\n")
+                .await
+                .is_err(),
+            "absent SNI must fail the handshake"
+        );
+        // Plain HTTP keeps serving alongside HTTPS (no redirect), and
+        // plain HTTP spoken to the TLS port gets no HTTP answer.
+        let out = request(
+            http_addr,
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+        let mut raw = TcpStream::connect(tls_addr).await.unwrap();
+        raw.write_all(b"GET / HTTP/1.1\r\nHost: shop.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        // The only answer is a TLS alert, then the connection closes:
+        // no HTTP response is ever spoken on the TLS port.
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), raw.read_to_end(&mut buf))
+            .await
+            .expect("TLS port must close, not hang")
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&buf).contains("HTTP"),
+            "plain HTTP on the TLS port got an HTTP answer: {buf:?}"
+        );
+        // Clearing closes the TLS listener too (lease fenced).
+        controller.clear();
+        assert_eq!(controller.tls_bound_addr(), None);
+        assert!(TcpStream::connect(tls_addr).await.is_err());
     }
 }

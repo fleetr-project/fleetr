@@ -127,6 +127,8 @@ impl Cluster {
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: agent::DEFAULT_POD_MTU,
             ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
             node_address: None,
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
             service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),

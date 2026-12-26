@@ -305,9 +305,18 @@ struct AgentArgs {
     #[arg(long, default_value_t = agent::DEFAULT_POD_MTU)]
     pod_mtu: u32,
     /// Port the Ingress controller listens on (docs/networking.md);
-    /// 0 disables Ingress on this Node.
+    /// 0 disables plain-HTTP Ingress on this Node.
     #[arg(long, default_value_t = agent::DEFAULT_INGRESS_PORT)]
     ingress_port: u16,
+    /// Port the Ingress TLS listener binds (docs/networking.md);
+    /// 0 disables it. Bound only with at least one --ingress-tls-cert.
+    #[arg(long, default_value_t = agent::DEFAULT_INGRESS_TLS_PORT)]
+    ingress_tls_port: u16,
+    /// SNI certificate for Ingress TLS termination, as
+    /// HOST=CERT_PEM,KEY_PEM (HOST may be *.example.com). Repeatable;
+    /// the PEM files live on this host, like the pki credentials.
+    #[arg(long = "ingress-tls-cert", value_parser = fleetr::ingress::parse_tls_cert_spec)]
+    ingress_tls_certs: Vec<fleetr::ingress::TlsCertSpec>,
     /// Host address registered in the Node's status as the next hop for
     /// its Pod slice (docs/cross-node-networking.md). Default: the local
     /// address of the route to the first --server. Must be assigned to a
@@ -430,6 +439,16 @@ async fn main() {
             if a.pod_mtu == 0 {
                 fail("--pod-mtu must not be 0");
             }
+            if !a.ingress_tls_certs.is_empty() && a.ingress_tls_port == 0 {
+                fail("--ingress-tls-cert given but --ingress-tls-port is 0 (disabled)");
+            }
+            // Validate the Ingress TLS certificates now, so a bad path
+            // or a certificate for the wrong host is a startup error,
+            // not a silently missing HTTPS listener. The agent loads
+            // them again when it builds the controller.
+            if let Err(e) = fleetr::ingress::load_tls(&a.ingress_tls_certs) {
+                fail(e);
+            }
             if let Some(msg) = oci_unsupported_error(a.runtime, std::env::consts::OS) {
                 fail(msg);
             }
@@ -450,6 +469,8 @@ async fn main() {
                 log_addr: a.log_addr,
                 pod_mtu: a.pod_mtu,
                 ingress_port: a.ingress_port,
+                ingress_tls_port: a.ingress_tls_port,
+                ingress_tls_certs: a.ingress_tls_certs,
                 node_address: a.node_address,
                 pod_cidr: a.pod_cidr,
                 service_cidr: a.service_cidr,
@@ -748,6 +769,28 @@ mod tests {
         };
         assert_eq!(a.pod_mtu, agent::DEFAULT_POD_MTU);
         assert_eq!(a.ingress_port, agent::DEFAULT_INGRESS_PORT);
+        assert_eq!(a.ingress_tls_port, agent::DEFAULT_INGRESS_TLS_PORT);
+        assert!(a.ingress_tls_certs.is_empty());
+        let cli = Cli::try_parse_from(base.iter().copied().chain([
+            "--ingress-tls-cert",
+            "shop.example.com=shop.crt,shop.key",
+            "--ingress-tls-cert",
+            "*.example.com=wild.crt,wild.key",
+        ]))
+        .unwrap_or_else(|e| panic!("agent --ingress-tls-cert did not parse: {e}"));
+        let Command::Agent(a) = cli.command else {
+            panic!("not agent")
+        };
+        assert_eq!(a.ingress_tls_certs.len(), 2);
+        assert_eq!(a.ingress_tls_certs[0].host, "shop.example.com");
+        assert_eq!(a.ingress_tls_certs[1].host, "*.example.com");
+        // A malformed spec is a parse error, not a runtime surprise.
+        assert!(Cli::try_parse_from(
+            base.iter()
+                .copied()
+                .chain(["--ingress-tls-cert", "shop.example.com"])
+        )
+        .is_err());
         let cli = Cli::try_parse_from(base.iter().copied().chain(["--ingress-port", "0"]))
             .unwrap_or_else(|e| panic!("agent --ingress-port did not parse: {e}"));
         let Command::Agent(a) = cli.command else {

@@ -23,8 +23,13 @@
 #
 # Both Deployments run the same published nginx image (pulled through the
 # agent's image cache, as in examples/real-image.k); point the api
-# Deployment at a real API image and /api/ serves it. There is no TLS
-# termination yet: the listener is plain HTTP.
+# Deployment at a real API image and /api/ serves it. For HTTPS, start
+# the agent with a certificate for the host (PEM files on the agent
+# host, fleetr#135) and curl the TLS port instead; plain HTTP keeps
+# serving alongside:
+#
+#   fleetr agent ... --ingress-tls-cert shop.example.com=shop.crt,shop.key
+#   curl --resolve shop.example.com:8443:127.0.0.1 https://shop.example.com:8443/
 
 _web_labels = {app = "web"}
 _api_labels = {app = "api"}

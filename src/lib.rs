@@ -5,7 +5,7 @@
 //! - [`controller`]: the leader-only controller and scheduler loop.
 //! - [`dev`]: `fleetr dev`, three nodes in one process.
 //! - [`dns`]: the agent-local cluster DNS server for Service names.
-//! - [`ingress`]: the agent's HTTP Ingress controller.
+//! - [`ingress`]: the agent's HTTP/HTTPS Ingress controller (TLS termination by SNI).
 //! - [`proxy`]: the agent's userspace Service proxy.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
