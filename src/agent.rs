@@ -2781,7 +2781,19 @@ mod tests {
         // A Service with an allocated cluster IP and this Pod as its
         // ready local endpoint, as the controller would have written it:
         // the same pass must reconcile the proxy (sync the cluster IP
-        // onto the runtime), not just report Pod status.
+        // onto the runtime), not just report Pod status. The endpoint
+        // is a closed loopback port, not the Pod IP: nothing listens
+        // there in this test either way, but a Pod IP's refusal depends
+        // on the host's routing (instant EPERM/no-route locally, a
+        // blackholed SYN on CI runners), and a blackhole makes the
+        // proxy burn its whole 5 s connect bound before the Ingress
+        // can answer 502 -- the fleetr#172 flake. Loopback refusal is
+        // immediate and deterministic.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let svc = Service {
             metadata: ObjectMeta {
                 name: "web".into(),
@@ -2792,7 +2804,7 @@ mod tests {
                 ports: vec![fleetr_api::types::ServicePort {
                     name: "http".into(),
                     port: 18080,
-                    target_port: 8080,
+                    target_port: closed_port,
                     protocol: fleetr_api::types::Protocol::Tcp,
                 }],
             },
@@ -2802,7 +2814,7 @@ mod tests {
         svc.status.cluster_ip = Some("127.0.0.1".into());
         svc.status.endpoints = vec![fleetr_api::types::Endpoint {
             pod: "a".into(),
-            ip: "10.244.0.2".into(),
+            ip: "127.0.0.1".into(),
             node: Some("agent-a".into()),
         }];
         api.update_status(svc, Audit::new("admin", None)).unwrap();
@@ -2939,8 +2951,13 @@ mod tests {
                     .await
                     .unwrap();
                 let mut out = String::new();
+                // The bound must exceed the documented worst case on
+                // this path, not race it: Ingress backend connect
+                // (5 s) plus the proxy's endpoint connect (5 s) before
+                // the 502 is written. A 5 s bound here equalled the
+                // proxy's own bound and flaked (fleetr#172).
                 tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(15),
                     stream.read_to_string(&mut out),
                 )
                 .await
