@@ -979,6 +979,7 @@ dependencies = [
  "fleetr-store",
  "libc",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",

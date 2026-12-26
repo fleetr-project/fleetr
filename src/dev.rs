@@ -366,6 +366,8 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 log_addr: "127.0.0.1:0".parse().unwrap(),
                 pod_mtu: agent::DEFAULT_POD_MTU,
                 ingress_port: cfg.ingress_port,
+                ingress_tls_port: agent::DEFAULT_INGRESS_TLS_PORT,
+                ingress_tls_certs: Vec::new(),
                 node_address: None,
                 pod_cidr: agent::DEFAULT_POD_CIDR.into(),
                 service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),

@@ -412,11 +412,32 @@ behaviour below is what the code does.
 
 ## Ingress
 
-- HTTP only, **no TLS termination** in this phase (fleetr#123);
-  certificates revisit with fleetr-pki. HTTP/2 and websockets are
-  out beyond whatever plain proxying gives for free.
+- **TLS termination** (fleetr#135): with one or more
+  `--ingress-tls-cert HOST=CERT_PEM,KEY_PEM` on the agent (HOST exact
+  or `*.example.com`, one wildcard label), the agent also listens on
+  `0.0.0.0:8443` (`--ingress-tls-port`, `0` disables the TLS
+  listener) and terminates HTTPS there, selecting the certificate by
+  SNI host (exact beats wildcard); the backend stays plain HTTP to
+  the Service. Certificates are PEM files on the agent host, like
+  the `fleetr pki` credentials — there is no Secret-like resource
+  kind, and a private key does not belong in the replicated store;
+  a new resource kind was rejected for that reason. Loading is
+  validated at agent startup (unreadable/garbage PEM, a key that
+  does not match, or a leaf whose DNS SANs do not cover the
+  configured host are startup errors naming the host and file).
+  An absent or unknown SNI fails the handshake cleanly — no default
+  certificate is presented — and a `Host` header disagreeing with
+  the SNI is `421` (no `Host` routes by the SNI host). TLS versions
+  and ciphers are the rustls defaults (TLS 1.2/1.3); ALPN offers
+  only `http/1.1`. Plain HTTP keeps serving alongside HTTPS, with
+  **no redirect**, so existing clients and health checks do not
+  break when a certificate appears; closing HTTP is the operator's
+  (or a fronting load balancer's) call. Certificate rotation/reload
+  without dropping the listener is fleetr#136; ACME issuance, mTLS
+  to backends, and client-cert auth are out of scope. HTTP/2 and
+  websockets are out beyond whatever plain proxying gives for free.
 - The Ingress controller runs **in every agent**, listening on
-  `0.0.0.0:8080` (`--ingress-port`, `0` disables), routing by
+  `0.0.0.0:8080` (`--ingress-port`, `0` disables plain HTTP), routing by
   host/path prefix to the backend Service's cluster IP — i.e.
   through the local proxy, so its cluster-wide endpoint selection
   applies and a backend with no ready endpoint anywhere returns
