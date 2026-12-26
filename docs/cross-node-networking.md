@@ -35,15 +35,28 @@ are forwarded onto `fleetr0`, and vice versa. There is no
 encapsulation: a Pod-to-Pod packet on the wire is an ordinary IP
 packet with Pod source and destination addresses.
 
-Assumption, stated plainly: **Nodes are mutually IP-reachable and no
-NAT or stateful firewall sits between them.** The route's gateway is
-the remote host address; it does not need to be on-link — the kernel
-resolves it through the existing route to that address (a default
-route via a LAN router is enough) — but every intermediate router
-must forward packets whose source and destination are Pod addresses,
-in both directions. A deployment where Nodes sit behind separate
-NATs does not satisfy this and is out of scope until the WireGuard
-revisit trigger below fires.
+Assumption, stated plainly: **every Node's host address is on-link
+from every other Node** — all Nodes share one LAN subnet (or a
+segment where each host address is directly connected), and no NAT
+or stateful firewall sits between them. This is a kernel
+requirement, not a preference: a plain `RTM_NEWROUTE` whose gateway
+is off-link is rejected (`Nexthop has invalid gateway`); the kernel
+does not resolve the gateway recursively through a default route.
+The `RTNH_F_ONLINK` escape only works if something on the segment
+answers ARP for the remote host address (proxy ARP), which this
+design does not assume. So Nodes routed to each other through
+intermediate routers on different subnets, and Nodes behind
+separate NATs, are out of scope until the WireGuard revisit
+trigger below fires. The agent enforces the assumption instead of
+failing obscurely in netlink: before installing a route it checks
+the peer host address against its directly connected routes
+(interface subnets from the same netlink dump that reads the route
+table); an off-link peer address installs no route and logs the
+peer, the address, and that on-link host addresses are required,
+every tick until it is fixed. Its Pods are unreachable cross-Node
+meanwhile — visible in the log, not a silent black hole. The CI
+topology below (two namespaces on one LAN bridge) exercises exactly
+this on-link case and no other.
 
 Rejected alternatives:
 
@@ -81,11 +94,17 @@ Rejected alternatives:
 The control plane is the source of truth; there is no gossip and no
 route advertisement between agents.
 
-- `NodeStatus` gains `address: Option<Ipv4Addr>`, the Node's host
+- `NodeStatus` gains `address: Option<String>`, the Node's host
   address, written by its own agent (fleetr-api companion in
-  fleetr-runtime#38, the same pattern as `log_address` and
-  `pod_cidr`). The agent takes it from a `--node-address` flag when
-  set; otherwise it registers the local address of its connection to
+  fleetr-runtime#38). The type follows the existing `log_address` /
+  `pod_cidr` pattern in fleetr-api `types.rs` exactly:
+  `Option<String>` with `#[serde(default)]`, serialized as `null`
+  when absent so the KCL schema probe sees the field as omittable,
+  and validated as an IPv4 address on write like `log_address` is
+  validated as a socket address. It is deliberately not
+  `Option<Ipv4Addr>`; the companion must not rediscover the
+  schema-probe trap. The agent takes it from a `--node-address`
+  flag when set; otherwise it registers the local address of its connection to
   the first API server (the address the server already sees it
   from). An unspecified or loopback address is never registered,
   exactly as `registered_log_address` already refuses to register
@@ -105,7 +124,9 @@ route advertisement between agents.
   unreachable cross-Node until it registers, which is visible, not
   silent. The computation is a pure function of the Node list and
   the agent's own name (sans-IO, unit-tested without privileges);
-  only applying the diff touches netlink.
+  the on-link check above is a second pure filter over that set
+  plus the host's connected subnets, so it is unit-tested the same
+  way. Only applying the diff touches netlink.
 - Applying the diff is reconcile, not event handling: dump the main
   table, compare against the desired set, add what is missing
   (replace semantics, so an address change for a slice is one atomic
@@ -181,11 +202,19 @@ internet) through masquerade on their own Node:
     on the LAN), so the destination needs no route back to the Pod
     CIDR; conntrack carries the return path, including translating
     ICMP errors for the flow.
-  - a `forward` filter chain accepting: established/related
-    traffic; Pod-sourced traffic leaving `fleetr0` (egress and
-    cross-Node); and traffic destined to the Pod CIDR entering
-    `fleetr0` (cross-Node delivery and NAT return). Nothing else is
-    accepted by fleetr's chain.
+  - a `forward` filter chain accepting, in this order:
+    established/related traffic; Pod-sourced traffic arriving from
+    the bridge (`iifname fleetr0`, `ip saddr <pod CIDR>` — egress
+    and cross-Node, both leave the host netns through some other
+    interface); and traffic destined to the Pod CIDR leaving via
+    the bridge (`oifname fleetr0`, `ip daddr <pod CIDR>` —
+    cross-Node delivery and NAT return after conntrack
+    translation). Directions are stated as `iifname`/`oifname`
+    because in the host netns a packet from a Pod *arrives* on
+    `fleetr0` and a packet to a local Pod *leaves* via `fleetr0`;
+    the reverse spelling accepts neither initial flow. Nothing
+    else is accepted by fleetr's chain (the `--no-nat-egress`
+    variant below adds a drop).
 - **Exclusions are the point.** Pod-to-Pod traffic (destination in
   the Pod CIDR) is never NATed, on either Node: the receiving Pod
   sees the real client Pod IP, which is what makes Pod IP usable
@@ -204,14 +233,26 @@ internet) through masquerade on their own Node:
   for the same reason the bridge is: adopted Pods keep running and
   keep their egress. Removing it is an operator action
   (`nft delete table ip fleetr`) on a drained Node.
-- **Opt-out**: `--no-nat-egress` on the agent skips installing the
-  table's NAT chain (the forward accepts for cross-Node traffic
-  remain; without them cross-Node routing would depend on host
-  policy). Default is NAT on: a Pod that cannot reach the LAN is
-  the surprising state, and `docs/networking.md` already promised
-  NAT as the revisit item when a workload needs egress. An operator
-  who wants Pods isolated from the LAN sets the flag; there is no
-  per-Pod or per-namespace egress policy in this phase.
+- **Opt-out**: `--no-nat-egress` on the agent isolates Pods from
+  the LAN, and the flag must actually deliver that, not merely
+  skip masquerade. With it set, the table has no NAT chain, the
+  Pod-sourced forward accept is scoped to Pod-to-Pod traffic
+  (`iifname fleetr0 ip saddr <pod CIDR> ip daddr <pod CIDR>`), and
+  a final forward rule drops the rest of the Pod-sourced traffic
+  (`iifname fleetr0 ip saddr <pod CIDR> drop`). The explicit drop
+  is required: an accept-only chain cannot isolate anything on a
+  host whose FORWARD policy is ACCEPT, where un-NATed Pod packets
+  would still be forwarded toward the LAN and only the return path
+  would usually be missing. A drop verdict in fleetr's base chain
+  is final regardless of other chains' accepts, so isolation holds
+  under either host policy; cross-Node Pod-to-Pod traffic and its
+  established/related return are accepted before the drop and keep
+  working. Local delivery is unaffected (a Pod dialing its own
+  Node's host address never enters the forward chain). Default is
+  NAT on: a Pod that cannot reach the LAN is the surprising state,
+  and `docs/networking.md` already promised NAT as the revisit
+  item when a workload needs egress. There is no per-Pod or
+  per-namespace egress policy in this phase.
 - **DNS follows egress.** `docs/networking.md` deferred upstream
   forwarding to land together with NAT, because resolving names
   Pods cannot dial is useless. Decision: the agent DNS server
@@ -341,8 +382,11 @@ pattern rather than inventing a new one:
 
 - **Pure logic in normal CI**: desired-route computation (join,
   leave, address change, missing fields, duplicate slice, own Node
-  excluded) and NAT rule construction are sans-IO and unit-tested
-  unprivileged in `scripts/check.sh`. A wrong route set must fail
+  excluded), the on-link peer filter, and NAT/forward rule
+  construction (both the masquerade variant and the
+  `--no-nat-egress` scoped-accept-plus-drop variant, with
+  `iifname`/`oifname` directions asserted) are sans-IO and
+  unit-tested unprivileged in `scripts/check.sh`. A wrong route set must fail
   there, not only in the privileged test.
 - **Privileged topology test**, gated like the bridge test
   (`workflow_dispatch` until stable, skip = failure, sudo on
@@ -354,6 +398,11 @@ pattern rather than inventing a new one:
   preserved (proves no NAT on the Pod CIDR); Pod to external host
   with the external host observing the Node's host address as
   source, and replies returning (proves masquerade + conntrack);
+  the same external dial under `--no-nat-egress` failing while
+  Pod-to-Pod still passes, with the namespace FORWARD policy set
+  to ACCEPT (proves the opt-out drop, not the host policy, is what
+  isolates); a peer registered with an off-link host address
+  installing no route and logging why;
   route withdrawal for a removed Node makes its slice unreachable
   while the other direction's other routes keep working; re-running
   reconciliation changes nothing (idempotence, no duplicate rules).
@@ -375,7 +424,10 @@ pattern rather than inventing a new one:
   nothing here precludes a v6 slice and v6 host routes later.
 - NetworkPolicy / egress policy: with a multi-tenant workload.
 - Encrypted or NAT-traversing overlay (WireGuard): when Nodes span
-  an untrusted network or separate NATs.
+  an untrusted network, separate NATs, or routed subnets where
+  host addresses are not on-link from each other (the assumption
+  above); a recursive-nexthop / proxy-ARP variant is the cheaper
+  revisit if only the routed-subnet case appears.
 - Pod CIDR reachability from outside the cluster via LAN routers
   (BGP or static routes on the router): an operator can already add
   a static route via any Node; making fleetr program the router is
