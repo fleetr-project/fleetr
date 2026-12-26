@@ -83,7 +83,14 @@
 //! status (`status.serviceActivity`, docs/scale-to-zero.md section
 //! 2) -- immediately when new activity was recorded, otherwise as a
 //! 1 s heartbeat, well under the 5 s minimum idle window -- and the
-//! controller aggregates the reports into reconcile. While fenced
+//! controller aggregates the reports into reconcile. A connection
+//! held for an asleep backend's wake-up (fleetr#142,
+//! docs/scale-to-zero.md section 3) raises the tracker's wake
+//! signal, and the loop publishes the report out of tick rather
+//! than up to one tick later, so the controller starts the wake
+//! while the proxy holds the connection; the Deployment list each
+//! tick also feeds the proxy and Ingress the asleep/waking state
+//! the hold predicate needs. While fenced
 //! or unaddressed nothing is published and the tracker is cleared,
 //! so the report goes stale and fails awake instead of claiming
 //! idleness nobody observed.
@@ -119,8 +126,8 @@ use fleetr_agent::{
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
 use fleetr_api::types::{
-    Ingress, Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase, PodSpec,
-    PodStatus, Resources, Service,
+    Deployment, Ingress, Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase,
+    PodSpec, PodStatus, Resources, Service,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -842,6 +849,45 @@ async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Resul
     }
 }
 
+/// Publish the activity report into this Node's status if one is
+/// due (fleetr#141): on the tick from the listed Node object, and
+/// out of tick when a held wake-up connection raises the wake
+/// signal (fleetr#142), fetching the Node fresh. `node` is the
+/// object carrying the CAS revision when the caller already has
+/// one. A conflict (the controller assigned a slice meanwhile)
+/// leaves the report unmarked and the next publish retries from a
+/// fresh read. A publish failure never fails the caller: Pods
+/// keep running, the report goes stale, and scale-to-zero fails
+/// awake -- except that a wake publish failing delays the wake
+/// to the next tick's retry, with the connection held meanwhile.
+async fn publish_activity(
+    servers: &Servers,
+    node: Option<Node>,
+    proxy: &mut ServiceProxy,
+    now_ms: u64,
+) {
+    let Some((report, generation)) = proxy.activity_publish(now_ms) else {
+        return;
+    };
+    let Some(mut node) = node else {
+        return; // Node not registered yet; nothing to publish into
+    };
+    node.status.service_activity = Some(report.clone());
+    match servers
+        .try_each(|c| {
+            let node = node.clone();
+            async move { c.update_status(&node, Some("activity")).await }
+        })
+        .await
+    {
+        Ok(_) => proxy.mark_activity_published(report.reported_at_ms, generation),
+        Err(ClientError::Api(_)) => {}
+        Err(e) => {
+            eprintln!("fleetr agent: publishing activity report failed: {e:?}")
+        }
+    }
+}
+
 /// One sync pass: containers first, then Pod statuses, then the Service
 /// proxy reconcile. Errors are returned for the log; the next tick
 /// starts over from fresh reads.
@@ -915,8 +961,15 @@ pub async fn sync_once<R: ContainerRuntime>(
         let (services, _) = servers
             .try_each(|c| async move { c.list::<Service>(At::Latest).await })
             .await?;
+        // Deployments feed the wake-up hold predicate (asleep or
+        // waking backends, fleetr#142); an Agent identity may list
+        // them (docs/rbac.md agent row). A list failure leaves the
+        // current listeners in place, like a Service list failure.
+        let (deployments, _) = servers
+            .try_each(|c| async move { c.list::<Deployment>(At::Latest).await })
+            .await?;
         proxy
-            .reconcile_at(&servers_cfg.node, &services, rt, now_ms)
+            .reconcile_at(&servers_cfg.node, &services, &deployments, rt, now_ms)
             .await;
         dns.reconcile(dns_addr, &services).await;
         // Ingress routes to cluster IPs through the proxy, so it
@@ -949,33 +1002,15 @@ pub async fn sync_once<R: ContainerRuntime>(
         let (ingresses, _) = servers
             .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
             .await?;
-        ingress.reconcile(&ingresses, &services).await;
+        ingress.reconcile(&ingresses, &services, &deployments).await;
         // Publish the activity report into this Node's status
-        // (fleetr#141). The Node object from the list above carries
-        // the CAS revision; a conflict (the controller assigned a
-        // slice meanwhile) leaves the report unmarked and the next
-        // tick retries from a fresh list. A publish failure never
-        // fails the tick: Pods keep running, the report goes stale,
-        // and scale-to-zero fails awake.
-        if let Some((report, generation)) = proxy.activity_publish(now_ms) {
-            if let Some(node) = nodes.iter().find(|n| n.metadata.name == servers_cfg.node) {
-                let mut node = node.clone();
-                node.status.service_activity = Some(report.clone());
-                match servers
-                    .try_each(|c| {
-                        let node = node.clone();
-                        async move { c.update_status(&node, Some("activity")).await }
-                    })
-                    .await
-                {
-                    Ok(_) => proxy.mark_activity_published(report.reported_at_ms, generation),
-                    Err(ClientError::Api(_)) => {}
-                    Err(e) => {
-                        eprintln!("fleetr agent: publishing activity report failed: {e:?}")
-                    }
-                }
-            }
-        }
+        // (fleetr#141), from the Node object the list above
+        // carries.
+        let node = nodes
+            .iter()
+            .find(|n| n.metadata.name == servers_cfg.node)
+            .cloned();
+        publish_activity(&servers, node, proxy, now_ms).await;
     } else {
         proxy.clear();
         dns.clear();
@@ -1294,7 +1329,7 @@ pub async fn run_until<R: ContainerRuntime>(
         (cfg.ingress_port != 0)
             .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_port))),
         ingress_tls,
-        activity,
+        activity.clone(),
     );
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1302,6 +1337,25 @@ pub async fn run_until<R: ContainerRuntime>(
     loop {
         tokio::select! {
             _ = every.tick() => {}
+            // A connection held for an asleep backend's wake-up:
+            // publish the activity report (the wake signal) now,
+            // not at the next tick (fleetr#142). While fenced or
+            // unaddressed nothing is published, as on the tick;
+            // the held connection times out visibly instead of
+            // waking from a partitioned Node.
+            _ = activity.wake_notify().notified() => {
+                if !lease.fenced(now_ms()) && network.network_ready() {
+                    let node = servers
+                        .try_each(|c| {
+                            let name = cfg.node.clone();
+                            async move { c.get::<Node>(&name, At::Latest).await }
+                        })
+                        .await
+                        .ok();
+                    publish_activity(&servers, node, &mut proxy, now_ms()).await;
+                }
+                continue;
+            }
             _ = &mut stop => {
                 if let Some(task) = &log_task {
                     task.abort();
@@ -3061,5 +3115,299 @@ mod tests {
             matches!(&err, ClientError::Forbidden(m) if m.contains("may not PUT Pod a")),
             "{err:?}"
         );
+    }
+
+    /// Wake-up path through one agent sync pass (fleetr#142): an
+    /// asleep Deployment's Service has zero endpoints, a
+    /// connection to its cluster IP is held (not refused), the
+    /// wake signal is raised and the next pass publishes the
+    /// activity (newer than the sleep, so the controller wakes
+    /// it), and once the woken Pod is a ready endpoint the same
+    /// held connection is served. The controller's half -- the
+    /// activity raising the target and creating the Pod -- is
+    /// fleetr-ctrl#28 / fleetr#141, tested there; here the
+    /// endpoint appearing stands in for the Pod becoming ready.
+    #[test]
+    fn sync_once_holds_connection_to_asleep_backend_until_endpoint_ready() {
+        use fleetr_api::api::{Api, Audit};
+        use fleetr_api::http::Server;
+        use fleetr_api::types::{DeploymentSpec, DeploymentStatus, PodTemplate, ScaleToZero};
+        use std::time::SystemTime;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The woken Pod's stand-in: greets, then echoes.
+        let backend = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = backend.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = stream.write_all(b"a").await;
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        // A free port for the Service cluster IP listener.
+        let listen_port = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        let mut api = Api::new();
+        let labels: BTreeMap<String, String> = [("app".into(), "web".into())].into_iter().collect();
+        let deployment = Deployment {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas: 1,
+                selector: labels.clone(),
+                template: PodTemplate {
+                    labels: labels.clone(),
+                    spec: PodSpec {
+                        containers: vec![Container {
+                            name: "c".into(),
+                            image: "img".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                },
+                scale_to_zero: Some(ScaleToZero {
+                    idle_after_seconds: 60,
+                    wake_replicas: 1,
+                }),
+            },
+            status: Default::default(),
+        };
+        let mut deployment = api.create(deployment, Audit::new("admin", None)).unwrap();
+        deployment.status = DeploymentStatus {
+            scaled_to_zero: true,
+            scaled_to_zero_since_ms: 1,
+            ..Default::default()
+        };
+        api.update_status(deployment, Audit::new("admin", None))
+            .unwrap();
+        let svc = Service {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: fleetr_api::types::ServiceSpec {
+                selector: labels,
+                ports: vec![fleetr_api::types::ServicePort {
+                    name: "http".into(),
+                    port: listen_port,
+                    target_port: backend_addr.port(),
+                    protocol: fleetr_api::types::Protocol::Tcp,
+                }],
+            },
+            status: Default::default(),
+        };
+        let mut svc = api.create(svc, Audit::new("admin", None)).unwrap();
+        svc.status.cluster_ip = Some("127.0.0.1".into());
+        api.update_status(svc, Audit::new("admin", None)).unwrap();
+        let node = Node {
+            metadata: ObjectMeta {
+                name: "agent-a".into(),
+                ..Default::default()
+            },
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: 1_000,
+                    memory_bytes: 1_000_000,
+                },
+                unschedulable: false,
+            },
+            status: NodeStatus::default(),
+        };
+        api.create(node, Audit::new("admin", None)).unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let admin_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+        let admin_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &admin_leaf).unwrap());
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+        // Writes the wake outcome (endpoint ready) as the
+        // controller would.
+        let admin = Client::new(addr, "node-1", admin_tls).unwrap();
+
+        let cfg = AgentConfig {
+            node: "agent-a".into(),
+            servers: vec![(addr, "node-1".into())],
+            capacity: Resources {
+                cpu_millis: 1_000,
+                memory_bytes: 1_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("wake"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
+        };
+        let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
+        let mut fake = FakeRuntime::default();
+        fake.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        let mut st = state();
+        let mut r = Script {
+            results: VecDeque::new(),
+            default: true,
+        };
+        let mut lease = LeaseRenewer::new(3_000);
+        lease.renewed(crate::proxy::now_ms());
+        let activity = Arc::new(ActivityTracker::new());
+        let mut proxy = ServiceProxy::with_activity(activity.clone());
+        let mut dns = ClusterDns::new();
+        let mut ingress = IngressController::new(None, None);
+        let sync = |proxy: &mut ServiceProxy,
+                    dns: &mut ClusterDns,
+                    ingress: &mut IngressController,
+                    fake: &mut FakeRuntime,
+                    st: &mut SyncState,
+                    r: &mut Script| {
+            rt.block_on(sync_once(
+                &cfg,
+                &clients,
+                fake,
+                st,
+                r,
+                &lease,
+                true,
+                proxy,
+                dns,
+                Some("127.0.0.1:0".parse().unwrap()),
+                ingress,
+                crate::proxy::now_ms(),
+            ))
+            .unwrap();
+        };
+        sync(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+        );
+
+        // Connect to the asleep Service: held, not refused.
+        let cluster_addr = SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let mut stream = rt
+            .block_on(tokio::net::TcpStream::connect(cluster_addr))
+            .unwrap();
+        rt.block_on(stream.write_all(b"ping")).unwrap();
+        let mut buf = [0u8; 16];
+        assert!(
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await
+            })
+            .is_err(),
+            "connection to asleep backend must be held, not refused"
+        );
+        // The wake signal is raised for the out-of-tick publish.
+        assert!(
+            rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    activity.wake_notify().notified(),
+                )
+                .await
+            })
+            .is_ok(),
+            "held connection raises the wake signal"
+        );
+        // The next pass publishes the activity: last connection
+        // newer than the sleep is what wakes the Deployment.
+        sync(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+        );
+        let stored_node = rt
+            .block_on(clients[0].get::<Node>("agent-a", At::Latest))
+            .unwrap();
+        let report = stored_node
+            .status
+            .service_activity
+            .expect("activity report published");
+        assert!(
+            report.services["web"].last_connection_ms > 1,
+            "published activity must be newer than the sleep: {report:?}"
+        );
+        // The controller woke the Deployment and the Pod is ready:
+        // endpoint appears, status clears. The held connection
+        // is then served, held bytes included.
+        {
+            let mut svc = rt
+                .block_on(admin.get::<Service>("web", At::Latest))
+                .unwrap();
+            svc.status.endpoints = vec![fleetr_api::types::Endpoint {
+                pod: "web-0".into(),
+                ip: "127.0.0.1".into(),
+                node: Some("agent-a".into()),
+            }];
+            rt.block_on(admin.update_status(&svc, Some("wake")))
+                .unwrap();
+        }
+        sync(
+            &mut proxy,
+            &mut dns,
+            &mut ingress,
+            &mut fake,
+            &mut st,
+            &mut r,
+        );
+        let mut got = Vec::new();
+        while got.len() < 5 {
+            let n = rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+                })
+                .expect("held connection must be served once ready")
+                .unwrap();
+            assert!(n > 0, "held connection closed instead of served");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"aping");
+        ingress.clear();
+        proxy.clear();
     }
 }

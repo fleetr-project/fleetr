@@ -366,7 +366,16 @@ behaviour below is what the code does.
   and closes immediately, so clients get a prompt refusal instead
   of a hang, and the agent logs the Service name. Removing the
   listener instead would make the failure depend on ARP/route
-  timing; accept-and-close is deterministic.
+  timing; accept-and-close is deterministic. The one exception is
+  scale-to-zero wake-up (fleetr#142, `docs/scale-to-zero.md`
+  section 3): when the backend is one unambiguous opted-in
+  Deployment recorded asleep (or awake after a wake but not yet
+  ready), the connection is held instead -- up to a 60-second cap,
+  at most 128 held per Service per Node -- the recorded activity
+  is published out of tick as the wake signal, and the first
+  ready endpoint serves the held connection; cap expiry closes
+  it. Every other zero-endpoint backend keeps the prompt
+  refusal.
 - **TCP only.** UDP Services are out of this phase; validation
   rejects `protocol: UDP` rather than accepting a Service that
   silently does nothing. Revisit with a workload that needs it
@@ -465,6 +474,10 @@ behaviour below is what the code does.
   IP yet, does not serve the rule's port, or has no ready endpoint
   anywhere answers `503` with the cause in the body; a backend that
   refuses or drops the connection before answering is a `502`.
+  An asleep or waking scale-to-zero backend is the exception
+  (fleetr#142): the request is held through the proxy's wake-up
+  hold and only answered `503` if no endpoint becomes ready
+  within the cap, so asleep-but-waking is not an error.
   A malformed request head is a `400` and is never forwarded:
   duplicate `Host`, a bare CR or LF anywhere in the head, a header
   name that is not an RFC 9110 token (e.g. space before the colon),
