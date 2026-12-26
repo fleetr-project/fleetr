@@ -4,8 +4,9 @@
 //! The agent listens on `0.0.0.0:--ingress-port` (default 8080, `0`
 //! disables) and routes each request by `Host` header and path prefix to
 //! the backend Service's cluster IP -- through the local Service proxy
-//! ([`crate::proxy`]), so the same-Node endpoint rule applies: a backend
-//! with no ready endpoint on this Node answers `503`, an unmatched
+//! ([`crate::proxy`]), whose endpoint selection is cluster-wide with
+//! same-Node preference (fleetr#133): a backend with no ready endpoint
+//! anywhere answers `503`, an unmatched
 //! host/path `404`, and a backend that refuses or drops the connection
 //! before answering `502`; none of them hangs. HTTP only: no TLS
 //! termination, HTTP/2, or websockets beyond plain proxying in this phase.
@@ -50,7 +51,6 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// reconcile so a request never sees half an update.
 #[derive(Debug, Default, Clone)]
 struct Snapshot {
-    node: String,
     ingresses: Vec<Ingress>,
     services: Vec<Service>,
 }
@@ -101,9 +101,8 @@ impl IngressController {
     /// fails the agent tick: a bind failure is logged on change and
     /// retried next tick, because Pods must keep running while the
     /// Ingress port is taken.
-    pub async fn reconcile(&mut self, node: &str, ingresses: &[Ingress], services: &[Service]) {
+    pub async fn reconcile(&mut self, ingresses: &[Ingress], services: &[Service]) {
         *self.state.write().unwrap() = Snapshot {
-            node: node.to_string(),
             ingresses: ingresses.to_vec(),
             services: services.to_vec(),
         };
@@ -170,10 +169,11 @@ pub fn route<'a>(
 /// Where a matched rule dials: the backend Service's cluster IP and the
 /// rule's backend port (through the local proxy), or why it cannot --
 /// every `Err` is a visible `503`, never a hang. The endpoint check
-/// mirrors the proxy's same-Node rule so the common dead-backend case
-/// (Pod killed, endpoint removed) answers `503` deterministically
+/// mirrors the proxy's cluster-wide rule (fleetr#133: any ready
+/// endpoint, local or remote, can serve) so the common dead-backend
+/// case (Pod killed, endpoint removed) answers `503` deterministically
 /// instead of depending on how the proxy closes. Pure.
-pub fn backend(node: &str, services: &[Service], rule: &IngressRule) -> Result<SocketAddr, String> {
+pub fn backend(services: &[Service], rule: &IngressRule) -> Result<SocketAddr, String> {
     let svc = services
         .iter()
         .find(|s| s.metadata.name == rule.backend_service)
@@ -200,14 +200,9 @@ pub fn backend(node: &str, services: &[Service], rule: &IngressRule) -> Result<S
             rule.backend_service, rule.backend_port
         ));
     }
-    if !svc
-        .status
-        .endpoints
-        .iter()
-        .any(|ep| ep.node.as_deref() == Some(node))
-    {
+    if svc.status.endpoints.is_empty() {
         return Err(format!(
-            "backend Service {} has no ready endpoint on this Node",
+            "backend Service {} has no ready endpoint",
             rule.backend_service
         ));
     }
@@ -483,7 +478,7 @@ async fn handle(mut client: TcpStream, state: &RwLock<Snapshot>) {
         .await;
         return;
     };
-    let addr = match backend(&snapshot.node, &snapshot.services, rule) {
+    let addr = match backend(&snapshot.services, rule) {
         Ok(addr) => addr,
         Err(why) => {
             eprintln!(
@@ -701,14 +696,12 @@ mod tests {
             vec![endpoint("web-0", Some(NODE))],
         );
         assert_eq!(
-            backend(NODE, std::slice::from_ref(&ready), &rule).unwrap(),
+            backend(std::slice::from_ref(&ready), &rule).unwrap(),
             "10.96.0.1:80".parse::<SocketAddr>().unwrap()
         );
-        assert!(backend(NODE, &[], &rule)
-            .unwrap_err()
-            .contains("does not exist"));
+        assert!(backend(&[], &rule).unwrap_err().contains("does not exist"));
         let pending = service("web", None, 80, vec![endpoint("web-0", Some(NODE))]);
-        assert!(backend(NODE, &[pending], &rule)
+        assert!(backend(&[pending], &rule)
             .unwrap_err()
             .contains("no cluster IP"));
         let wrong_port = service(
@@ -717,21 +710,24 @@ mod tests {
             443,
             vec![endpoint("web-0", Some(NODE))],
         );
-        assert!(backend(NODE, &[wrong_port], &rule)
+        assert!(backend(&[wrong_port], &rule)
             .unwrap_err()
             .contains("does not serve TCP port 80"));
-        // Ready endpoints only on another Node: the same-Node rule.
+        // Ready endpoints only on another Node still serve: the proxy
+        // dials remote Pod IPs cluster-wide (fleetr#133), so this is
+        // not a 503.
         let remote = service(
             "web",
             Some("10.96.0.1"),
             80,
             vec![endpoint("web-0", Some("n2"))],
         );
-        assert!(backend(NODE, &[remote], &rule)
-            .unwrap_err()
-            .contains("no ready endpoint on this Node"));
+        assert_eq!(
+            backend(&[remote], &rule).unwrap(),
+            "10.96.0.1:80".parse::<SocketAddr>().unwrap()
+        );
         let none = service("web", Some("10.96.0.1"), 80, vec![]);
-        assert!(backend(NODE, &[none], &rule)
+        assert!(backend(&[none], &rule)
             .unwrap_err()
             .contains("no ready endpoint"));
     }
@@ -911,7 +907,7 @@ mod tests {
             ],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
-        controller.reconcile(NODE, &ingresses, &services).await;
+        controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().expect("listener bound");
 
         let out = request(
@@ -945,7 +941,7 @@ mod tests {
         // the same listener (no rebind) answers 503, not a hang.
         let mut services = services.clone();
         services[0].status.endpoints.clear();
-        controller.reconcile(NODE, &ingresses, &services).await;
+        controller.reconcile(&ingresses, &services).await;
         assert_eq!(controller.bound_addr(), Some(addr), "no listener restart");
         let out = request(
             addr,
@@ -967,7 +963,7 @@ mod tests {
             "shop",
             vec![rule("shop.example.com", "/", "api", api_addr.port())],
         )];
-        controller.reconcile(NODE, &ingresses, &services).await;
+        controller.reconcile(&ingresses, &services).await;
         assert_eq!(controller.bound_addr(), Some(addr));
         let out = request(
             addr,
@@ -998,7 +994,7 @@ mod tests {
             ],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
-        controller.reconcile(NODE, &ingresses, &services).await;
+        controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().unwrap();
         for raw in [
             // Duplicate Host.
@@ -1045,7 +1041,7 @@ mod tests {
             vec![rule("shop.example.com", "/", "web", dead_port)],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()));
-        controller.reconcile(NODE, &ingresses, &services).await;
+        controller.reconcile(&ingresses, &services).await;
         let addr = controller.bound_addr().unwrap();
         let out = request(
             addr,

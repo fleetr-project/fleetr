@@ -57,7 +57,8 @@
 //! Service proxy (fleetr#121, [`crate::proxy`]): once the bridge is
 //! ensured, every tick lists the Services and reconciles the proxy
 //! listeners (cluster IP `/32`s on the bridge, round-robin to ready
-//! endpoints on this Node, accept-and-close when there are none). While
+//! endpoints with same-Node preference and remote fallback, fleetr#133,
+//! accept-and-close when there are none anywhere). While
 //! the network is not ready or the lease is fenced the listeners are
 //! closed, so a partitioned or unaddressed Node refuses cluster-IP
 //! connections promptly instead of serving stale endpoints. Cluster DNS
@@ -882,9 +883,7 @@ pub async fn sync_once<R: ContainerRuntime>(
         let (ingresses, _) = servers
             .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
             .await?;
-        ingress
-            .reconcile(&servers_cfg.node, &ingresses, &services)
-            .await;
+        ingress.reconcile(&ingresses, &services).await;
     } else {
         proxy.clear();
         dns.clear();

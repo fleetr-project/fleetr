@@ -6,13 +6,16 @@
 //! [`ContainerRuntime::sync_service_addresses`], so Pod traffic to the
 //! cluster IP is delivered locally) and listens on `clusterIP:port` for
 //! each TCP Service port. A connection is forwarded to one ready endpoint
-//! **on this Node** (`status.endpoints`, computed by the controller in
-//! fleetr-api#73), round-robin per connection; endpoints on other Nodes
-//! are not routed to in this phase (no cross-Node Pod routing yet), so a
-//! Service whose ready endpoints are all remote refuses connections here
-//! visibly instead of hanging. With zero ready local endpoints the
-//! listener stays bound, accepts, and closes immediately: a prompt
-//! refusal, deterministic, instead of ARP/route timing.
+//! (`status.endpoints`, computed by the controller in fleetr-api#73),
+//! round-robin per connection, with same-Node preference
+//! (docs/cross-node-networking.md, fleetr#133): if any ready endpoint is
+//! on this Node, rotation is over the local ones only -- local traffic
+//! avoids the LAN and survives a partition between Nodes -- and remote
+//! endpoints, dialled at their Pod IPs over the cross-Node routes
+//! (fleetr-runtime#38), are used only when no local endpoint is ready.
+//! With zero ready endpoints anywhere the listener stays bound, accepts,
+//! and closes immediately: a prompt refusal, deterministic, instead of
+//! ARP/route timing.
 //!
 //! [`ServiceProxy::reconcile`] runs on the agent tick with the live
 //! Service list: endpoint updates take effect without dropping the
@@ -24,9 +27,11 @@
 //! listener. Until the bridge is ensured the agent does not reconcile at
 //! all and no listener is bound (see [`crate::agent`]).
 //!
-//! Known cost, accepted in the design: the endpoint Pod sees the gateway
-//! address as the connection source, not the client Pod. There is no
-//! session affinity and no UDP (validation rejects `protocol: Udp`).
+//! Known cost, accepted in the design: the endpoint Pod sees this
+//! Node's address as the connection source (the gateway address for a
+//! local endpoint, the host address for a remote one), not the client
+//! Pod. There is no session affinity and no UDP (validation rejects
+//! `protocol: Udp`).
 
 use fleetr_agent::ContainerRuntime;
 use fleetr_api::types::{Protocol, Service};
@@ -45,14 +50,13 @@ use tokio::task::JoinHandle;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One wanted listener: `clusterIP:port` of one Service port, with the
-/// ready endpoints on this Node it may forward to (as `podIP:targetPort`,
-/// by Pod name). `remote_endpoints` counts ready endpoints on other
-/// Nodes, only so the log can say why a listener refuses.
+/// ready endpoints it may forward to (as `podIP:targetPort`, by Pod
+/// name) after same-Node preference: the local ready endpoints when any
+/// exist, otherwise every ready endpoint cluster-wide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerSpec {
     pub service: String,
     pub endpoints: Vec<SocketAddr>,
-    pub remote_endpoints: usize,
 }
 
 /// The listeners this Node should hold for `services`, keyed by listen
@@ -60,7 +64,8 @@ pub struct ListenerSpec {
 /// allocates asynchronously) or with an unparseable one is ignored, as
 /// is a non-TCP or zero port (validation rejects both; this is the
 /// defensive read side). Endpoints come from `status.endpoints`:
-/// ready, selector-matching Pods with a Pod IP, filtered to this Node.
+/// ready, selector-matching Pods with a Pod IP; same-Node preference
+/// picks the local ones when any are ready, else all of them.
 pub fn desired_listeners(node: &str, services: &[Service]) -> BTreeMap<SocketAddr, ListenerSpec> {
     let mut out = BTreeMap::new();
     for svc in services {
@@ -77,25 +82,30 @@ pub fn desired_listeners(node: &str, services: &[Service]) -> BTreeMap<SocketAdd
                 continue;
             }
             let mut local: Vec<(&str, SocketAddr)> = Vec::new();
-            let mut remote_endpoints = 0;
+            let mut remote: Vec<(&str, SocketAddr)> = Vec::new();
             for endpoint in &svc.status.endpoints {
-                if endpoint.node.as_deref() == Some(node) {
-                    if let Ok(ip) = endpoint.ip.parse::<Ipv4Addr>() {
-                        local.push((&endpoint.pod, SocketAddr::from((ip, port.target_port))));
+                if let Ok(ip) = endpoint.ip.parse::<Ipv4Addr>() {
+                    let addr = SocketAddr::from((ip, port.target_port));
+                    if endpoint.node.as_deref() == Some(node) {
+                        local.push((&endpoint.pod, addr));
+                    } else {
+                        remote.push((&endpoint.pod, addr));
                     }
-                } else {
-                    remote_endpoints += 1;
                 }
             }
+            // Same-Node preference (docs/cross-node-networking.md):
+            // local endpoints only while any is ready, so a Service
+            // with a local replica never depends on the LAN; remote
+            // endpoints take over only when none is local.
+            let mut selected = if local.is_empty() { remote } else { local };
             // Deterministic rotation order, independent of status order.
-            local.sort();
-            local.dedup();
+            selected.sort();
+            selected.dedup();
             out.insert(
                 SocketAddr::from((cluster_ip, port.port)),
                 ListenerSpec {
                     service: svc.metadata.name.clone(),
-                    endpoints: local.into_iter().map(|(_, addr)| addr).collect(),
-                    remote_endpoints,
+                    endpoints: selected.into_iter().map(|(_, addr)| addr).collect(),
                 },
             );
         }
@@ -130,7 +140,7 @@ pub struct ServiceProxy {
     sync_error: Option<String>,
     /// Last bind failure per listen address, logged on change only.
     bind_errors: BTreeMap<SocketAddr, String>,
-    /// Listen addresses currently refusing for lack of a local endpoint,
+    /// Listen addresses currently refusing for lack of a ready endpoint,
     /// so entering/leaving that state is logged once, not per connection.
     refusing: BTreeSet<SocketAddr>,
 }
@@ -260,31 +270,22 @@ impl ServiceProxy {
         }
     }
 
-    /// Log entering/leaving the zero-local-endpoint state (the design's
+    /// Log entering/leaving the zero-ready-endpoint state (the design's
     /// "refuses visibly, and the agent logs the Service name"), once per
     /// transition rather than per refused connection.
     fn note_refusal(&mut self, addr: SocketAddr, spec: &ListenerSpec) {
         if spec.endpoints.is_empty() {
             if self.refusing.insert(addr) {
-                if spec.remote_endpoints > 0 {
-                    eprintln!(
-                        "fleetr agent: Service {} on {addr} has {} ready endpoint(s), \
-                         none on this Node; refusing connections here until one is \
-                         scheduled locally (no cross-Node routing yet)",
-                        spec.service, spec.remote_endpoints
-                    );
-                } else {
-                    eprintln!(
-                        "fleetr agent: Service {} on {addr} has no ready endpoints; \
-                         refusing connections until one is ready",
-                        spec.service
-                    );
-                }
+                eprintln!(
+                    "fleetr agent: Service {} on {addr} has no ready endpoints; \
+                     refusing connections until one is ready",
+                    spec.service
+                );
             }
         } else if self.refusing.remove(&addr) {
             eprintln!(
-                "fleetr agent: Service {} on {addr} has {} ready local endpoint(s); \
-                 forwarding again",
+                "fleetr agent: Service {} on {addr} has {} ready endpoint(s) in \
+                 rotation; forwarding again",
                 spec.service,
                 spec.endpoints.len()
             );
@@ -315,8 +316,8 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
 /// Forward one accepted connection: pick the next endpoint round-robin,
 /// walk the rest on connect failure (a Pod that died before the endpoint
 /// list caught up must not fail connections the survivor could serve),
-/// and close immediately when there is no ready local endpoint at all --
-/// the prompt refusal the design promises instead of a hang.
+/// and close immediately when there is no ready endpoint at all -- the
+/// prompt refusal the design promises instead of a hang.
 async fn forward(mut client: TcpStream, state: &ListenerState) {
     let spec = state.spec.read().unwrap().clone();
     if spec.endpoints.is_empty() {
@@ -396,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn desired_listeners_filter_to_local_ready_endpoints() {
+    fn desired_listeners_prefer_local_ready_endpoints() {
         let services = vec![
             service(
                 "web",
@@ -427,8 +428,8 @@ mod tests {
         assert_eq!(desired.len(), 2, "{desired:?}");
         let http = &desired[&"10.96.0.1:80".parse::<SocketAddr>().unwrap()];
         assert_eq!(http.service, "web");
-        // Local endpoints only, by Pod name, at the target port; the
-        // remote one is counted for the log, the unparseable one dropped.
+        // Same-Node preference: while local endpoints are ready the
+        // remote one is not in rotation; the unparseable one is dropped.
         assert_eq!(
             http.endpoints,
             vec![
@@ -436,7 +437,6 @@ mod tests {
                 "10.244.0.3:8080".parse::<SocketAddr>().unwrap(),
             ]
         );
-        assert_eq!(http.remote_endpoints, 1);
         let https = &desired[&"10.96.0.1:443".parse::<SocketAddr>().unwrap()];
         assert_eq!(
             https.endpoints,
@@ -496,13 +496,27 @@ mod tests {
     }
 
     /// A Service on 127.0.0.1:`listen_port` whose endpoints are the
-    /// given backends. A Service has one targetPort, so backends in one
-    /// test share it by construction (different loopback addresses).
+    /// given backends, all on this Node. A Service has one targetPort,
+    /// so backends in one test share it by construction (different
+    /// loopback addresses).
     fn service_to(listen_port: u16, backends: &[(&str, SocketAddr)]) -> Service {
-        let target = backends.first().map(|(_, addr)| addr.port()).unwrap_or(1);
+        let on_node: Vec<(&str, SocketAddr, &str)> = backends
+            .iter()
+            .map(|(pod, addr)| (*pod, *addr, NODE))
+            .collect();
+        service_to_nodes(listen_port, &on_node)
+    }
+
+    /// Like [`service_to`], with each backend's Node named, for the
+    /// cross-Node endpoint tests (fleetr#133).
+    fn service_to_nodes(listen_port: u16, backends: &[(&str, SocketAddr, &str)]) -> Service {
+        let target = backends
+            .first()
+            .map(|(_, addr, _)| addr.port())
+            .unwrap_or(1);
         let endpoints = backends
             .iter()
-            .map(|(pod, addr)| endpoint(pod, &addr.ip().to_string(), Some(NODE)))
+            .map(|(pod, addr, node)| endpoint(pod, &addr.ip().to_string(), Some(node)))
             .collect();
         let mut svc = web_service(listen_port, endpoints);
         svc.spec.ports[0].target_port = target;
@@ -556,6 +570,90 @@ mod tests {
         proxy.reconcile(NODE, &[], &mut rt).await;
         assert!(TcpStream::connect(addr).await.is_err());
         assert!(rt.service_addresses().is_empty());
+    }
+
+    #[test]
+    fn desired_listeners_fall_back_to_remote_endpoints() {
+        // No local endpoint ready: every ready endpoint cluster-wide is
+        // in rotation, by Pod name, at the target port; an unparseable
+        // remote IP is dropped, not dialled.
+        let services = vec![service(
+            "web",
+            Some("10.96.0.1"),
+            vec![port(80, 8080)],
+            vec![
+                endpoint("web-1", "10.244.1.3", Some("n2")),
+                endpoint("web-0", "10.244.1.2", Some("n2")),
+                endpoint("web-2", "10.244.2.2", Some("n3")),
+                endpoint("web-3", "not-an-ip", Some("n2")),
+            ],
+        )];
+        let desired = desired_listeners(NODE, &services);
+        let http = &desired[&"10.96.0.1:80".parse::<SocketAddr>().unwrap()];
+        assert_eq!(
+            http.endpoints,
+            vec![
+                "10.244.1.2:8080".parse::<SocketAddr>().unwrap(),
+                "10.244.1.3:8080".parse::<SocketAddr>().unwrap(),
+                "10.244.2.2:8080".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        // The same Service seen from n2 prefers its local endpoints.
+        let desired = desired_listeners("n2", &services);
+        let http = &desired[&"10.96.0.1:80".parse::<SocketAddr>().unwrap()];
+        assert_eq!(
+            http.endpoints,
+            vec![
+                "10.244.1.2:8080".parse::<SocketAddr>().unwrap(),
+                "10.244.1.3:8080".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_endpoints_serve_when_none_is_local() {
+        // Endpoints on two Nodes (fleetr#133 acceptance): each Node's
+        // proxy prefers its local endpoint, so both Nodes' endpoints
+        // receive traffic; when this Node's endpoint leaves readiness
+        // (its Node died and the lease expired), the remote endpoint
+        // takes over instead of connections being refused; when the
+        // remote endpoint also leaves, refusal is prompt again.
+        let a = backend("127.0.0.2", 0, "a").await;
+        let b = backend("127.0.0.3", a.port(), "b").await;
+        let both =
+            |listen: u16| service_to_nodes(listen, &[("web-0", a, NODE), ("web-1", b, "n2")]);
+        // This Node's proxy: local preference, every connection to a.
+        let listen = free_port().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+        let mut proxy = ServiceProxy::new();
+        let mut rt = FakeRuntime::default();
+        proxy.reconcile(NODE, &[both(listen)], &mut rt).await;
+        for _ in 0..3 {
+            assert_eq!(fetch(addr).await, "a");
+        }
+        // The other Node's proxy over the same Service prefers b, so
+        // both endpoints serve. (A second cluster IP stands in for the
+        // second Node's bridge /32.)
+        let listen2 = free_port().await;
+        let addr2 = SocketAddr::from(([127, 0, 0, 1], listen2));
+        let mut proxy2 = ServiceProxy::new();
+        let mut rt2 = FakeRuntime::default();
+        proxy2.reconcile("n2", &[both(listen2)], &mut rt2).await;
+        for _ in 0..3 {
+            assert_eq!(fetch(addr2).await, "b");
+        }
+        // This Node's endpoint drops out of readiness: the remote
+        // endpoint serves this Node's clients now.
+        let remote_only = service_to_nodes(listen, &[("web-1", b, "n2")]);
+        proxy.reconcile(NODE, &[remote_only], &mut rt).await;
+        for _ in 0..3 {
+            assert_eq!(fetch(addr).await, "b");
+        }
+        // The dead-Node endpoint leaving readiness stops its traffic:
+        // with no ready endpoint anywhere, accept-and-close.
+        let empty = service_to_nodes(listen, &[]);
+        proxy.reconcile(NODE, &[empty], &mut rt).await;
+        assert_eq!(fetch(addr).await, "");
     }
 
     #[tokio::test]

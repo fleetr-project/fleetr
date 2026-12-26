@@ -317,15 +317,15 @@ behaviour below is what the code does.
 - Rejected: overlay (VXLAN/WireGuard). Encapsulation cost and MTU
   handling buy nothing while host routes are untried on the target
   LANs.
-- Consequence for Services: the proxy (below) routes only to
-  endpoints **on the same Node**. A Service whose ready endpoints
-  are all on other Nodes refuses connections on this Node, visibly
-  (immediate refusal plus a log line), rather than hanging or
-  silently hairpinning. DNS still returns the cluster IP; the
-  refusal is the honest signal until cross-Node routing lands.
-  Scheduling consequence, also stated plainly: until then, a
-  Service is only useful to Pods co-located with an endpoint, and
-  `dependsOn` plus node selectors are the tools to arrange that.
+- Consequence for Services: with the cross-Node routes landed
+  (fleetr-runtime#38), the proxy (below) selects endpoints
+  cluster-wide with same-Node preference (fleetr#133): local ready
+  endpoints only while any exist, remote endpoints -- dialled at
+  their Pod IPs -- only when none is local. A Service with no ready
+  endpoint anywhere refuses connections visibly (immediate refusal
+  plus a log line), rather than hanging. DNS still returns the
+  cluster IP; reachability of the endpoints behind it is the
+  proxy's problem.
 
 ## Service proxy
 
@@ -348,14 +348,21 @@ behaviour below is what the code does.
     design. The endpoint-selection logic is pure and unit-tested;
     the proxy is a byte copy. Revisit if proxy throughput or
     source-IP preservation becomes a measured problem.
-  - Known cost: the endpoint Pod sees the gateway address as the
-    source, not the client Pod. Accepted for this phase.
-- **Policy**: round-robin per connection over ready local
-  endpoints. No session affinity. Endpoint updates are live from
-  the agent's existing Pod watch; a Pod death removes it from
-  rotation without dropping the listener or existing connections
-  to other endpoints.
-- **Zero ready local endpoints**: the listener stays bound, accepts,
+  - Known cost: the endpoint Pod sees the proxying Node's address
+    as the source (gateway address for a local endpoint, host
+    address for a remote one), not the client Pod. Accepted for
+    this phase.
+- **Policy**: round-robin per connection over ready endpoints,
+  with same-Node preference (fleetr#133,
+  `docs/cross-node-networking.md`): if any ready endpoint is local,
+  rotation is over the local ones only; remote endpoints are used
+  only when no local endpoint is ready. No session affinity.
+  Endpoint updates are live from the agent's existing Pod watch; a
+  Pod death (or its Node's lease expiry) removes it from rotation
+  without dropping the listener or existing connections to other
+  endpoints, and a Service left with only remote endpoints keeps
+  serving through them.
+- **Zero ready endpoints anywhere**: the listener stays bound, accepts,
   and closes immediately, so clients get a prompt refusal instead
   of a hang, and the agent logs the Service name. Removing the
   listener instead would make the failure depend on ARP/route
@@ -411,8 +418,9 @@ behaviour below is what the code does.
 - The Ingress controller runs **in every agent**, listening on
   `0.0.0.0:8080` (`--ingress-port`, `0` disables), routing by
   host/path prefix to the backend Service's cluster IP — i.e.
-  through the local proxy, so the same-Node endpoint rule applies
-  and a backend with no ready local endpoint returns `503`, an
+  through the local proxy, so its cluster-wide endpoint selection
+  applies and a backend with no ready endpoint anywhere returns
+  `503`, an
   unmatched host/path `404`, neither a hang. Rejected: leader-only
   Ingress on the server; the leader moves, and external traffic
   should not depend on Raft leadership. Every Node serving Ingress
@@ -426,8 +434,8 @@ behaviour below is what the code does.
   Across rules an exact host beats an any-host rule, then the longest
   path prefix wins; one rule per (host, path) is enforced by
   validation. A backend Service that does not exist, has no cluster
-  IP yet, does not serve the rule's port, or has no ready endpoint on
-  this Node answers `503` with the cause in the body; a backend that
+  IP yet, does not serve the rule's port, or has no ready endpoint
+  anywhere answers `503` with the cause in the body; a backend that
   refuses or drops the connection before answering is a `502`.
   A malformed request head is a `400` and is never forwarded:
   duplicate `Host`, a bare CR or LF anywhere in the head, a header
