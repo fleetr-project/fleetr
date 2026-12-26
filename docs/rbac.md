@@ -79,7 +79,11 @@ covered:
   covered by a held grant with or without it;
 - a kindless `plan`/`audit` grant (section 2) requires holding that
   same kindless verb; a `watch` grant is checked per kind like any
-  other (verb, kind).
+  other (verb, kind);
+- `status` with scope `all` on `Node` or `Service` also carries the
+  right to set that kind's server-owned status field (section 3), so
+  granting it requires holding it, like any other `all` grant; there
+  is no separate field grant to contain.
 
 The guard covers every path that can widen anyone's access, checked
 against the resulting state, not the delta: creating or updating a
@@ -103,7 +107,8 @@ yet; no label selectors yet.**
 
 Verbs, one per distinguishable API operation: `get`, `list`, `watch`,
 `create`, `update`, `delete`, `status` (PUT `.../status`), `bind`
-(POST `.../bind`), `plan`, `audit`. `GET /healthz` needs any
+(POST `.../bind`), `logs` (GET `/v1/Pod/{name}/logs`), `plan`,
+`audit`. `GET /healthz` needs any
 authenticated identity and no verb, as today. Time-travel reads
 (`?rev=` / `?time=`) are a distinct grant from latest reads: they ride
 on verb `get`/`list` plus a rule flag `history: true`, because reading
@@ -111,8 +116,9 @@ the past is strictly more sensitive than reading the present (the
 current matrix already separates them). `watch` is its own verb and
 implies neither `get` nor `list`.
 
-Kinds are the API kinds (`Node`, `Pod`, `Deployment`, `Lease`,
-`Volume`, `VolumeClaim`, and the new `Role`, `Binding`). A rule naming
+Kinds are the API kinds (`Node`, `Pod`, `Deployment`, `Service`,
+`Ingress`, `Lease`, `Volume`, `VolumeClaim`, and the new `Role`,
+`Binding`). A rule naming
 an unknown kind or verb is invalid at write time, not silently ignored.
 A future kind is denied to everyone except `cluster-admin` until a rule
 grants it: default-deny covers kinds that do not exist yet.
@@ -122,8 +128,9 @@ A rule is `{ verbs, kinds, scope }` where scope is one of:
 - `all` — every object of those kinds;
 - `names: [..]` — only objects with those exact names;
 - `self` — only the object whose name equals the caller's identity
-  (the agent's own `Node`/`Lease`), and for `status` on `Pod`, only
-  Pods whose stored `spec.node_name` equals the identity. `self` is
+  (the agent's own `Node`/`Lease`), and for `status` and `logs` on
+  `Pod`, only Pods whose stored `spec.node_name` equals the identity
+  (a missing Pod matches no `self` grant and is denied). `self` is
   what the current matrix expresses as "its own Node and Lease" and
   closes today's shortcut where an agent may write any Pod's status.
 
@@ -159,6 +166,17 @@ every other verb requires non-empty `kinds`. There is no name or
 `self` scoping for kindless verbs — holding `plan` is holding all of
 it, which is why neither seeded system role (section 5) gets it.
 
+**Pod logs.** `GET /v1/Pod/{name}/logs` is its own verb, `logs`, on
+kind `Pod`: it is not implied by `get Pod` (container output is more
+sensitive than the Pod object) and it implies no other verb. Scope
+`all`, `names: [..]`, and `self` (Pods bound to the caller's
+identity, above) all apply as for `status`. A `logs` rule naming a
+kind other than `Pod` validates but grants nothing, like `bind` on
+`Node` below: validation rejects nonsense shape, not useless policy.
+Neither seeded system role gets `logs` (section 5), so on enforcement
+day log reading stays `admin`-only exactly as today, until an
+operator binds a `logs Pod` grant to a named identity.
+
 **Watch without a kind.** `GET /v1/watch` takes an optional `kind`
 query parameter; absent means all kinds. With `kind=K` it requires
 `watch` on `K` with scope `all`. Without it, it requires `watch` with
@@ -173,7 +191,7 @@ duplicate verbs, kinds, or names; the kindless combinations above;
 `history: true` with any verb other than `get`/`list`; `list` or
 `watch` with scope other than `all` (split the rule instead);
 `self` scope with any verb other than `get`/`create`/`update`/
-`delete`/`status`; `names: []`. A rule that validates but grants
+`delete`/`status`/`logs`; `names: []`. A rule that validates but grants
 nothing useful (for example `bind` on `Node`) is stored as written —
 validation rejects nonsense shape, not useless policy.
 
@@ -190,7 +208,8 @@ member for reads and re-evaluated at the leader for writes.**
 - Every HTTP request is authorized in fleetr-api before it reaches the
   local `Api` or `Member::submit`, replacing today's `authorize`
   matrix. This covers both the single-node server and replicated
-  members, and all verbs including `watch`, `plan`, and `audit`.
+  members, and all verbs including `watch`, `logs`, `plan`, and
+  `audit`.
 - The in-process local `Api` stays trusted and unauthenticated: it has
   no identity, and its callers are the server's own control loop. Code
   that needs an identity goes through HTTP like any client. Adding a
@@ -242,6 +261,33 @@ member for reads and re-evaluated at the leader for writes.**
   identity; readiness for client traffic is snapshot-`Ready`, and
   clients (agent, ctl) retry the not-ready denial rather than
   treating it as a policy decision.
+- **Server-owned status fields.** Two status fields are narrower than
+  the `status` verb: `Node.status.podCidr` and
+  `Service.status.clusterIp`, the addresses the controller allocates.
+  Today only Admin/Node-role status writes may set them and an
+  agent's submitted `podCidr` is silently ignored, the stored slice
+  carried over; deleting the hard-coded matrix must not delete that
+  protection. The replacement is a field-level condition, not a new
+  verb: a status write may set the server-owned field of its kind
+  only if the identity holds `status` on that kind with scope `all`
+  (`cluster-admin` qualifies). A `names` or `self` status grant,
+  even one covering the object being written, does not suffice, and
+  neither do `create`/`update` grants. A status write that is
+  otherwise allowed but lacks scope `all` is not denied: the
+  submitted server-owned field is ignored, the stored value is
+  carried over, and the rest of the status lands, exactly as today;
+  stripping is not a denial and produces no denial audit record
+  (section 4). No other path can set these fields regardless of
+  grants: `create` resets status and a spec `update` carries the
+  whole stored status, so even a `status`/`all` holder must use the
+  status route. The may-set decision is part of write evaluation, so
+  for a forwarded write the leader decides it against its refreshed
+  snapshot (above); a follower's snapshot must never determine
+  whether the field is stripped, or a stale follower could resurrect
+  a forged slice or strip a legitimate allocation. The seeded roles
+  preserve today's split (section 5): the `node` role's
+  `status`/`all` on `Node` and `Service` can set both fields, the
+  `agent` role's `status`/`self` cannot.
 - Policy snapshot reads during evaluation never block on Raft: the
   snapshot is in memory, versioned by the revision it was built from,
   and that revision is included in denial audit records (section 4) so
@@ -257,7 +303,9 @@ what.**
 - Denial is `403` with the existing `ClientError::Forbidden` body. The
   message format is stable and parseable:
   `forbidden: identity "<id>" may not <verb> <Kind>[/<name>] (no matching rule)`,
-  with `(history)` appended for time-travel reads. Kindless verbs omit
+  with `(history)` appended for time-travel reads; the `logs` verb
+  uses the same shape verbatim, e.g. `may not logs Pod/<name> (no
+  matching rule)`. Kindless verbs omit
   the kind: `may not plan (no matching rule)`. Watch without a kind
   names the gap: `may not watch all kinds (no matching rule; missing
   watch on <Kind>)`, naming the first missing kind in kind-list order.
@@ -286,7 +334,8 @@ what.**
 - ctl surfaces the 403 message verbatim plus one hint line naming the
   grant that would allow it, e.g.
   `hint: a Binding for identity "alice" to a Role granting get Pod would allow this`
-  (kindless: `granting plan`; watch-all: `granting watch on <Kind>`
+  (kindless: `granting plan`; logs: `granting logs Pod`; watch-all:
+  `granting watch on <Kind>`
   for the missing kind; no hint for the not-ready denial, which is
   transient).
   ctl does not try to read current bindings to explain further: the
@@ -324,7 +373,9 @@ scope `all`, kindless verbs absent):
 - `admin` → built-in `cluster-admin` (section 1; not seeded, code).
 - Subject pattern `node-*` → Role `node`: today's Node row (read all
   kinds latest, create/delete Pod, update Pod/Node, status
-  Pod/Node/Deployment, bind; no watch, audit, plan, or history).
+  Pod/Node/Deployment/Service with scope `all` (so it may set
+  `Node.status.podCidr` and `Service.status.clusterIp`, section 3),
+  bind; no watch, logs, audit, plan, or history).
   Pattern subjects (`<prefix>-*`) exist only for these seeded system
   bindings; user-created Bindings name exact identities, so a wildcard
   subject is never something an operator writes by accident. The
@@ -337,11 +388,15 @@ scope `all`, kindless verbs absent):
   the accepted cost of keeping wildcards out of operator-written
   policy.
 - `agent-a` → Role `agent`: today's Agent row, tightened where the
-  matrix was a known shortcut: read Node/Pod/Deployment/Lease latest,
+  matrix was a known shortcut: read
+  Node/Pod/Deployment/Service/Ingress/Lease latest (the proxy, DNS
+  and Ingress children route and resolve from Service/Ingress),
   create/update own Node and Lease (`self`), status own Node (`self`)
-  and Pods bound to it (`self`). No delete, bind, watch, audit, plan,
-  or history. Other agents get their own exact-identity Binding to the
-  same Role; there is no "any other identity is an agent" rule anymore.
+  and Pods bound to it (`self`) — `self`, not `all`, so its status
+  writes cannot set `Node.status.podCidr` (section 3). No delete,
+  bind, watch, logs, audit, plan, or history. Other agents get their
+  own exact-identity Binding to the same Role; there is no "any other
+  identity is an agent" rule anymore.
 
 What breaks, deliberately:
 
@@ -372,8 +427,11 @@ Landing order (each step leaves the cluster working):
 - **Pure evaluation (fleetr-api#78):** exhaustive matrix tests over
   verbs x kinds x scopes against hand-written expectations, including
   kindless `plan`/`audit` (empty-`kinds` rule allows, kinded rule does
-  not), watch-all (allowed only with `watch`/`all` on every kind, and
-  the denial names the first missing kind), and the section 2
+  not), `logs` (`get Pod` does not allow it, `logs Pod` does not
+  allow `get`, `logs` on a non-`Pod` kind grants nothing, `self`
+  covers only Pods bound to the identity), watch-all (allowed only
+  with `watch`/`all` on every kind, and the denial names the first
+  missing kind), and the section 2
   validation table (each invalid shape rejected, each valid shape
   accepted), plus
   property tests over generated policies: default-deny (empty policy
@@ -393,8 +451,17 @@ Landing order (each step leaves the cluster working):
   (non-`admin` denied `(policy snapshot not ready)` before the first
   snapshot, `admin` allowed, same request allowed once ready); watch
   termination on revocation; history reads denied without the
-  `history` flag; kindless and watch-all denials carry the section 4
-  message shapes.
+  `history` flag; kindless, `logs`, and watch-all denials carry the
+  section 4 message shapes; Pod logs denied to the seeded `node` and
+  `agent` identities and allowed only with a `logs Pod` grant;
+  server-owned fields: an agent's `status`/`self` write to its own
+  Node with a forged or erased `podCidr` lands its other status
+  fields with the stored slice carried over, a `names`-scoped
+  `status` grant is stripped the same way for both `podCidr` and
+  `clusterIp`, a `status`/`all` grant on the kind may set the field,
+  `create` and spec `update` cannot set it even with `status`/`all`,
+  and a forwarded status write's stripping follows the leader's
+  snapshot, not the follower's.
 - **Bootstrap and recovery (fleetr-api#80):** fresh cluster seeds
   exactly once and `admin` creates the first additional Role/Binding;
   seeding is not resurrected — delete or edit a seeded Role/Binding,
@@ -411,8 +478,11 @@ Landing order (each step leaves the cluster working):
   subjects rejected on stored writes; binding change effective
   without restart.
 - **Migration (fleetr#138):** dev-cluster E2E green under seeded
-  policy; agent certificate denied on an admin operation and on
-  another node's Pod status; unknown identity denied everything.
+  policy (including agent Service/Ingress reads and the controller's
+  Service status writes); agent certificate denied on an admin
+  operation, on another node's Pod status, and on Pod logs, and
+  unable to forge or erase its own Node's `podCidr`; unknown identity
+  denied everything.
 - **Denial audit and ctl (fleetr#139):** denial appears in audit with
   identity/verb/kind/name/reason/policy revision; coalescing collapses
   a burst into one record with a count; ctl error text asserted
