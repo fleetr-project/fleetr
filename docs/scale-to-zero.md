@@ -61,15 +61,21 @@ count the same way: a request routed to a backend Service is activity
 for that Service, whether it is served, held (section 3), or refused
 because the backend is asleep-but-waking past the hold cap.
 
-The agent publishes a per-Service activity report on every tick through
-the existing status path (its own Node's status; fleetr#141 owns the
-exact field shape, and a companion fleetr-api type change if one is
-needed), whether or not anything changed. Each report carries three
-distinct times, and conflating them is a bug:
+The agent publishes a per-Service activity report through the existing
+status path, in its own Node's `status.serviceActivity`
+(fleetr#141). The report is generated on every tick; it is written
+on the first tick after new activity or a reporting-set change, and
+otherwise once per second as a heartbeat -- rewriting the Node
+status on every 200 ms tick would churn revisions and audit just to
+advance `reportedAtMs`, and a 1 s heartbeat is well under the 5 s
+minimum idle window the freshness bound below is judged against.
+Each report carries three distinct times, and conflating them is a
+bug:
 
-- `reportedAtMs`: when this report was generated. It advances every
-  tick even if no connection ever arrives; it is the reporting path's
-  heartbeat, and it alone decides report freshness.
+- `reportedAtMs`: when this report was generated. It advances with
+  every published heartbeat even if no connection ever arrives; it
+  is the reporting path's heartbeat, and it alone decides report
+  freshness.
 - per Service, `lastConnectionMs`: the last accepted connection, or
   `0` for "this agent is reporting this Service and has never seen a
   connection to it". A Service absent from the report means "not
@@ -90,10 +96,16 @@ the Deployment's `template.labels`, over every fresh report covering
 that Service. Times are wall-clock milliseconds; agent clock skew is
 bounded by the same assumption the Lease already makes, and any report
 time in the controller's future is clamped to `now_ms` rather than
-trusted. Publishing every tick only satisfies the freshness bound if
-the agent tick is well under the minimum idle window; fleetr#141
-must keep it so, or reports go stale between ticks and nothing ever
-sleeps (fail-awake, but useless).
+trusted. The publish cadence only satisfies the freshness bound
+while it stays well under the minimum idle window (1 s heartbeat
+against a 5 s minimum, above); a slower cadence would let reports
+go stale between publishes and nothing would ever sleep
+(fail-awake, but useless). A Service is reported only while the
+agent holds a bound proxy listener for it, and the controller
+requires a fresh report covering *every* Service matched to a
+Deployment before it trusts idleness: a matched Service nobody is
+reporting is unknown, and unknown is never idle (a fresh connection
+on a covered Service still wakes, below).
 
 **Never-connected baseline.** A Service nobody has connected to still
 needs an idle clock. The Deployment's idle-since time is

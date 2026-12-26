@@ -41,6 +41,14 @@
 //! the agent clears the controller, like the proxy and DNS, so a
 //! partitioned or unaddressed Node stops answering from stale state.
 //!
+//! Activity (fleetr#141, docs/scale-to-zero.md section 2): a request
+//! that matches a rule is recorded as activity for its backend
+//! Service in the shared [`crate::proxy::ActivityTracker`], whether
+//! it is served, or refused `503` because the backend has no ready
+//! endpoint (an asleep backend's wake signal must not depend on the
+//! proxy seeing a connection the Ingress never dialled). Unmatched
+//! requests (`404`) are activity for nothing.
+//!
 //! shortcut: request paths are matched raw, without percent-decoding, and
 //! a rule path is a literal prefix; revisit if a workload routes on
 //! encoded paths. shortcut: the proxied connection has no idle timeout,
@@ -49,6 +57,7 @@
 //! first-response waits are bounded, which covers the dead-backend cases
 //! the design names.
 
+use crate::proxy::{now_ms, ActivityTracker};
 use fleetr_api::types::{Ingress, IngressRule, Protocol, Service};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -440,6 +449,9 @@ impl TlsListener {
 struct Snapshot {
     ingresses: Vec<Ingress>,
     services: Vec<Service>,
+    /// Shared with the Service proxy; survives snapshot swaps and
+    /// clears (the proxy owns forgetting activity on a fence).
+    activity: Arc<ActivityTracker>,
 }
 
 /// The agent's Ingress listener. Owned by the agent loop; reconciled
@@ -464,10 +476,24 @@ impl IngressController {
     /// A controller binding the HTTP `bind` and the TLS listener, each
     /// independently optional.
     pub fn new(bind: Option<SocketAddr>, tls: Option<TlsListener>) -> Self {
+        Self::with_activity(bind, tls, Arc::new(ActivityTracker::new()))
+    }
+
+    /// A controller recording routed-request activity into the
+    /// shared `activity` tracker (the agent shares one with the
+    /// Service proxy).
+    pub fn with_activity(
+        bind: Option<SocketAddr>,
+        tls: Option<TlsListener>,
+        activity: Arc<ActivityTracker>,
+    ) -> Self {
         IngressController {
             bind,
             tls,
-            state: Arc::new(RwLock::new(Snapshot::default())),
+            state: Arc::new(RwLock::new(Snapshot {
+                activity,
+                ..Snapshot::default()
+            })),
             task: None,
             tls_task: None,
             bound: None,
@@ -509,7 +535,12 @@ impl IngressController {
         }
         self.bound = None;
         self.tls_bound = None;
-        *self.state.write().unwrap() = Snapshot::default();
+        let mut state = self.state.write().unwrap();
+        let activity = state.activity.clone();
+        *state = Snapshot {
+            activity,
+            ..Snapshot::default()
+        };
     }
 
     /// One reconcile pass over the live Ingress and Service lists: swap
@@ -523,10 +554,15 @@ impl IngressController {
         if let Some(tls) = &mut self.tls {
             tls.reload_if_changed();
         }
-        *self.state.write().unwrap() = Snapshot {
-            ingresses: ingresses.to_vec(),
-            services: services.to_vec(),
-        };
+        {
+            let mut state = self.state.write().unwrap();
+            let activity = state.activity.clone();
+            *state = Snapshot {
+                ingresses: ingresses.to_vec(),
+                services: services.to_vec(),
+                activity,
+            };
+        }
         if self.task.is_none() {
             if let Some(bind) = self.bind {
                 if let Some(listener) = try_bind(bind, "Ingress", &mut self.bind_error).await {
@@ -980,6 +1016,12 @@ where
         .await;
         return;
     };
+    // Activity before the backend check: a request refused because
+    // the backend has no ready endpoint still counts (and is the
+    // wake signal when the backend is asleep).
+    snapshot
+        .activity
+        .record_connection(&rule.backend_service, now_ms());
     let addr = match backend(&snapshot.services, rule) {
         Ok(addr) => addr,
         Err(why) => {
@@ -1940,5 +1982,47 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+    }
+
+    /// A routed request is activity for its backend Service even
+    /// when refused `503` for lack of a ready endpoint (the asleep
+    /// wake signal, fleetr#141); an unmatched request records
+    /// nothing.
+    #[tokio::test]
+    async fn routed_request_is_activity_even_when_backend_has_no_endpoint() {
+        let services = vec![service("web", Some("127.0.0.1"), 8080, vec![])];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", 8080)],
+        )];
+        let activity = Arc::new(ActivityTracker::new());
+        let mut controller = IngressController::with_activity(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            activity.clone(),
+        );
+        controller.reconcile(&ingresses, &services).await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let out = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: other.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("404 Not Found"), "{out}");
+        assert!(
+            activity.report(now_ms()).0.services.is_empty(),
+            "unmatched request is activity for nothing"
+        );
+        let out = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("503 Service Unavailable"), "{out}");
+        let report = activity.report(now_ms()).0;
+        assert!(
+            report.services["web"].last_connection_ms > 0,
+            "refused routed request must be recorded: {report:?}"
+        );
     }
 }

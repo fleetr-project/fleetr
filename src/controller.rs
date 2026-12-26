@@ -25,7 +25,7 @@ use fleetr_api::types::{
     lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress,
     Lease, Node, Pod, Service, Volume, VolumeClaim,
 };
-use fleetr_ctrl::{reconcile, Action, State};
+use fleetr_ctrl::{reconcile, Action, ScaleToZeroInput, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -323,6 +323,111 @@ fn service_status_steps(s: &State, cfg: &ServiceCidrConfig) -> Vec<Step> {
     steps
 }
 
+/// Aggregate the agents' per-Service activity reports
+/// (`status.serviceActivity`, fleetr#141) into reconcile's
+/// per-Deployment scale-to-zero inputs (docs/scale-to-zero.md
+/// section 2). Pure; `now_ms` is the leader's clock.
+///
+/// Only opted-in Deployments get an input. A Service counts for a
+/// Deployment when its selector is a subset of the Deployment's
+/// template labels, unless it also matches another opted-in
+/// Deployment -- ambiguous activity counts for neither. A report
+/// is fresh when its heartbeat (`reportedAtMs`) is within the
+/// Deployment's idle window; stale reports are ignored entirely,
+/// so a dead Node neither blocks scale-down nor contributes
+/// activity. Report times in the leader's future are clamped to
+/// `now_ms` rather than trusted (agent clock skew).
+///
+/// `fresh_reports` requires positive evidence for *every* matched
+/// Service -- at least one fresh report covering each -- because
+/// idleness of a Service nobody is reporting is unknown, and
+/// missing data is never idle. `last_activity_ms` still comes from
+/// any fresh covering report, so a connection wakes an asleep
+/// Deployment even while another of its Services is uncovered.
+/// `idle_since_ms` is `max(last activity, latest observedSinceMs)`
+/// over the fresh covering reports, and only when coverage is
+/// complete: absence of connections is proven only for the
+/// interval every current reporter was watching.
+fn aggregate_activity(
+    deployments: &[Deployment],
+    services: &[Service],
+    nodes: &[Node],
+    now_ms: u64,
+) -> BTreeMap<String, ScaleToZeroInput> {
+    let opted: Vec<&Deployment> = deployments
+        .iter()
+        .filter(|d| d.spec.scale_to_zero.is_some())
+        .collect();
+    let matches = |svc: &Service, d: &Deployment| {
+        svc.spec
+            .selector
+            .iter()
+            .all(|(k, v)| d.spec.template.labels.get(k) == Some(v))
+    };
+    let mut out = BTreeMap::new();
+    for deployment in &opted {
+        let idle_after_seconds = deployment
+            .spec
+            .scale_to_zero
+            .as_ref()
+            .map(|stz| stz.idle_after_seconds)
+            .unwrap_or(0);
+        // Validation bounds this to 5..=86400; clamp defensively so
+        // a hand-built object cannot make every report stale (or
+        // fresh forever) by arithmetic accident.
+        let window_ms = idle_after_seconds.clamp(0, 86_400) as u64 * 1_000;
+        let matched: Vec<&Service> = services
+            .iter()
+            .filter(|svc| matches(svc, deployment))
+            .filter(|svc| {
+                opted
+                    .iter()
+                    .filter(|other| {
+                        other.metadata.name != deployment.metadata.name && matches(svc, other)
+                    })
+                    .count()
+                    == 0
+            })
+            .collect();
+        let mut last_activity_ms: Option<u64> = None;
+        let mut latest_observed_since_ms: u64 = 0;
+        let mut covered = !matched.is_empty();
+        for svc in &matched {
+            let mut svc_covered = false;
+            for node in nodes {
+                let Some(report) = &node.status.service_activity else {
+                    continue;
+                };
+                let reported_at = report.reported_at_ms.min(now_ms);
+                if now_ms - reported_at > window_ms {
+                    continue; // stale heartbeat: ignored entirely
+                }
+                let Some(activity) = report.services.get(&svc.metadata.name) else {
+                    continue;
+                };
+                svc_covered = true;
+                if activity.last_connection_ms > 0 {
+                    let last = activity.last_connection_ms.min(now_ms);
+                    last_activity_ms = Some(last_activity_ms.map_or(last, |cur| cur.max(last)));
+                }
+                latest_observed_since_ms =
+                    latest_observed_since_ms.max(activity.observed_since_ms.min(now_ms));
+            }
+            covered &= svc_covered;
+        }
+        out.insert(
+            deployment.metadata.name.clone(),
+            ScaleToZeroInput {
+                last_activity_ms,
+                idle_since_ms: covered
+                    .then(|| last_activity_ms.unwrap_or(0).max(latest_observed_since_ms)),
+                fresh_reports: covered,
+            },
+        );
+    }
+    out
+}
+
 /// Node lease times on the leader's clock. See the module docs.
 #[derive(Debug, Default)]
 pub struct LeaseTracker {
@@ -411,6 +516,7 @@ pub async fn run_pass(
     let (services, _) = client.list::<Service>(At::Latest).await?;
     let (ingresses, _) = client.list::<Ingress>(At::Latest).await?;
     tracker.observe(&nodes, &leases, now_ms);
+    let activity = aggregate_activity(&deployments, &services, &nodes, now_ms);
     let state = State {
         created_revs: created_revs(&deployments),
         deployments,
@@ -423,10 +529,11 @@ pub async fn run_pass(
         leases: tracker.leases(),
         now_ms,
         lease_ttl_ms,
-        // fleetr#141 fills this from the agents' activity reports; until
-        // then no Deployment has activity data, which fails awake and
-        // never wakes (docs/scale-to-zero.md section 2).
-        activity: BTreeMap::new(),
+        // Aggregated from the agents' activity reports
+        // (fleetr#141); a Deployment with no fresh covering report
+        // fails awake and never wakes (docs/scale-to-zero.md
+        // section 2).
+        activity,
     };
     let reason = Some("controller");
     let mut report = PassReport::default();
@@ -568,6 +675,7 @@ mod tests {
                 // slice assignment plan no AssignPodCidr step.
                 pod_cidr: Some("10.244.0.0/24".into()),
                 address: None,
+                service_activity: None,
             },
         }
     }
@@ -1758,5 +1866,170 @@ mod tests {
         assert_eq!(t.leases()["n1"], 1_000);
         t.reset();
         assert!(t.leases().is_empty());
+    }
+
+    fn opted_deployment(name: &str, idle_after_seconds: i64) -> Deployment {
+        let mut d = deployment(2);
+        d.metadata.name = name.into();
+        let labels: BTreeMap<String, String> = [("app".to_string(), name.to_string())].into();
+        d.spec.selector = labels.clone();
+        d.spec.template.labels = labels;
+        d.spec.scale_to_zero = Some(fleetr_api::types::ScaleToZero {
+            idle_after_seconds,
+            wake_replicas: 1,
+        });
+        d
+    }
+
+    fn reporting_node(name: &str, reported_at_ms: u64, services: &[(&str, u64, u64)]) -> Node {
+        let mut n = node(name, 1);
+        n.status.service_activity = Some(fleetr_api::types::ServiceActivityReport {
+            reported_at_ms,
+            services: services
+                .iter()
+                .map(|(svc, last, observed)| {
+                    (
+                        svc.to_string(),
+                        fleetr_api::types::ServiceActivity {
+                            last_connection_ms: *last,
+                            observed_since_ms: *observed,
+                        },
+                    )
+                })
+                .collect(),
+        });
+        n
+    }
+
+    /// Aggregation (fleetr#141, fake clock): fresh reports across
+    /// Nodes combine (latest connection wins, latest observed-since
+    /// is the baseline), a never-connected Service's idle clock is
+    /// its observed-since, and future report times clamp to now.
+    #[test]
+    fn activity_aggregation_combines_fresh_reports() {
+        let deployments = vec![opted_deployment("web", 60)];
+        let services = vec![service("web")];
+        // n1 saw a connection at 40_000; n2 started observing at
+        // 50_000 and never saw one. Idle-since is the later of the
+        // two: absence is only proven while every reporter watched.
+        let nodes = vec![
+            reporting_node("n1", 99_000, &[("web", 40_000, 10_000)]),
+            reporting_node("n2", 98_000, &[("web", 0, 50_000)]),
+        ];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(
+            out["web"],
+            ScaleToZeroInput {
+                last_activity_ms: Some(40_000),
+                idle_since_ms: Some(50_000),
+                fresh_reports: true,
+            }
+        );
+        // Never connected anywhere: no activity, idle since the
+        // latest observed-since.
+        let nodes = vec![
+            reporting_node("n1", 99_000, &[("web", 0, 10_000)]),
+            reporting_node("n2", 99_000, &[("web", 0, 50_000)]),
+        ];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(out["web"].last_activity_ms, None);
+        assert_eq!(out["web"].idle_since_ms, Some(50_000));
+        assert!(out["web"].fresh_reports);
+        // An agent clock ahead of the leader: times clamp to now,
+        // never trusted into the future.
+        let nodes = vec![reporting_node("n1", 200_000, &[("web", 190_000, 180_000)])];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(out["web"].last_activity_ms, Some(100_000));
+        assert_eq!(out["web"].idle_since_ms, Some(100_000));
+        assert!(out["web"].fresh_reports);
+    }
+
+    /// Missing/stale data is never idle (fleetr#141): no report, a
+    /// stale heartbeat, a Service absent from fresh reports, no
+    /// Service at all, and an ambiguous Service all fail awake --
+    /// while a fresh connection still wakes even when another
+    /// matched Service is uncovered.
+    #[test]
+    fn activity_aggregation_fails_awake_without_fresh_coverage() {
+        let deployments = vec![opted_deployment("web", 60)];
+        let services = vec![service("web")];
+        // No report at all.
+        let out = aggregate_activity(&deployments, &services, &[node("n1", 1)], 100_000);
+        assert_eq!(out["web"], ScaleToZeroInput::default());
+        // Stale heartbeat (reported 61 s ago, window 60 s): ignored
+        // entirely, including its old connection.
+        let nodes = vec![reporting_node("n1", 39_000, &[("web", 38_000, 1_000)])];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(out["web"], ScaleToZeroInput::default());
+        // Exactly at the freshness bound is fresh.
+        let nodes = vec![reporting_node("n1", 40_000, &[("web", 0, 1_000)])];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert!(out["web"].fresh_reports);
+        assert_eq!(out["web"].idle_since_ms, Some(1_000));
+        // Fresh report, but the Service is absent from it: not
+        // reporting is not never-connected.
+        let nodes = vec![reporting_node("n1", 99_000, &[("api", 0, 1_000)])];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(out["web"], ScaleToZeroInput::default());
+        // No Service selects the Deployment: no sleep.
+        let out = aggregate_activity(
+            &deployments,
+            &[],
+            &[reporting_node("n1", 99_000, &[("web", 0, 1_000)])],
+            100_000,
+        );
+        assert_eq!(out["web"], ScaleToZeroInput::default());
+        // A second matched Service nobody reports: coverage is
+        // incomplete, so no idle-since -- but a fresh connection on
+        // the covered Service is still activity (the wake signal).
+        let mut extra = service("web-admin");
+        extra.spec.selector = [("app".to_string(), "web".to_string())].into();
+        let services = vec![service("web"), extra];
+        let nodes = vec![reporting_node("n1", 99_000, &[("web", 95_000, 1_000)])];
+        let out = aggregate_activity(&deployments, &services, &nodes, 100_000);
+        assert_eq!(out["web"].last_activity_ms, Some(95_000));
+        assert_eq!(out["web"].idle_since_ms, None);
+        assert!(!out["web"].fresh_reports);
+        // Not opted in: no input at all.
+        let out = aggregate_activity(&[deployment(2)], &services, &nodes, 100_000);
+        assert!(out.is_empty());
+    }
+
+    /// A Service whose selector matches two opted-in Deployments
+    /// counts for neither (fleetr#141): guessing which one its
+    /// traffic wakes or keeps awake would be wrong half the time.
+    #[test]
+    fn activity_aggregation_ignores_ambiguous_services() {
+        let mut web = opted_deployment("web", 60);
+        web.spec
+            .template
+            .labels
+            .insert("tier".into(), "front".into());
+        let mut api = opted_deployment("api", 60);
+        api.spec
+            .template
+            .labels
+            .insert("tier".into(), "front".into());
+        let mut shared = service("shared");
+        shared.spec.selector = [("tier".to_string(), "front".to_string())].into();
+        let services = vec![service("web"), service("api"), shared];
+        let nodes = vec![reporting_node(
+            "n1",
+            99_000,
+            &[
+                ("web", 0, 1_000),
+                ("api", 0, 1_000),
+                ("shared", 98_000, 1_000),
+            ],
+        )];
+        let out = aggregate_activity(&[web, api], &services, &nodes, 100_000);
+        // Each Deployment is covered by its own Service only; the
+        // shared Service's recent connection is activity for
+        // neither and does not delay either idle clock.
+        for name in ["web", "api"] {
+            assert_eq!(out[name].last_activity_ms, None, "{name}");
+            assert_eq!(out[name].idle_since_ms, Some(1_000), "{name}");
+            assert!(out[name].fresh_reports, "{name}");
+        }
     }
 }
