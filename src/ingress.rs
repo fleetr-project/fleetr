@@ -23,6 +23,13 @@
 //! keeps serving alongside HTTPS -- no redirect -- so existing clients
 //! and health checks do not break when a certificate appears; the
 //! operator (or a load balancer in front) decides when HTTP closes.
+//! Rotation (fleetr#136): each reconcile re-reads the PEM files and, when
+//! their contents changed, swaps the certificate set atomically behind
+//! the live listener -- new handshakes present the new certificate,
+//! established connections finish on the old one, and an invalid
+//! replacement (garbage PEM, mismatched key, wrong-host leaf, a file
+//! briefly missing mid-rotation) keeps serving the old certificate and
+//! logs the error on change until a valid set appears.
 //! No HTTP/2 (ALPN offers only `http/1.1`) or websockets beyond plain
 //! proxying in this phase.
 //!
@@ -150,7 +157,10 @@ fn select_cert<'a, T>(certs: &'a [(String, T)], sni: Option<&str>) -> Option<&'a
 
 /// SNI certificate selection for the TLS listener (see [`select_cert`]).
 struct SniResolver {
-    certs: Vec<(String, Arc<CertifiedKey>)>,
+    /// Shared with [`TlsListener`] so rotation swaps the set behind the
+    /// live listener; a handshake clones the selected key out, so a swap
+    /// never disturbs a connection already established.
+    certs: Arc<RwLock<CertSet>>,
 }
 
 impl fmt::Debug for SniResolver {
@@ -158,7 +168,13 @@ impl fmt::Debug for SniResolver {
         f.debug_struct("SniResolver")
             .field(
                 "hosts",
-                &self.certs.iter().map(|(h, _)| h).collect::<Vec<_>>(),
+                &self
+                    .certs
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .map(|(h, _)| h)
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -166,37 +182,60 @@ impl fmt::Debug for SniResolver {
 
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        select_cert(&self.certs, hello.server_name()).cloned()
+        let certs = self.certs.read().unwrap();
+        select_cert(&certs, hello.server_name()).cloned()
     }
 }
 
-/// Load every spec's PEM files into one rustls server config (rustls
-/// defaults: TLS 1.2 and 1.3, ALPN `http/1.1` only). `Ok(None)` when no
-/// certificate is configured. Every failure names the host and file, so
-/// a typo is a startup error, not a silently missing HTTPS listener.
-/// The leaf's SANs must cover the configured host: pairing a host with
-/// another host's certificate is exactly the mistake this catches.
-pub fn load_tls(specs: &[TlsCertSpec]) -> Result<Option<Arc<ServerConfig>>, String> {
-    if specs.is_empty() {
-        return Ok(None);
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut certs: Vec<(String, Arc<CertifiedKey>)> = Vec::new();
-    for spec in specs {
+/// The PEM file contents behind one spec set, in spec order:
+/// `(certificate chain, private key)` per spec. Rotation compares these
+/// bytes, so a rewrite with identical contents is not a reload and a
+/// same-size replacement within one mtime tick still is.
+type CertFiles = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One validated certificate set: `(host pattern, certificate)` per
+/// spec, swapped whole on rotation.
+type CertSet = Vec<(String, Arc<CertifiedKey>)>;
+
+/// Read every spec's PEM files. Every failure names the host and file.
+fn read_cert_files(specs: &[TlsCertSpec]) -> Result<CertFiles, String> {
+    specs
+        .iter()
+        .map(|spec| {
+            let cert_pem = std::fs::read(&spec.cert_path).map_err(|e| {
+                format!(
+                    "Ingress TLS {}: cannot read {}: {e}",
+                    spec.host,
+                    spec.cert_path.display()
+                )
+            })?;
+            let key_pem = std::fs::read(&spec.key_path).map_err(|e| {
+                format!(
+                    "Ingress TLS {}: cannot read {}: {e}",
+                    spec.host,
+                    spec.key_path.display()
+                )
+            })?;
+            Ok((cert_pem, key_pem))
+        })
+        .collect()
+}
+
+/// Parse and validate one spec set's PEM contents. The leaf's SANs must
+/// cover the configured host: pairing a host with another host's
+/// certificate is exactly the mistake this catches, at startup and on
+/// every rotation alike.
+fn parse_certs(specs: &[TlsCertSpec], files: &CertFiles) -> Result<CertSet, String> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut certs: CertSet = Vec::new();
+    for (spec, (cert_pem, key_pem)) in specs.iter().zip(files) {
         if certs.iter().any(|(host, _)| host == &spec.host) {
             return Err(format!(
                 "duplicate --ingress-tls-cert for host {}",
                 spec.host
             ));
         }
-        let cert_pem = std::fs::read(&spec.cert_path).map_err(|e| {
-            format!(
-                "Ingress TLS {}: cannot read {}: {e}",
-                spec.host,
-                spec.cert_path.display()
-            )
-        })?;
-        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
             .collect::<Result<_, _>>()
             .map_err(|e| {
                 format!(
@@ -247,14 +286,7 @@ pub fn load_tls(specs: &[TlsCertSpec]) -> Result<Option<Arc<ServerConfig>>, Stri
                 }
             ));
         }
-        let key_pem = std::fs::read(&spec.key_path).map_err(|e| {
-            format!(
-                "Ingress TLS {}: cannot read {}: {e}",
-                spec.host,
-                spec.key_path.display()
-            )
-        })?;
-        let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
             format!(
                 "Ingress TLS {}: {} is not a PEM private key: {e}",
                 spec.host,
@@ -274,19 +306,132 @@ pub fn load_tls(specs: &[TlsCertSpec]) -> Result<Option<Arc<ServerConfig>>, Stri
         })?;
         certs.push((spec.host.clone(), Arc::new(certified)));
     }
+    Ok(certs)
+}
+
+/// One rustls server config over a shared, swappable certificate set
+/// (rustls defaults: TLS 1.2 and 1.3, ALPN `http/1.1` only).
+fn server_config(certs: Arc<RwLock<CertSet>>) -> Result<Arc<ServerConfig>, String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("Ingress TLS: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SniResolver { certs }));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Some(Arc::new(config)))
+    Ok(Arc::new(config))
 }
 
-/// The TLS listener the controller binds alongside the HTTP one.
+/// Load every spec's PEM files into one rustls server config. `Ok(None)`
+/// when no certificate is configured. Every failure names the host and
+/// file, so a typo is a startup error, not a silently missing HTTPS
+/// listener. The agent itself uses [`TlsListener::load`], which keeps
+/// the specs for rotation; this stays as the CLI's startup validation.
+pub fn load_tls(specs: &[TlsCertSpec]) -> Result<Option<Arc<ServerConfig>>, String> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let files = read_cert_files(specs)?;
+    let certs = parse_certs(specs, &files)?;
+    Ok(Some(server_config(Arc::new(RwLock::new(certs)))?))
+}
+
+/// What one rotation check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    /// File contents identical to the loaded set; nothing swapped.
+    Unchanged,
+    /// A changed, valid set replaced the old one atomically.
+    Reloaded,
+    /// A changed set failed validation (or a file could not be read);
+    /// the old certificate keeps serving. See
+    /// [`IngressController::tls_reload_error`].
+    Rejected,
+}
+
+/// The TLS listener the controller binds alongside the HTTP one, with
+/// the specs it was loaded from so each reconcile can rotate the
+/// certificate set behind the live listener (fleetr#136).
 pub struct TlsListener {
     pub bind: SocketAddr,
-    pub config: Arc<ServerConfig>,
+    config: Arc<ServerConfig>,
+    specs: Vec<TlsCertSpec>,
+    /// The live set, shared with the config's SNI resolver.
+    certs: Arc<RwLock<CertSet>>,
+    /// File contents the live set was parsed from.
+    loaded: CertFiles,
+    /// Last rejected rotation's error, logged on change only.
+    reload_error: Option<String>,
+}
+
+impl TlsListener {
+    /// Load the specs' PEM files for a listener on `bind`. `Ok(None)`
+    /// when no certificate is configured; failures name host and file,
+    /// exactly as [`load_tls`].
+    pub fn load(bind: SocketAddr, specs: &[TlsCertSpec]) -> Result<Option<TlsListener>, String> {
+        if specs.is_empty() {
+            return Ok(None);
+        }
+        let loaded = read_cert_files(specs)?;
+        let certs = Arc::new(RwLock::new(parse_certs(specs, &loaded)?));
+        Ok(Some(TlsListener {
+            bind,
+            config: server_config(certs.clone())?,
+            specs: specs.to_vec(),
+            certs,
+            loaded,
+            reload_error: None,
+        }))
+    }
+
+    /// One rotation check: re-read the PEM files and, when their
+    /// contents changed, validate the whole new set and swap it in
+    /// atomically -- the listener, its address and established
+    /// connections are untouched, and new handshakes present the new
+    /// certificate. An invalid or unreadable replacement keeps the old
+    /// set serving and records the error (logged on change, retried
+    /// next reconcile), so a half-finished rotation -- certificate
+    /// replaced, key not yet -- never takes HTTPS down.
+    pub fn reload_if_changed(&mut self) -> Reload {
+        let files = match read_cert_files(&self.specs) {
+            Ok(files) => files,
+            Err(e) => return self.reject(e),
+        };
+        if files == self.loaded {
+            if self.reload_error.take().is_some() {
+                eprintln!(
+                    "fleetr agent: Ingress TLS certificate files match the \
+                     loaded set again; serving it"
+                );
+            }
+            return Reload::Unchanged;
+        }
+        match parse_certs(&self.specs, &files) {
+            Ok(certs) => {
+                *self.certs.write().unwrap() = certs;
+                self.loaded = files;
+                self.reload_error = None;
+                let hosts: Vec<&str> = self.specs.iter().map(|s| s.host.as_str()).collect();
+                eprintln!(
+                    "fleetr agent: Ingress TLS certificate reloaded for {}",
+                    hosts.join(", ")
+                );
+                Reload::Reloaded
+            }
+            Err(e) => self.reject(e),
+        }
+    }
+
+    fn reject(&mut self, error: String) -> Reload {
+        if self.reload_error.as_deref() != Some(&error) {
+            eprintln!(
+                "fleetr agent: {error}; keeping the previous Ingress TLS \
+                 certificate and retrying on the next tick"
+            );
+            self.reload_error = Some(error);
+        }
+        Reload::Rejected
+    }
 }
 
 /// The live routing state one connection reads, swapped whole by each
@@ -342,6 +487,15 @@ impl IngressController {
         self.tls_bound
     }
 
+    /// The last rejected certificate rotation's error, if the files on
+    /// disk currently hold a set that failed validation while the
+    /// previous certificate keeps serving (fleetr#136).
+    pub fn tls_reload_error(&self) -> Option<&str> {
+        self.tls
+            .as_ref()
+            .and_then(|tls| tls.reload_error.as_deref())
+    }
+
     /// Close the listeners and forget the routing snapshot (lease
     /// fenced, network lost, shutdown). Established connections are
     /// separate tasks and finish on their own; new connections are
@@ -364,6 +518,11 @@ impl IngressController {
     /// and retried next tick, because Pods must keep running while an
     /// Ingress port is taken.
     pub async fn reconcile(&mut self, ingresses: &[Ingress], services: &[Service]) {
+        // Certificate rotation first, so a reconcile that also binds
+        // the listener binds it with the current files (fleetr#136).
+        if let Some(tls) = &mut self.tls {
+            tls.reload_if_changed();
+        }
         *self.state.write().unwrap() = Snapshot {
             ingresses: ingresses.to_vec(),
             services: services.to_vec(),
@@ -1571,14 +1730,11 @@ mod tests {
         )];
         let ca = test_ca();
         let spec = tls_spec("e2e", &ca, "shop.example.com");
-        let config = load_tls(&[spec]).unwrap().expect("TLS configured");
-        let mut controller = IngressController::new(
-            Some("127.0.0.1:0".parse().unwrap()),
-            Some(TlsListener {
-                bind: "127.0.0.1:0".parse().unwrap(),
-                config,
-            }),
-        );
+        let tls = TlsListener::load("127.0.0.1:0".parse().unwrap(), &[spec])
+            .unwrap()
+            .expect("TLS configured");
+        let mut controller =
+            IngressController::new(Some("127.0.0.1:0".parse().unwrap()), Some(tls));
         controller.reconcile(&ingresses, &services).await;
         let http_addr = controller.bound_addr().unwrap();
         let tls_addr = controller.tls_bound_addr().expect("TLS listener bound");
@@ -1656,5 +1812,133 @@ mod tests {
         controller.clear();
         assert_eq!(controller.tls_bound_addr(), None);
         assert!(TcpStream::connect(tls_addr).await.is_err());
+    }
+
+    /// Replace the PEM files behind `spec` with a fresh leaf for its
+    /// host from `ca` -- an operator rotating the certificate.
+    fn rotate_leaf(spec: &TlsCertSpec, ca: &fleetr_pki::Ca) {
+        let leaf = ca
+            .issue_with(
+                &spec.host,
+                fleetr_pki::Usage::Server,
+                std::time::SystemTime::now(),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        let pem = leaf.to_pem();
+        let split = pem.find("-----BEGIN PRIVATE KEY-----").unwrap();
+        std::fs::write(&spec.cert_path, &pem[..split]).unwrap();
+        std::fs::write(&spec.key_path, &pem[split..]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_certificate_rotation_reloads_without_dropping_the_listener() {
+        let web_addr = backend_server("web").await;
+        let services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            web_addr.port(),
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", web_addr.port())],
+        )];
+        // Two CAs, so which certificate is presented is observable by
+        // which client can verify it -- not by trusting a log line.
+        let ca_old = test_ca();
+        let ca_new = test_ca();
+        let spec = tls_spec("rotate", &ca_old, "shop.example.com");
+        let tls = TlsListener::load("127.0.0.1:0".parse().unwrap(), std::slice::from_ref(&spec))
+            .unwrap()
+            .expect("TLS configured");
+        let mut controller = IngressController::new(None, Some(tls));
+        controller.reconcile(&ingresses, &services).await;
+        let tls_addr = controller.tls_bound_addr().expect("TLS listener bound");
+        let shop: rustls_pki_types::ServerName<'static> = "shop.example.com".try_into().unwrap();
+        let get = "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n";
+        let out = https_request(tls_addr, &tls_client(&ca_old), shop.clone(), get)
+            .await
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+        assert_eq!(controller.tls_reload_error(), None);
+
+        // An established connection, opened on the old certificate and
+        // held across the rotation, still finishes its request.
+        let tcp = TcpStream::connect(tls_addr).await.unwrap();
+        let mut inflight = tls_client(&ca_old)
+            .connect(shop.clone(), tcp)
+            .await
+            .unwrap();
+
+        // Rotate to a certificate from the other CA: the next reconcile
+        // presents it on the same listener address, and the old CA no
+        // longer verifies what is presented.
+        rotate_leaf(&spec, &ca_new);
+        controller.reconcile(&ingresses, &services).await;
+        assert_eq!(controller.tls_bound_addr(), Some(tls_addr));
+        assert_eq!(controller.tls_reload_error(), None);
+        let out = https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
+            .await
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+        assert!(
+            https_request(tls_addr, &tls_client(&ca_old), shop.clone(), get)
+                .await
+                .is_err(),
+            "the old certificate must no longer be presented"
+        );
+        inflight.write_all(get.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        tokio::time::timeout(Duration::from_secs(5), inflight.read_to_string(&mut out))
+            .await
+            .expect("in-flight connection must not hang")
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+
+        // A reconcile with unchanged files swaps nothing.
+        controller.reconcile(&ingresses, &services).await;
+        assert_eq!(controller.tls_reload_error(), None);
+        assert!(
+            https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
+                .await
+                .is_ok()
+        );
+
+        // An invalid replacement is rejected and the current
+        // certificate keeps serving, with the error surfaced.
+        std::fs::write(&spec.cert_path, "not a pem\n").unwrap();
+        controller.reconcile(&ingresses, &services).await;
+        let err = controller
+            .tls_reload_error()
+            .expect("rejected rotation surfaces its error");
+        assert!(err.contains("shop.example.com"), "{err}");
+        let out = https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
+            .await
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
+
+        // A half-finished rotation (new certificate, stale key) is
+        // rejected the same way.
+        rotate_leaf(&spec, &ca_old);
+        std::fs::write(&spec.key_path, "not a pem\n").unwrap();
+        controller.reconcile(&ingresses, &services).await;
+        assert!(controller.tls_reload_error().is_some());
+        assert!(
+            https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
+                .await
+                .is_ok()
+        );
+
+        // Completing the rotation recovers: error cleared, the new
+        // certificate presented, still the same listener.
+        rotate_leaf(&spec, &ca_old);
+        controller.reconcile(&ingresses, &services).await;
+        assert_eq!(controller.tls_bound_addr(), Some(tls_addr));
+        assert_eq!(controller.tls_reload_error(), None);
+        let out = https_request(tls_addr, &tls_client(&ca_old), shop, get)
+            .await
+            .unwrap();
+        assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
     }
 }

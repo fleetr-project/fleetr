@@ -432,8 +432,15 @@ behaviour below is what the code does.
   only `http/1.1`. Plain HTTP keeps serving alongside HTTPS, with
   **no redirect**, so existing clients and health checks do not
   break when a certificate appears; closing HTTP is the operator's
-  (or a fronting load balancer's) call. Certificate rotation/reload
-  without dropping the listener is fleetr#136; ACME issuance, mTLS
+  (or a fronting load balancer's) call. Certificate rotation
+  (fleetr#136): replacing the PEM files takes effect on the next agent
+  tick -- the new set is validated whole and swapped atomically behind
+  the live listener, so new handshakes present the new certificate,
+  established connections finish on the old one, and the listener never
+  closes; an invalid replacement (garbage PEM, mismatched key,
+  wrong-host leaf, a file briefly missing mid-rotation) keeps the old
+  certificate serving and logs the error until a valid set appears.
+  ACME issuance, mTLS
   to backends, and client-cert auth are out of scope. HTTP/2 and
   websockets are out beyond whatever plain proxying gives for free.
 - The Ingress controller runs **in every agent**, listening on
