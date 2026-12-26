@@ -49,6 +49,16 @@
 //! proxy seeing a connection the Ingress never dialled). Unmatched
 //! requests (`404`) are activity for nothing.
 //!
+//! Wake-up hold (fleetr#142, docs/scale-to-zero.md section 3): a
+//! request whose backend Service has zero ready endpoints but an
+//! asleep or waking scale-to-zero backend is dialled through the
+//! proxy anyway -- the proxy holds that connection -- and the
+//! first-response wait extends past the hold cap, so
+//! asleep-but-waking is not an error within the cap; only when the
+//! hold expires without an endpoint is the request answered
+//! `503`. Every other zero-endpoint backend keeps the prompt
+//! `503` above.
+//!
 //! shortcut: request paths are matched raw, without percent-decoding, and
 //! a rule path is a literal prefix; revisit if a workload routes on
 //! encoded paths. shortcut: the proxied connection has no idle timeout,
@@ -57,8 +67,8 @@
 //! first-response waits are bounded, which covers the dead-backend cases
 //! the design names.
 
-use crate::proxy::{now_ms, ActivityTracker};
-use fleetr_api::types::{Ingress, IngressRule, Protocol, Service};
+use crate::proxy::{now_ms, wake_hold_services, ActivityTracker, WAKE_HOLD_CAP};
+use fleetr_api::types::{Deployment, Ingress, IngressRule, Protocol, Service};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
@@ -449,6 +459,12 @@ impl TlsListener {
 struct Snapshot {
     ingresses: Vec<Ingress>,
     services: Vec<Service>,
+    /// For the wake-up hold predicate: which backend Services are
+    /// asleep or waking (fleetr#142).
+    deployments: Vec<Deployment>,
+    /// The proxy's wake-up hold cap, so the first-response wait
+    /// can extend past it; a field so tests can shrink it.
+    wake_hold_cap: Duration,
     /// Shared with the Service proxy; survives snapshot swaps and
     /// clears (the proxy owns forgetting activity on a fence).
     activity: Arc<ActivityTracker>,
@@ -470,6 +486,7 @@ pub struct IngressController {
     /// Last bind failures, logged on change only (the tick retries).
     bind_error: Option<String>,
     tls_bind_error: Option<String>,
+    wake_hold_cap: Duration,
 }
 
 impl IngressController {
@@ -492,6 +509,7 @@ impl IngressController {
             tls,
             state: Arc::new(RwLock::new(Snapshot {
                 activity,
+                wake_hold_cap: WAKE_HOLD_CAP,
                 ..Snapshot::default()
             })),
             task: None,
@@ -500,6 +518,7 @@ impl IngressController {
             tls_bound: None,
             bind_error: None,
             tls_bind_error: None,
+            wake_hold_cap: WAKE_HOLD_CAP,
         }
     }
 
@@ -539,16 +558,23 @@ impl IngressController {
         let activity = state.activity.clone();
         *state = Snapshot {
             activity,
+            wake_hold_cap: self.wake_hold_cap,
             ..Snapshot::default()
         };
     }
 
-    /// One reconcile pass over the live Ingress and Service lists: swap
+    /// One reconcile pass over the live Ingress, Service and
+    /// Deployment lists: swap
     /// the snapshot, and bind each listener if it is not bound yet.
     /// Never fails the agent tick: a bind failure is logged on change
     /// and retried next tick, because Pods must keep running while an
     /// Ingress port is taken.
-    pub async fn reconcile(&mut self, ingresses: &[Ingress], services: &[Service]) {
+    pub async fn reconcile(
+        &mut self,
+        ingresses: &[Ingress],
+        services: &[Service],
+        deployments: &[Deployment],
+    ) {
         // Certificate rotation first, so a reconcile that also binds
         // the listener binds it with the current files (fleetr#136).
         if let Some(tls) = &mut self.tls {
@@ -560,6 +586,8 @@ impl IngressController {
             *state = Snapshot {
                 ingresses: ingresses.to_vec(),
                 services: services.to_vec(),
+                deployments: deployments.to_vec(),
+                wake_hold_cap: self.wake_hold_cap,
                 activity,
             };
         }
@@ -657,8 +685,17 @@ pub fn route<'a>(
 /// mirrors the proxy's cluster-wide rule (fleetr#133: any ready
 /// endpoint, local or remote, can serve) so the common dead-backend
 /// case (Pod killed, endpoint removed) answers `503` deterministically
-/// instead of depending on how the proxy closes. Pure.
-pub fn backend(services: &[Service], rule: &IngressRule) -> Result<SocketAddr, String> {
+/// instead of depending on how the proxy closes. The one exception
+/// is an asleep or waking scale-to-zero backend (fleetr#142): zero
+/// endpoints then dials anyway and the returned flag tells the
+/// caller the proxy is holding the connection for wake-up, so the
+/// request is held up to the cap and only then answered `503`.
+/// Pure.
+pub fn backend(
+    services: &[Service],
+    deployments: &[Deployment],
+    rule: &IngressRule,
+) -> Result<(SocketAddr, bool), String> {
     let svc = services
         .iter()
         .find(|s| s.metadata.name == rule.backend_service)
@@ -685,13 +722,15 @@ pub fn backend(services: &[Service], rule: &IngressRule) -> Result<SocketAddr, S
             rule.backend_service, rule.backend_port
         ));
     }
-    if svc.status.endpoints.is_empty() {
+    let wake_hold = svc.status.endpoints.is_empty()
+        && wake_hold_services(services, deployments).contains(&svc.metadata.name);
+    if svc.status.endpoints.is_empty() && !wake_hold {
         return Err(format!(
             "backend Service {} has no ready endpoint",
             rule.backend_service
         ));
     }
-    Ok(SocketAddr::from((cluster_ip, rule.backend_port)))
+    Ok((SocketAddr::from((cluster_ip, rule.backend_port)), wake_hold))
 }
 
 /// Accept connections forever, handling each in its own task so a slow
@@ -1022,8 +1061,8 @@ where
     snapshot
         .activity
         .record_connection(&rule.backend_service, now_ms());
-    let addr = match backend(&snapshot.services, rule) {
-        Ok(addr) => addr,
+    let (addr, wake_hold) = match backend(&snapshot.services, &snapshot.deployments, rule) {
+        Ok(backend) => backend,
         Err(why) => {
             eprintln!(
                 "fleetr agent: Ingress {} rule {}{} -> {}:{}: {why}",
@@ -1037,13 +1076,28 @@ where
             return;
         }
     };
+    if wake_hold {
+        // The recorded activity is the wake signal; publish it
+        // out of tick (the proxy connection below raises the same
+        // signal, but the wake must not depend on that dial).
+        snapshot.activity.notify_wake();
+    }
+    // A wake-hold backend that cannot even be dialled (proxy
+    // listener not bound) is unavailable, not a bad gateway: the
+    // client-visible answer for an asleep backend that does not
+    // come up is 503 either way.
+    let (fail_status, fail_reason) = if wake_hold {
+        (503, "Service Unavailable")
+    } else {
+        (502, "Bad Gateway")
+    };
     let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             respond_error(
                 &mut client,
-                502,
-                "Bad Gateway",
+                fail_status,
+                fail_reason,
                 &format!("backend {} at {addr} refused: {e}", rule.backend_service),
             )
             .await;
@@ -1052,8 +1106,8 @@ where
         Err(_) => {
             respond_error(
                 &mut client,
-                502,
-                "Bad Gateway",
+                fail_status,
+                fail_reason,
                 &format!(
                     "backend {} at {addr} connect timed out",
                     rule.backend_service
@@ -1084,8 +1138,8 @@ where
     {
         respond_error(
             &mut client,
-            502,
-            "Bad Gateway",
+            fail_status,
+            fail_reason,
             "backend dropped the request",
         )
         .await;
@@ -1102,21 +1156,33 @@ where
         let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
         let _ = upstream_write.shutdown().await;
     });
+    // While the proxy holds the connection for wake-up, the first
+    // byte can legitimately take the whole hold cap plus the
+    // backend's own first-response time; a close before any byte
+    // then means the cap expired with no endpoint, answered 503
+    // (docs/scale-to-zero.md section 3), not 502.
+    let first_byte_timeout = if wake_hold {
+        snapshot.wake_hold_cap + FIRST_BYTE_TIMEOUT
+    } else {
+        FIRST_BYTE_TIMEOUT
+    };
     let mut first = [0u8; 8192];
-    match tokio::time::timeout(FIRST_BYTE_TIMEOUT, upstream_read.read(&mut first)).await {
+    match tokio::time::timeout(first_byte_timeout, upstream_read.read(&mut first)).await {
         Ok(Ok(n)) if n > 0 => {
             if client_write.write_all(&first[..n]).await.is_ok() {
                 let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
             }
         }
         _ => {
-            respond_error(
-                &mut client_write,
-                502,
-                "Bad Gateway",
-                &format!("backend {} closed without answering", rule.backend_service),
-            )
-            .await;
+            let detail = if wake_hold {
+                format!(
+                    "backend {} did not become ready within the wake-up hold",
+                    rule.backend_service
+                )
+            } else {
+                format!("backend {} closed without answering", rule.backend_service)
+            };
+            respond_error(&mut client_write, fail_status, fail_reason, &detail).await;
             let _ = client_write.shutdown().await;
             upload.abort();
             return;
@@ -1137,7 +1203,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        Endpoint, IngressSpec, ObjectMeta, ServicePort, ServiceSpec, ServiceStatus,
+        DeploymentSpec, DeploymentStatus, Endpoint, IngressSpec, ObjectMeta, PodTemplate,
+        ScaleToZero, ServicePort, ServiceSpec, ServiceStatus,
     };
 
     const NODE: &str = "n1";
@@ -1240,12 +1307,14 @@ mod tests {
             vec![endpoint("web-0", Some(NODE))],
         );
         assert_eq!(
-            backend(std::slice::from_ref(&ready), &rule).unwrap(),
+            backend(std::slice::from_ref(&ready), &[], &rule).unwrap().0,
             "10.96.0.1:80".parse::<SocketAddr>().unwrap()
         );
-        assert!(backend(&[], &rule).unwrap_err().contains("does not exist"));
+        assert!(backend(&[], &[], &rule)
+            .unwrap_err()
+            .contains("does not exist"));
         let pending = service("web", None, 80, vec![endpoint("web-0", Some(NODE))]);
-        assert!(backend(&[pending], &rule)
+        assert!(backend(&[pending], &[], &rule)
             .unwrap_err()
             .contains("no cluster IP"));
         let wrong_port = service(
@@ -1254,7 +1323,7 @@ mod tests {
             443,
             vec![endpoint("web-0", Some(NODE))],
         );
-        assert!(backend(&[wrong_port], &rule)
+        assert!(backend(&[wrong_port], &[], &rule)
             .unwrap_err()
             .contains("does not serve TCP port 80"));
         // Ready endpoints only on another Node still serve: the proxy
@@ -1267,11 +1336,11 @@ mod tests {
             vec![endpoint("web-0", Some("n2"))],
         );
         assert_eq!(
-            backend(&[remote], &rule).unwrap(),
+            backend(&[remote], &[], &rule).unwrap().0,
             "10.96.0.1:80".parse::<SocketAddr>().unwrap()
         );
         let none = service("web", Some("10.96.0.1"), 80, vec![]);
-        assert!(backend(&[none], &rule)
+        assert!(backend(&[none], &[], &rule)
             .unwrap_err()
             .contains("no ready endpoint"));
     }
@@ -1451,7 +1520,7 @@ mod tests {
             ],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let addr = controller.bound_addr().expect("listener bound");
 
         let out = request(
@@ -1485,7 +1554,7 @@ mod tests {
         // the same listener (no rebind) answers 503, not a hang.
         let mut services = services.clone();
         services[0].status.endpoints.clear();
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert_eq!(controller.bound_addr(), Some(addr), "no listener restart");
         let out = request(
             addr,
@@ -1507,7 +1576,7 @@ mod tests {
             "shop",
             vec![rule("shop.example.com", "/", "api", api_addr.port())],
         )];
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert_eq!(controller.bound_addr(), Some(addr));
         let out = request(
             addr,
@@ -1538,7 +1607,7 @@ mod tests {
             ],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let addr = controller.bound_addr().unwrap();
         for raw in [
             // Duplicate Host.
@@ -1585,7 +1654,7 @@ mod tests {
             vec![rule("shop.example.com", "/", "web", dead_port)],
         )];
         let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let addr = controller.bound_addr().unwrap();
         let out = request(
             addr,
@@ -1777,7 +1846,7 @@ mod tests {
             .expect("TLS configured");
         let mut controller =
             IngressController::new(Some("127.0.0.1:0".parse().unwrap()), Some(tls));
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let http_addr = controller.bound_addr().unwrap();
         let tls_addr = controller.tls_bound_addr().expect("TLS listener bound");
         let connector = tls_client(&ca);
@@ -1895,7 +1964,7 @@ mod tests {
             .unwrap()
             .expect("TLS configured");
         let mut controller = IngressController::new(None, Some(tls));
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let tls_addr = controller.tls_bound_addr().expect("TLS listener bound");
         let shop: rustls_pki_types::ServerName<'static> = "shop.example.com".try_into().unwrap();
         let get = "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n";
@@ -1917,7 +1986,7 @@ mod tests {
         // presents it on the same listener address, and the old CA no
         // longer verifies what is presented.
         rotate_leaf(&spec, &ca_new);
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert_eq!(controller.tls_bound_addr(), Some(tls_addr));
         assert_eq!(controller.tls_reload_error(), None);
         let out = https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
@@ -1939,7 +2008,7 @@ mod tests {
         assert!(out.contains("200 OK") && out.contains("web / "), "{out}");
 
         // A reconcile with unchanged files swaps nothing.
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert_eq!(controller.tls_reload_error(), None);
         assert!(
             https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
@@ -1950,7 +2019,7 @@ mod tests {
         // An invalid replacement is rejected and the current
         // certificate keeps serving, with the error surfaced.
         std::fs::write(&spec.cert_path, "not a pem\n").unwrap();
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let err = controller
             .tls_reload_error()
             .expect("rejected rotation surfaces its error");
@@ -1964,7 +2033,7 @@ mod tests {
         // rejected the same way.
         rotate_leaf(&spec, &ca_old);
         std::fs::write(&spec.key_path, "not a pem\n").unwrap();
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert!(controller.tls_reload_error().is_some());
         assert!(
             https_request(tls_addr, &tls_client(&ca_new), shop.clone(), get)
@@ -1975,7 +2044,7 @@ mod tests {
         // Completing the rotation recovers: error cleared, the new
         // certificate presented, still the same listener.
         rotate_leaf(&spec, &ca_old);
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         assert_eq!(controller.tls_bound_addr(), Some(tls_addr));
         assert_eq!(controller.tls_reload_error(), None);
         let out = https_request(tls_addr, &tls_client(&ca_old), shop, get)
@@ -2001,7 +2070,7 @@ mod tests {
             None,
             activity.clone(),
         );
-        controller.reconcile(&ingresses, &services).await;
+        controller.reconcile(&ingresses, &services, &[]).await;
         let addr = controller.bound_addr().expect("listener bound");
         let out = request(
             addr,
@@ -2024,5 +2093,122 @@ mod tests {
             report.services["web"].last_connection_ms > 0,
             "refused routed request must be recorded: {report:?}"
         );
+    }
+
+    /// An asleep scale-to-zero Deployment matching the test
+    /// Service `web`'s selector (`app=web`).
+    fn asleep_web() -> Deployment {
+        let labels: std::collections::BTreeMap<String, String> =
+            [("app".into(), "web".into())].into_iter().collect();
+        Deployment {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas: 1,
+                selector: labels.clone(),
+                template: PodTemplate {
+                    labels,
+                    ..Default::default()
+                },
+                scale_to_zero: Some(ScaleToZero {
+                    idle_after_seconds: 60,
+                    wake_replicas: 1,
+                }),
+            },
+            status: DeploymentStatus {
+                scaled_to_zero: true,
+                scaled_to_zero_since_ms: 1_000,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Wake-up hold through Ingress (fleetr#142): a request to an
+    /// asleep backend with zero endpoints is not answered 503 at
+    /// once; it is dialled through the proxy (here a stand-in
+    /// listener that answers only after a delay, as the proxy
+    /// does once the woken Pod is ready) and served. Fails if the
+    /// zero-endpoint check 503s an asleep backend or the
+    /// first-response wait does not extend past the hold.
+    #[tokio::test]
+    async fn asleep_backend_request_is_held_and_then_served() {
+        // Stand-in for the proxy holding the connection: accept,
+        // wait, then answer like the woken backend.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        let services = vec![service("web", Some("127.0.0.1"), proxy_addr.port(), vec![])];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", proxy_addr.port())],
+        )];
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
+        controller
+            .reconcile(&ingresses, &services, &[asleep_web()])
+            .await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let started = std::time::Instant::now();
+        let out = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("200 OK") && out.contains("ok"), "{out}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "request must be held for the wake, answered after {:?}",
+            started.elapsed()
+        );
+        controller.clear();
+    }
+
+    /// Wake-up hold expiry through Ingress (fleetr#142): when the
+    /// held connection closes without an answer (the proxy's cap
+    /// expired with no endpoint), the request is answered 503 --
+    /// not 502, and not before the hold. The cap is shrunk for
+    /// the test; the production cap is 60 s.
+    #[tokio::test]
+    async fn asleep_backend_hold_expiry_is_503_not_502() {
+        // Stand-in proxy: hold briefly, then close unanswered.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(stream);
+        });
+        let services = vec![service("web", Some("127.0.0.1"), proxy_addr.port(), vec![])];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", proxy_addr.port())],
+        )];
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
+        controller.wake_hold_cap = Duration::from_millis(400);
+        controller
+            .reconcile(&ingresses, &services, &[asleep_web()])
+            .await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let started = std::time::Instant::now();
+        let out = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("503 Service Unavailable"), "{out}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "503 must come only after the hold, came after {:?}",
+            started.elapsed()
+        );
+        controller.clear();
     }
 }
