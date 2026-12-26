@@ -14,6 +14,7 @@ fleetr-ctrl = { git = "https://github.com/fleetr-project/fleetr-ctrl", branch = 
 fleetr-sched = { git = "https://github.com/fleetr-project/fleetr-sched", branch = "main" }
 fleetr-agent = { git = "https://github.com/fleetr-project/fleetr-agent", branch = "main" }
 fleetr-ctl = { git = "https://github.com/fleetr-project/fleetr-ctl", branch = "main" }
+fleetr-logs = { git = "https://github.com/fleetr-project/fleetr-logs", branch = "main" }
 fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
 fleetr-pki = { git = "https://github.com/fleetr-project/fleetr-pki", branch = "main" }
 serde = "1"

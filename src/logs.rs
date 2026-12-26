@@ -21,6 +21,7 @@
 //! cost (re-fetching the capped snapshot) starts to matter.
 
 use crate::agent::LOG_CAPS;
+use crate::log_store::LogStore;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
 use fleetr_agent::{ContainerKey, PodLogs};
 use fleetr_api::http::LogFetcher;
@@ -178,9 +179,11 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathB
 }
 
 /// The whole captured output of `pod` under `log_dir`: every container's
-/// segments concatenated in container-name order. A Pod with no directory (or
-/// no container directory) has no logs here: they were reclaimed after the Pod
-/// left this Node, or never captured.
+/// segments concatenated in container-name order. When the source
+/// segments are gone (reclaimed after the Pod left this Node), the
+/// node-local log store ([`crate::log_store`], fleetr#144) answers
+/// instead, until its retention drops them. A Pod in neither place was
+/// never captured here, or its stored logs expired.
 pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
     if pod.is_empty() || pod == "." || pod == ".." || pod.contains(['/', '\0']) {
         return Err(format!("invalid Pod name {pod:?}"));
@@ -196,6 +199,9 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
         Err(e) => return Err(format!("reading the log directory failed: {e}")),
     };
     if containers.is_empty() {
+        if let Some(stored) = LogStore::new(log_dir).read_pod(pod)? {
+            return Ok(cap_tail(stored));
+        }
         return Err(format!(
             "logs of Pod {pod} are no longer on this Node: reclaimed after the Pod \
              left it, or never captured"
@@ -310,6 +316,21 @@ mod tests {
             let err = read_pod_logs(&root, bad).unwrap_err();
             assert!(err.contains("invalid Pod name"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn read_pod_logs_falls_back_to_the_store_after_reclaim() {
+        let root = tmp("store");
+        capture(&root, "web-0", "main", b"hello\n");
+        let report = LogStore::new(&root).ship(&Default::default(), 1_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // Source segments reclaimed with the deleted Pod; the store
+        // still answers (fleetr#144 acceptance).
+        std::fs::remove_dir_all(root.join("web-0")).unwrap();
+        assert_eq!(
+            read_pod_logs(&root, "web-0").unwrap(),
+            "started img\nhello\n"
+        );
     }
 
     #[test]
