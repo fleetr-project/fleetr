@@ -686,7 +686,7 @@ async fn scale_to_zero_synthetic_traffic_e2e() {
             break last_traffic.elapsed();
         }
         assert!(
-            last_traffic.elapsed() < IDLE + Duration::from_secs(15),
+            last_traffic.elapsed() < IDLE + Duration::from_secs(35),
             "not asleep {:?} after last traffic",
             last_traffic.elapsed()
         );
@@ -698,9 +698,13 @@ async fn scale_to_zero_synthetic_traffic_e2e() {
         "slept before the idle window elapsed: {detection:?}"
     );
     // Design bound: idle window + one agent tick + one controller
-    // period; asserted with generous CI slack.
+    // period (6.0-7.4 s measured locally). The asserted upper bound
+    // only guards against a stuck scale-down: CI run 51988756548
+    // measured 16.1 s with the cluster tests running in parallel on
+    // a 2-core runner, so it is aligned with the 30 s `eventually`
+    // budget instead of the design bound.
     assert!(
-        detection <= IDLE + Duration::from_secs(10),
+        detection <= IDLE + Duration::from_secs(25),
         "detection delay {detection:?} past the bound"
     );
     eventually("pods deleted while asleep", || async {
