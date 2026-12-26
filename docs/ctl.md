@@ -151,6 +151,29 @@ fleetr ctl get deployment web --at-rev 5
 fleetr ctl -o json get pod -w
 ```
 
+Deployments carry a `STATE` column for scale-to-zero
+(`spec.scaleToZero`, see [scale-to-zero.md](scale-to-zero.md)):
+`ASLEEP (idle 300s)` for a Deployment sleeping at zero Pods,
+`AWAKE (idle 300s)` for an opted-in Deployment that is up, and `-`
+when not opted in. Asleep at `READY 0` is healthy; `READY 0` with
+`AWAKE` or `-` is broken or still starting. An opted-in Deployment
+that no Service selects can never sleep (nothing could wake it), and
+`get deployment` says so in a note under the table.
+
+To wake an asleep Deployment by hand, either connect to its Service
+(the normal wake path; the connection is held while it starts) or
+set the `force-wake-ms` label on the Deployment to the current time
+in unix milliseconds:
+
+```bash
+fleetr ctl get deployment web -o json   # note the resourceVersion
+# set metadata.labels["force-wake-ms"] to now (unix ms) and apply
+```
+
+The label is one-shot: a timestamp older than when it fell asleep
+never re-wakes it, so it can be left in place. Removing
+`spec.scaleToZero` disables scale-to-zero and wakes it immediately.
+
 ### `delete` — delete an object
 
 ```
