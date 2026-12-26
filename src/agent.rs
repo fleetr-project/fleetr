@@ -1184,19 +1184,19 @@ pub async fn run_until<R: ContainerRuntime>(
     let mut network = NetworkState::default();
     let mut proxy = ServiceProxy::new();
     let mut dns = ClusterDns::new();
-    // Ingress TLS certificates load once at startup. The CLI validates
-    // them before starting (a typo is a startup error there); a load
-    // failure here -- a file removed since -- logs and serves plain
-    // HTTP only, because Pods must keep running.
+    // Ingress TLS certificates load at startup and rotate on the tick
+    // when their PEM files change (fleetr#136). The CLI validates them
+    // before starting (a typo is a startup error there); a load failure
+    // here -- a file removed since -- logs and serves plain HTTP only,
+    // because Pods must keep running.
     let ingress_tls = if cfg.ingress_tls_port == 0 || cfg.ingress_tls_certs.is_empty() {
         None
     } else {
-        match crate::ingress::load_tls(&cfg.ingress_tls_certs) {
-            Ok(Some(config)) => Some(TlsListener {
-                bind: std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_tls_port)),
-                config,
-            }),
-            Ok(None) => None,
+        match TlsListener::load(
+            std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_tls_port)),
+            &cfg.ingress_tls_certs,
+        ) {
+            Ok(listener) => listener,
             Err(e) => {
                 eprintln!("fleetr agent: {e}; Ingress TLS disabled on this Node");
                 None
