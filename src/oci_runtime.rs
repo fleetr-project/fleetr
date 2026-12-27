@@ -127,6 +127,13 @@ pub(crate) trait InnerRuntime {
         pod_cidr: Ipv4Net,
         keep: &BTreeSet<Ipv4Net>,
     ) -> std::io::Result<Vec<String>>;
+    /// Reconcile the NAT egress table (fleetr-runtime#39).
+    fn sync_nat_egress(
+        &self,
+        pod_cidr: Ipv4Net,
+        service_cidr: Ipv4Net,
+        nat_enabled: bool,
+    ) -> std::io::Result<()>;
     /// This host's IPv4 interface addresses (fleetr#132).
     fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>>;
     /// Rescan the container records for their Pod IP claims; a corrupt
@@ -173,6 +180,15 @@ impl InnerRuntime for Runtime {
         keep: &BTreeSet<Ipv4Net>,
     ) -> std::io::Result<Vec<String>> {
         Runtime::sync_node_routes(self, desired, pod_cidr, keep)
+    }
+
+    fn sync_nat_egress(
+        &self,
+        pod_cidr: Ipv4Net,
+        service_cidr: Ipv4Net,
+        nat_enabled: bool,
+    ) -> std::io::Result<()> {
+        Runtime::sync_nat_egress(self, pod_cidr, service_cidr, nat_enabled)
     }
 
     fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>> {
@@ -815,6 +831,32 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             .map_err(other)
     }
 
+    fn sync_nat_egress(
+        &mut self,
+        pod_cidr: (Ipv4Addr, u8),
+        service_cidr: (Ipv4Addr, u8),
+        nat_enabled: bool,
+    ) -> Result<(), RuntimeError> {
+        // The forward chain names the bridge; without a slice there
+        // is no bridge to scope it to (same gate as routes).
+        if self.network.is_none() {
+            return Err(other(
+                "no Pod slice assigned: NAT egress waits for the ensured bridge",
+            ));
+        }
+        let pod_cidr = Ipv4Net::new(pod_cidr.0, pod_cidr.1)
+            .ok_or_else(|| other(format!("bad Pod CIDR {}/{}", pod_cidr.0, pod_cidr.1)))?;
+        let service_cidr = Ipv4Net::new(service_cidr.0, service_cidr.1).ok_or_else(|| {
+            other(format!(
+                "bad Service CIDR {}/{}",
+                service_cidr.0, service_cidr.1
+            ))
+        })?;
+        self.rt
+            .sync_nat_egress(pod_cidr, service_cidr, nat_enabled)
+            .map_err(other)
+    }
+
     fn host_ipv4_addrs(&self) -> Result<Vec<(Ipv4Addr, u8)>, RuntimeError> {
         self.rt.local_ipv4_addrs().map_err(other)
     }
@@ -1178,6 +1220,9 @@ mod tests {
         /// Cluster IPs currently on the fake bridge. Interior
         /// mutability: the real `sync_cluster_ips` takes `&self`.
         cluster_ips: std::cell::RefCell<BTreeSet<Ipv4Addr>>,
+        /// Last NAT egress sync (Pod CIDR, Service CIDR, enabled);
+        /// `&self` like the real runtime, hence interior mutability.
+        nat_egress: std::cell::RefCell<Option<(Ipv4Net, Ipv4Net, bool)>>,
         /// Scripted cgroup usage by container id (fleetr#146).
         stats: BTreeMap<String, Stats>,
     }
@@ -1294,6 +1339,16 @@ mod tests {
             _keep: &BTreeSet<Ipv4Net>,
         ) -> std::io::Result<Vec<String>> {
             Ok(Vec::new())
+        }
+
+        fn sync_nat_egress(
+            &self,
+            pod_cidr: Ipv4Net,
+            service_cidr: Ipv4Net,
+            nat_enabled: bool,
+        ) -> std::io::Result<()> {
+            *self.nat_egress.borrow_mut() = Some((pod_cidr, service_cidr, nat_enabled));
+            Ok(())
         }
 
         fn local_ipv4_addrs(&self) -> std::io::Result<Vec<(Ipv4Addr, u8)>> {
@@ -2334,5 +2389,27 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(rt.sync_service_addresses(&desired).unwrap(), desired);
+    }
+
+    #[test]
+    fn sync_nat_egress_needs_a_slice_and_delegates_the_flag() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime::default());
+        let pod = ("10.244.0.0".parse().unwrap(), 16);
+        let svc = ("10.96.0.0".parse().unwrap(), 16);
+        // No slice: no bridge for the forward chain to name.
+        assert!(rt.sync_nat_egress(pod, svc, true).is_err());
+        assert_eq!(*rt.rt.nat_egress.borrow(), None);
+        rt.ensure_network(Some(&slice())).unwrap();
+        // --no-nat-egress flips only the enabled argument; the sync
+        // itself still happens so a masquerading table is replaced.
+        rt.sync_nat_egress(pod, svc, false).unwrap();
+        assert_eq!(
+            *rt.rt.nat_egress.borrow(),
+            Some((
+                Ipv4Net::new(pod.0, pod.1).unwrap(),
+                Ipv4Net::new(svc.0, svc.1).unwrap(),
+                false
+            ))
+        );
     }
 }

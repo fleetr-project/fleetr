@@ -59,6 +59,14 @@
 //! killed with SIGKILL, host crash) is re-adopted on the next start; see
 //! the `oci_runtime` module (Linux only).
 //!
+//! NAT egress (fleetr#157): once the bridge is ensured and the lease
+//! is fresh, every tick syncs the runtime's NAT table
+//! (`sync_nat_egress`, fleetr-runtime#39) with the cluster Pod and
+//! Service CIDRs; `--no-nat-egress` flips only the enabled argument,
+//! so the table is replaced with the Pod-to-Pod-scoped variant rather
+//! than left masquerading. A sync failure is logged every tick and
+//! does not flap Node readiness.
+//!
 //! Service proxy (fleetr#121, [`crate::proxy`]): once the bridge is
 //! ensured, every tick lists the Services and reconciles the proxy
 //! listeners (cluster IP `/32`s on the bridge, round-robin to ready
@@ -176,6 +184,10 @@ pub struct AgentConfig {
     pub pod_cidr: String,
     /// Service cluster-IP range (`--service-cidr`, as on the server).
     pub service_cidr: String,
+    /// NAT egress for Pods (`--no-nat-egress` clears it, fleetr#157):
+    /// true masquerades Pod traffic leaving the cluster; false still
+    /// syncs the table, scoped to Pod-to-Pod with the rest dropped.
+    pub nat_egress: bool,
 }
 
 /// Default cluster Pod CIDR, as `fleetr server --pod-cidr`.
@@ -1011,6 +1023,14 @@ pub async fn sync_once<R: ContainerRuntime>(
     // current listeners in place and is reported like any sync error;
     // the next tick retries.
     if network_ready {
+        // NAT egress (fleetr#157): same gate as the bridge/routes --
+        // slice assigned and ensured, lease fresh (fenced returned
+        // above). Before the lists below, so a list failure does not
+        // skip it; a sync failure is logged every tick and never
+        // flaps readiness for Pod-to-Pod traffic that already works.
+        if let Err(e) = sync_nat_egress(servers_cfg, rt) {
+            eprintln!("fleetr agent: {e}");
+        }
         let (services, _) = servers
             .try_each(|c| async move { c.list::<Service>(At::Latest).await })
             .await?;
@@ -1163,6 +1183,29 @@ fn registered_log_address(bound: SocketAddr) -> Result<String, String> {
 }
 
 /// Parse `"10.244.0.0/16"` into `(network, prefix_len)`; host bits masked.
+/// Sync the NAT egress table through the runtime (fleetr#157): the
+/// cluster Pod/Service CIDRs and the `--no-nat-egress` flag, which
+/// only flips `nat_enabled` -- the sync itself is never skipped, so
+/// turning NAT off replaces a masquerading table with the scoped
+/// accept-plus-drop one instead of leaving it installed. Whole-table
+/// replace in the runtime makes a steady-state tick a no-op.
+fn sync_nat_egress<R: ContainerRuntime>(cfg: &AgentConfig, rt: &mut R) -> Result<(), String> {
+    let pod_cidr = parse_cidr(&cfg.pod_cidr).ok_or_else(|| {
+        format!(
+            "--pod-cidr {:?} does not parse; NAT egress not synced",
+            cfg.pod_cidr
+        )
+    })?;
+    let service_cidr = parse_cidr(&cfg.service_cidr).ok_or_else(|| {
+        format!(
+            "--service-cidr {:?} does not parse; NAT egress not synced",
+            cfg.service_cidr
+        )
+    })?;
+    rt.sync_nat_egress(pod_cidr, service_cidr, cfg.nat_egress)
+        .map_err(|e| format!("syncing NAT egress failed: {e:?}"))
+}
+
 fn parse_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
     let (addr, prefix) = cidr.split_once('/')?;
     let addr: Ipv4Addr = addr.parse().ok()?;
@@ -2186,6 +2229,7 @@ mod tests {
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: true,
         };
         let mut rt = FakeRuntime::default();
         rt.ensure_network(Some(
@@ -2585,6 +2629,7 @@ mod tests {
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: true,
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         let mut fake = FakeRuntime::default();
@@ -2885,6 +2930,48 @@ mod tests {
         assert_eq!(a.pod_ip, Some("10.244.0.2".parse().unwrap()));
     }
 
+    #[test]
+    fn nat_egress_sync_flips_only_the_flag_and_reports_failures() {
+        let mut cfg = AgentConfig {
+            node: "agent-a".into(),
+            servers: Vec::new(),
+            capacity: Resources {
+                cpu_millis: 1_000,
+                memory_bytes: 1_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("nat"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: false,
+        };
+        let mut fake = FakeRuntime::default();
+        // --no-nat-egress still syncs, with nat_enabled=false.
+        sync_nat_egress(&cfg, &mut fake).unwrap();
+        assert_eq!(fake.nat_egress().map(|(_, _, on)| on), Some(false));
+        // A steady-state tick re-syncs (whole-table replace in the
+        // runtime is the no-op), it does not skip.
+        sync_nat_egress(&cfg, &mut fake).unwrap();
+        assert_eq!(fake.nat_egress_syncs(), 2);
+        // A runtime failure is reported for the tick log, not hidden.
+        fake.set_nat_egress_error(Some("nfnetlink refused".into()));
+        let err = sync_nat_egress(&cfg, &mut fake).unwrap_err();
+        assert!(err.contains("nfnetlink refused"), "{err}");
+        fake.set_nat_egress_error(None);
+        // An unparseable CIDR never reaches the runtime.
+        cfg.service_cidr = "not-a-cidr".into();
+        let before = fake.nat_egress_syncs();
+        assert!(sync_nat_egress(&cfg, &mut fake).is_err());
+        assert_eq!(fake.nat_egress_syncs(), before);
+    }
+
     /// Pod status against a real API server enforcing identity authorization
     /// (fleetr#49): an Agent identity may write Pod status only through the
     /// status route, so `sync_once` must report Running/ready that way. A
@@ -3015,6 +3102,7 @@ mod tests {
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: true,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
@@ -3053,6 +3141,16 @@ mod tests {
         // The proxy reconciled against the live Service list: the
         // cluster IP was synced onto the runtime (the /32 on a real
         // Node), so its listener could bind.
+        // NAT egress synced in the same pass (fleetr#157): cluster
+        // CIDRs, NAT on by default.
+        assert_eq!(
+            fake.nat_egress(),
+            Some((
+                ("10.244.0.0".parse().unwrap(), 16),
+                ("10.96.0.0".parse().unwrap(), 16),
+                true
+            ))
+        );
         assert_eq!(
             fake.service_addresses(),
             &["127.0.0.1".parse().unwrap()].into_iter().collect()
@@ -3416,6 +3514,7 @@ mod tests {
             node_address: None,
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: true,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         let mut fake = FakeRuntime::default();

@@ -435,6 +435,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 node_address: None,
                 pod_cidr: agent::DEFAULT_POD_CIDR.into(),
                 service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),
+                nat_egress: true,
             };
             let binding = if node == AGENT {
                 None
