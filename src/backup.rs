@@ -136,6 +136,12 @@ pub fn backup(data_dir: &Path, out: &Path) -> io::Result<Report> {
             write_durable(&out.join(name), bytes)?;
         }
         validate(out)?;
+        // Validation opens the copies the way server startup would, which
+        // truncates a torn final record (a crash mid-append) in place. The
+        // manifest must describe the validated copies actually left in the
+        // backup directory, not the pre-validation source bytes, or restore
+        // would refuse its own backup of a crashed server.
+        let contents = [fs::read(out.join(FILES[0]))?, fs::read(out.join(FILES[1]))?];
         let version = env!("CARGO_PKG_VERSION").to_string();
         let manifest = serde_json::json!({
             "format": FORMAT,
@@ -235,8 +241,13 @@ pub fn restore(backup_dir: &Path, data_dir: &Path) -> io::Result<Report> {
             write_durable(&data_dir.join(name), bytes)?;
         }
         validate(data_dir)?;
+        // As in backup(), validation may truncate a torn final record in
+        // place; report the sizes actually left in the data directory.
         Ok(Report {
-            file_bytes: [contents[0].len() as u64, contents[1].len() as u64],
+            file_bytes: [
+                fs::metadata(data_dir.join(FILES[0]))?.len(),
+                fs::metadata(data_dir.join(FILES[1]))?.len(),
+            ],
             fleetr_version: version,
         })
     };
@@ -330,6 +341,57 @@ mod tests {
         assert_eq!(audit.records().len(), 1);
         assert_eq!(audit.records()[0].actor, "admin");
         assert_eq!(audit.records()[0].key, b"Deployment/web");
+    }
+
+    #[test]
+    fn backup_of_crashed_server_with_torn_tails_restores() {
+        // A crash mid-append leaves a torn final frame in both files.
+        // Backup validation truncates those tails in the copies, so the
+        // manifest must hash the truncated copies; hashing the source
+        // bytes instead makes restore refuse its own backup.
+        let src = make_data_dir("torn-src");
+        for name in FILES {
+            let path = src.join(name);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 90, 1, 2, 3]);
+            fs::write(&path, &bytes).unwrap();
+        }
+        let out = src.with_file_name(format!(
+            "{}-backup",
+            src.file_name().unwrap().to_string_lossy()
+        ));
+        let report = backup(&src, &out).unwrap();
+        for (i, name) in FILES.iter().enumerate() {
+            assert_eq!(
+                report.file_bytes[i],
+                fs::metadata(out.join(name)).unwrap().len(),
+                "report must describe the validated copy of {name}"
+            );
+        }
+
+        let restored = src.with_file_name(format!(
+            "{}-restored",
+            src.file_name().unwrap().to_string_lossy()
+        ));
+        let report = restore(&out, &restored).unwrap();
+        for (i, name) in FILES.iter().enumerate() {
+            assert_eq!(
+                report.file_bytes[i],
+                fs::metadata(restored.join(name)).unwrap().len()
+            );
+        }
+        // The pre-crash state survives: torn tails dropped, records intact.
+        let wal = FileWal::open(restored.join("raft.wal")).unwrap();
+        assert_eq!(
+            wal.load().0,
+            fleetr_raft::HardState {
+                term: 7,
+                voted_for: Some(2)
+            }
+        );
+        let audit = FileAudit::open(restored.join("audit.log")).unwrap();
+        assert_eq!(audit.records().len(), 1);
+        assert_eq!(audit.records()[0].actor, "admin");
     }
 
     #[test]
