@@ -9,6 +9,15 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Live migration E2E (fleetr#149): `tests/live_migration.rs` moves a
+  stateful workload between two simulated Nodes using the real
+  fleetr-migrate orchestration and CRIU checkpoint/restore, with
+  state-continuity, no-duplicate-serving, endpoint-switch ordering,
+  and downtime assertions; gated CI workflow
+  `.github/workflows/live-migration-e2e.yml` (skip = failure). This
+  verifies the components; operator-facing agent/ctl migration
+  wiring does not exist yet (docs/live-migration.md).
+
 - Metrics query: `fleetr ctl top [pods|nodes] [--window SECONDS]`
   shows current Pod/Node usage (CPU millicores over the window,
   instant and mean memory, restarts, capacity) served through the

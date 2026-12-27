@@ -1,0 +1,56 @@
+name: Live migration E2E (root)
+
+# fleetr#149 acceptance: a stateful workload live-migrates Node A ->
+# Node B (simulated Node directories on one host) with its in-memory
+# counter sequence intact, driven by fleetr-migrate orchestration and
+# fleetr-runtime CRIU checkpoint/restore. ubuntu-latest only
+# (RULES.md #12). fleetr-runtime#40 confirmed free runners can run
+# CRIU; this workflow installs it and runs the gated test as root with
+# FLEETR_REQUIRE_CRIU=1. A skip is a failure: green-with-skip proves
+# nothing.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tests/live_migration.rs
+      - testdata/counter.rs
+      - docs/live-migration.md
+      - .github/workflows/live-migration-e2e.yml
+
+permissions:
+  contents: read
+
+jobs:
+  live-migration-e2e:
+    name: stateful_pod_live_migrates_node_a_to_node_b (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install CRIU
+        run: |
+          sudo apt-get update
+          # libcriu-dev may not exist on every release; the runtime
+          # library is what the code loads, the CLI is for diagnosis.
+          sudo apt-get install -y criu libcriu-dev || sudo apt-get install -y criu
+      - name: Show CRIU and kernel support
+        run: |
+          uname -r
+          criu --version || true
+          sudo criu check || echo "criu check failed; gated test must name why"
+          ldconfig -p | grep -i criu || echo "no libcriu in ldconfig cache"
+      - name: Build test binary
+        run: cargo test --test live_migration --no-run
+      - name: Run live migration E2E as root (skip = failure)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_CRIU=1" \
+            cargo test --test live_migration \
+              stateful_pod_live_migrates_node_a_to_node_b \
+              -- --exact --nocapture --test-threads=1 2>&1 | tee live-migration-e2e.log
+          if grep -q 'skipping' live-migration-e2e.log; then
+            echo '::error::test skipped on the runner; live migration NOT verified'
+            exit 1
+          fi
+          grep -q 'stateful_pod_live_migrates_node_a_to_node_b.*ok' live-migration-e2e.log
+          grep -q 'live migration downtime' live-migration-e2e.log

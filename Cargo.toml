@@ -37,3 +37,6 @@ fleetr-runtime = { git = "https://github.com/fleetr-project/fleetr-runtime", bra
 
 [dev-dependencies]
 libc = "0.2"
+# Live-migration E2E (fleetr#149) drives the real orchestration state
+# machine; the binary does not link it until agent/ctl wiring lands.
+fleetr-migrate = { git = "https://github.com/fleetr-project/fleetr-migrate", branch = "main" }

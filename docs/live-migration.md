@@ -276,11 +276,31 @@ dependents are not restarted.
 
 ## Verification on free CI
 
-Honest limits, to be confirmed by fleetr-runtime#40: whether CRIU can
-actually checkpoint/restore on free `ubuntu-latest` runners is
-unverified. It depends on the runner kernel's checkpoint/restore
-support, available privileges (`CAP_SYS_ADMIN`, ptrace scope), and
-CRIU availability in the image — none of which this document asserts.
+Confirmed by fleetr-runtime#40: free `ubuntu-latest` runners can
+checkpoint/restore with CRIU 4.2 via `libcriu` (run 52041320810).
+fleetr#149 builds on that with `tests/live_migration.rs`: a stateful
+workload (in-memory counter) moves Node A -> Node B driven by the
+fleetr-migrate orchestration state machine — volume pre-copy,
+checkpoint on A, image transfer verified byte-identical, restore
+from B's copy, readiness, atomic Service endpoint switch, source
+teardown — asserting a consecutive counter sequence (a restart
+repeats values; duplicate serving interleaves duplicates), no
+serving while frozen, endpoints switching only after readiness, and
+a recorded freeze-to-switch downtime measurement (printed by the
+test; the 60 s assert is a CI sanity ceiling for a tiny workload,
+not a product bound — a bound for real workloads is still to be
+stated from measurements at representative memory/volume sizes).
+
+Honest limits of that E2E: both Nodes are simulated directories on
+one CI host, so there is no cross-host transfer, no Pod IP change,
+and the workload's open state file keeps its original path across
+the restore (the volume pre-copy is asserted as a snapshot). The
+agent/ctl wiring that would let an operator request a migration of
+a real Pod between real Nodes does not exist yet; until it does,
+live migration is verified at the component level, not as an
+operator feature. Manual verification on a real host remains
+fleetr-runtime's `scripts/criu-poc.sh` for the checkpoint/restore
+half.
 
 - The PoC test is gated like the bridge verification
   (fleetr-runtime#34): a dedicated privileged workflow, or an
@@ -288,11 +308,10 @@ CRIU availability in the image — none of which this document asserts.
   Issue. It is never silently skipped, and `scripts/check.sh` must
   pass on machines without CRIU (capability detection is unit-tested
   with fakes; the real dump/restore is the gated part).
-- If CI cannot run CRIU, fleetr-runtime#40 records that limitation
-  with evidence and ships a documented manual verification script
-  for a real host; fleetr#149 then relies on CI state-machine
-  coverage plus that manual run, with the limitation stated on the
-  Issue — not a green check that proves nothing.
+- The E2E is gated the same way (`.github/workflows/live-migration-e2e.yml`,
+  `FLEETR_REQUIRE_CRIU=1`, skip = failure); the precheck rejection
+  tests (cross-arch, missing CPU features) need no CRIU and always
+  run under `scripts/check.sh`.
 - All workflows stay on free `ubuntu-latest` (RULES.md #12); needing
   a privileged or self-hosted runner is a human decision, not a
   runner improvisation.
