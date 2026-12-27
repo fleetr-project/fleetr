@@ -9,6 +9,15 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Metrics query: `fleetr ctl top [pods|nodes] [--window SECONDS]`
+  shows current Pod/Node usage (CPU millicores over the window,
+  instant and mean memory, restarts, capacity) served through the
+  API's `GET /v1/metrics` route, which fans out to every Node's
+  agent. Stale rows are marked `STALE` with their age, missing
+  values are `-` (never 0), and unreachable Nodes are listed as
+  unavailable. Access is Admin or a Role granting the new kindless
+  `metrics` verb (docs/metrics.md, docs/rbac.md).
+
 - Metrics: the agent now collects Pod CPU/memory/restart and Node
   capacity/usage series into a node-local `fleetr-metrics` store
   every 15 s (docs/metrics.md), with stated cardinality/retention

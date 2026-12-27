@@ -269,6 +269,25 @@ its logs are reclaimed, or the agent becomes unreachable while following, a
 prints one JSON object per line (`{"type":"log","pod":...,"line":...}`, plus
 `resync`/`ended` marker objects), like `get -w -o json`.
 
+### `top` — current Pod/Node usage
+
+```
+fleetr ctl top [pods|nodes] [--window SECONDS]
+```
+
+Shows usage from the agents' metrics stores (docs/metrics.md),
+served through the API (`GET /v1/metrics`), which fans out to every
+Node's agent. Pods (the default) sort by CPU descending with
+missing values last: CPU millicores are the rate over the window
+(default 60 s, `--window` 1..=3600), memory is the latest sample
+with the window mean beside it, plus restart count and sample age.
+Nodes show CPU/memory capacity, memory usage, running Pod count,
+and sample age. A missing value is `-`, never 0; a row whose newest
+sample is older than 30 s is marked `STALE` with its age, never
+shown as current; Nodes the server could not reach are listed as
+unavailable after the table. Requires Admin or a Role granting the
+kindless `metrics` verb (docs/rbac.md).
+
 ### `audit` — show who changed what and why
 
 ```

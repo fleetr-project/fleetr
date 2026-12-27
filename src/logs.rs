@@ -17,6 +17,12 @@
 //! name, so a stale `logAddress` pointing at another Node's agent fails the
 //! handshake instead of returning the wrong Pod's logs.
 //!
+//! The same listener also serves the metrics top query (fleetr#147):
+//! a `{"metrics": {...}}` request frame answers this Node's
+//! [`MetricsReport`] from the agent's collector, under the same
+//! member-certificate rule, so `ctl top` has the same one
+//! authorization door (`GET /v1/metrics`) as `ctl logs`.
+//!
 //! shortcut: whole-log fetch only, capped at [`MAX_LOG_BYTES`] keeping the
 //! tail; `ctl logs -f` polls this snapshot from fleetr-ctl. Add tail/limit
 //! and a true streaming route with the fleetr-logs platform when the polling
@@ -24,9 +30,10 @@
 
 use crate::agent::LOG_CAPS;
 use crate::log_store::LogStore;
+use crate::metrics::MetricsCollector;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
 use fleetr_agent::{ContainerKey, PodLogs};
-use fleetr_api::http::{LogFetcher, LogQuery};
+use fleetr_api::http::{LogFetcher, LogQuery, MetricsQuery, MetricsReport};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
@@ -34,7 +41,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -57,18 +64,27 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the agent side's TLS handshake and request frame.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One request frame to the agent's log listener.
+/// One request frame to the agent's log listener: Pod logs, or the
+/// metrics top query (fleetr#147). Untagged, so the logs shape is
+/// byte-identical to before metrics existed.
 #[derive(Debug, Serialize, Deserialize)]
-struct Request {
-    pod: String,
-    #[serde(default)]
-    query: LogQuery,
+#[serde(untagged)]
+enum Request {
+    Metrics {
+        metrics: MetricsQuery,
+    },
+    Logs {
+        pod: String,
+        #[serde(default)]
+        query: LogQuery,
+    },
 }
 
 /// One response frame from the agent's log listener.
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
     Logs { logs: String },
+    Metrics { report: MetricsReport },
     Error { error: String },
 }
 
@@ -95,41 +111,72 @@ impl AgentLogFetcher {
         pod: &str,
         query: &LogQuery,
     ) -> Result<String, String> {
-        let addr: SocketAddr = address
-            .parse()
-            .map_err(|_| format!("registered log address {address:?} is not a socket address"))?;
-        let name = ServerName::try_from(node.to_string())
-            .map_err(|e| format!("Node name {node:?} is not a certificate identity: {e}"))?;
-        let tcp = TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("agent unreachable: {e}"))?;
-        let mut stream = TlsConnector::from(self.tls.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|e| format!("agent TLS handshake failed: {e}"))?;
-        let request = serde_json::to_vec(&Request {
+        let request = Request::Logs {
             pod: pod.to_string(),
             query: query.clone(),
-        })
-        .expect("request always serializes");
-        stream
-            .write_all(&frame(&request))
-            .await
-            .map_err(|e| format!("sending the log request failed: {e}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| format!("sending the log request failed: {e}"))?;
-        let body = read_frame(&mut stream)
-            .await
-            .map_err(|e| format!("reading the agent's answer failed: {e}"))?
-            .ok_or_else(|| "agent closed the connection without answering".to_string())?;
-        match serde_json::from_slice::<Response>(&body)
-            .map_err(|e| format!("agent answered with a malformed frame: {e}"))?
-        {
+        };
+        match dial_agent(&self.tls, node, address, &request).await? {
             Response::Logs { logs } => Ok(logs),
             Response::Error { error } => Err(error),
+            Response::Metrics { .. } => Err("agent answered a log request with metrics".into()),
         }
+    }
+}
+
+/// Dial one agent's listener, send one request frame, read the
+/// response frame. The agent's certificate is verified against the
+/// Node name (see module docs).
+async fn dial_agent(
+    tls: &Arc<ClientConfig>,
+    node: &str,
+    address: &str,
+    request: &Request,
+) -> Result<Response, String> {
+    let addr: SocketAddr = address
+        .parse()
+        .map_err(|_| format!("registered log address {address:?} is not a socket address"))?;
+    let name = ServerName::try_from(node.to_string())
+        .map_err(|e| format!("Node name {node:?} is not a certificate identity: {e}"))?;
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("agent unreachable: {e}"))?;
+    let mut stream = TlsConnector::from(tls.clone())
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("agent TLS handshake failed: {e}"))?;
+    let request = serde_json::to_vec(request).expect("request always serializes");
+    stream
+        .write_all(&frame(&request))
+        .await
+        .map_err(|e| format!("sending the request failed: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("sending the request failed: {e}"))?;
+    let body = read_frame(&mut stream)
+        .await
+        .map_err(|e| format!("reading the agent's answer failed: {e}"))?
+        .ok_or_else(|| "agent closed the connection without answering".to_string())?;
+    serde_json::from_slice::<Response>(&body)
+        .map_err(|e| format!("agent answered with a malformed frame: {e}"))
+}
+
+/// Fetch one Node's top report from its agent (fleetr#147), bounded
+/// by [`FETCH_TIMEOUT`] like a log fetch.
+pub(crate) async fn fetch_metrics(
+    tls: &Arc<ClientConfig>,
+    node: &str,
+    address: &str,
+    query: &MetricsQuery,
+) -> Result<MetricsReport, String> {
+    let request = Request::Metrics { metrics: *query };
+    let response = tokio::time::timeout(FETCH_TIMEOUT, dial_agent(tls, node, address, &request))
+        .await
+        .map_err(|_| format!("agent did not answer within {FETCH_TIMEOUT:?}"))??;
+    match response {
+        Response::Metrics { report } => Ok(report),
+        Response::Error { error } => Err(error),
+        Response::Logs { .. } => Err("agent answered a metrics request with logs".into()),
     }
 }
 
@@ -149,16 +196,29 @@ impl LogFetcher for AgentLogFetcher {
     }
 }
 
-/// The agent side: serve Pod logs from `log_dir` on `listener` forever.
-/// Connections without a server member certificate are dropped unanswered.
-pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathBuf) {
+/// The agent side: serve Pod logs from `log_dir` and the metrics
+/// top query from `metrics` (this Node is `node`) on `listener`
+/// forever. Connections without a server member certificate are
+/// dropped unanswered.
+pub async fn serve(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    log_dir: PathBuf,
+    node: String,
+    metrics: Arc<Mutex<MetricsCollector>>,
+) {
     let acceptor = TlsAcceptor::from(tls);
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let (acceptor, log_dir) = (acceptor.clone(), log_dir.clone());
+        let (acceptor, log_dir, node, metrics) = (
+            acceptor.clone(),
+            log_dir.clone(),
+            node.clone(),
+            metrics.clone(),
+        );
         tokio::spawn(async move {
             let Ok(Ok(mut stream)) =
                 tokio::time::timeout(SERVE_TIMEOUT, acceptor.accept(tcp)).await
@@ -190,16 +250,33 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, log_dir: PathB
             } else {
                 // An older server sends the bare Pod name: the empty query.
                 std::str::from_utf8(&body)
-                    .map(|pod| Request {
+                    .map(|pod| Request::Logs {
                         pod: pod.to_string(),
                         query: LogQuery::default(),
                     })
                     .map_err(|_| "log request is not a UTF-8 Pod name".to_string())
             };
             let response = match request {
-                Ok(request) => match read_pod_logs_query(&log_dir, &request.pod, &request.query) {
-                    Ok(logs) => Response::Logs { logs },
-                    Err(error) => Response::Error { error },
+                Ok(Request::Logs { pod, query }) => {
+                    match read_pod_logs_query(&log_dir, &pod, &query) {
+                        Ok(logs) => Response::Logs { logs },
+                        Err(error) => Response::Error { error },
+                    }
+                }
+                Ok(Request::Metrics { metrics: query }) => match query.validate() {
+                    Ok(()) => {
+                        let report = metrics
+                            .lock()
+                            .expect("metrics collector lock poisoned")
+                            .top(&node, crate::server::now_ms(), query.window_ms);
+                        Response::Metrics { report }
+                    }
+                    Err(e) => Response::Error {
+                        error: match e {
+                            fleetr_api::http::ClientError::BadRequest(m) => m,
+                            other => format!("{other:?}"),
+                        },
+                    },
                 },
                 Err(error) => Response::Error { error },
             };
@@ -509,7 +586,13 @@ mod tests {
         let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &agent_leaf).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, server_tls, root));
+        tokio::spawn(serve(
+            listener,
+            server_tls,
+            root,
+            "agent-a".into(),
+            Arc::new(Mutex::new(MetricsCollector::new())),
+        ));
         let leaf = ca.issue("node-1", now, validity).unwrap();
         let fetcher = AgentLogFetcher::new(Arc::new(
             fleetr_pki::client_config(ca.cert(), &leaf).unwrap(),
@@ -540,9 +623,36 @@ mod tests {
         let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
         let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
         let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &agent_leaf).unwrap());
+        // Seed the collector so the metrics request has data to answer.
+        let mut collector = MetricsCollector::new();
+        let sample = crate::metrics::ContainerSample {
+            pod: "web-0".into(),
+            container: "main".into(),
+            deployment: Some("web".into()),
+            stats: fleetr_agent::ContainerStats {
+                cpu_usage_usec: Some(1_500_000),
+                memory_bytes: Some(2_048),
+            },
+            restarts: 1,
+        };
+        collector.collect(
+            crate::server::now_ms(),
+            "agent-a",
+            fleetr_api::types::Resources {
+                cpu_millis: 4_000,
+                memory_bytes: 8_000_000,
+            },
+            &[sample],
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, server_tls, root));
+        tokio::spawn(serve(
+            listener,
+            server_tls,
+            root,
+            "agent-a".into(),
+            Arc::new(Mutex::new(collector)),
+        ));
 
         let client = |identity: &str| {
             let leaf = ca.issue(identity, now, validity).unwrap();
@@ -568,6 +678,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("TLS handshake"), "{err}");
+        // Metrics top over the same listener (fleetr#147): seeded
+        // Pod and Node rows come back; an invalid window is the
+        // agent's error, not a report.
+        let report = fetch_metrics(
+            &client("node-1"),
+            "agent-a",
+            &addr.to_string(),
+            &MetricsQuery::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.pods.len(), 1);
+        assert_eq!(report.pods[0].pod, "web-0");
+        assert_eq!(report.pods[0].memory_bytes, Some(2_048.0));
+        assert!(!report.pods[0].stale);
+        assert_eq!(report.nodes[0].node, "agent-a");
+        assert_eq!(report.nodes[0].cpu_capacity_millis, Some(4_000.0));
+        let err = fetch_metrics(
+            &client("node-1"),
+            "agent-a",
+            &addr.to_string(),
+            &MetricsQuery { window_ms: 1 },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("window"), "{err}");
         // Admin may not fetch directly from the agent.
         let admin = AgentLogFetcher::new(client("admin"));
         let err = admin
