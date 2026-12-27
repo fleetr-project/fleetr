@@ -9,6 +9,7 @@
 //! - [`proxy`]: the agent's userspace Service proxy.
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
+//! - [`backup`]: offline backup/restore of a server data directory.
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - [`log_store`]: the node-local log store and its shipper (fleetr#144).
 //! - [`metrics`]: agent-side Pod/Node metrics collection and the top query (fleetr#146, fleetr#147).
@@ -16,6 +17,7 @@
 //! - [`ctl`]: `fleetr ctl` over the mutual-TLS API.
 
 pub mod agent;
+pub mod backup;
 pub mod controller;
 pub mod creds;
 pub mod ctl;

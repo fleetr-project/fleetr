@@ -45,6 +45,7 @@ fn readme_links_the_operator_docs() {
     for doc in [
         "docs/quickstart.md",
         "docs/ctl.md",
+        "docs/upgrade-backup.md",
         "docs/troubleshooting.md",
     ] {
         assert!(readme.contains(doc), "README.md must link {doc}");
@@ -118,5 +119,25 @@ fn quickstart_reaches_running_pods_and_troubleshooting_covers_the_traps() {
             quickstart.contains(anchor),
             "quickstart does not link #{anchor}"
         );
+    }
+}
+
+#[test]
+fn upgrade_backup_runbook_covers_the_operator_paths() {
+    // fleetr#153: the runbook must keep naming the commands and the
+    // decisions an operator needs, so it cannot rot into a stub while
+    // the CLI moves on.
+    let runbook = read("docs/upgrade-backup.md");
+    for needle in [
+        "fleetr backup --data-dir",
+        "fleetr restore --backup",
+        "manifest.json",
+        "SHA-256",
+        "quorum intact",
+        "one at a time",
+        "Downgrade",
+        "ca.pem",
+    ] {
+        assert!(runbook.contains(needle), "runbook missing {needle}");
     }
 }
