@@ -131,3 +131,47 @@ fn registry_e2e_workflow_is_dispatch_scheduled_and_digest_pinned() {
         assert!(script.contains(needle), "registry-e2e.sh missing {needle}");
     }
 }
+
+#[test]
+fn load_workflow_is_dispatch_only_and_runs_the_harness() {
+    // fleetr#152: the load harness must stay manually dispatched (no PR
+    // pays for it, no absolute latency gates), on ubuntu-latest
+    // (RULES.md #12), with a read-only token, running scripts/load.sh.
+    let wf = read(".github/workflows/load.yml");
+    for needle in [
+        "workflow_dispatch:",
+        "runs-on: ubuntu-latest",
+        "permissions:\n  contents: read",
+        "bash scripts/load.sh",
+    ] {
+        assert!(wf.contains(needle), "load.yml missing {needle}:\n{wf}");
+    }
+    for banned in [
+        "pull_request:",
+        "push:",
+        "schedule:",
+        "macos-",
+        "windows-",
+        "contents: write",
+    ] {
+        assert!(!wf.contains(banned), "load.yml must not contain {banned}");
+    }
+    for line in wf.lines().filter(|l| l.contains("uses:")) {
+        let action = line.split("uses:").nth(1).unwrap().trim();
+        let (_, rev) = action
+            .split_once('@')
+            .unwrap_or_else(|| panic!("unpinned action: {line}"));
+        let sha = rev.split_whitespace().next().unwrap();
+        assert_eq!(sha.len(), 40, "action not pinned by SHA: {line}");
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "action not pinned by SHA: {line}"
+        );
+    }
+    // The script must run the ignored harness test, not a placeholder.
+    let script = read("scripts/load.sh");
+    assert!(
+        script.contains("cargo test --test load load_harness -- --ignored"),
+        "scripts/load.sh must run the load harness:\n{script}"
+    );
+}
