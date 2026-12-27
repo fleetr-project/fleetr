@@ -311,7 +311,10 @@ mod e2e {
                     let image = image_b.as_ref().expect("image B");
                     let pid = restore(image, RestoreOptions { shell_job: true })
                         .unwrap_or_else(|e| panic!("restore on B failed: {e}"));
-                    assert!(pid > 1 && pid != source_pid);
+                    // CRIU restores the original pid when it is free,
+                    // so pid may equal source_pid; identity is proven
+                    // by the counter sequence, not the pid.
+                    assert!(pid > 1);
                     // Restored is not serving: endpoints still on A
                     // until readiness passes.
                     assert_eq!(endpoint(&root), "node-a");
