@@ -973,6 +973,7 @@ dependencies = [
  "fleetr-ctrl",
  "fleetr-logs",
  "fleetr-metrics",
+ "fleetr-migrate",
  "fleetr-pki",
  "fleetr-raft",
  "fleetr-runtime",
@@ -1052,6 +1053,11 @@ version = "0.0.0"
 source = "git+https://github.com/fleetr-project/fleetr-metrics?branch=main#9543f7a2fb703f6cca3f882acd43b8abfb48cab4"
 
 [[package]]
+name = "fleetr-migrate"
+version = "0.0.0"
+source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#37ed3cfec2c3ee3a807aefed65efbe11b0011b6d"
+
+[[package]]
 name = "fleetr-pki"
 version = "0.0.0"
 source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#32b75ee178e5ae1c55b97d84f894701ccd5fe844"
@@ -1070,7 +1076,7 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#23635e31
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#a42cc55660f890c5607af492dd851564e439d8b4"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#815c3d4d38267892a7ecc1bb79c5962c872c7cfa"
 dependencies = [
  "flate2",
  "libc",
