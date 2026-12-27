@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use fleetr::oci_runtime;
-use fleetr::{agent, controller, creds, ctl, dev, peer, server};
+use fleetr::{agent, backup, controller, creds, ctl, dev, peer, server};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -37,6 +37,25 @@ enum Command {
     Ctl(CtlArgs),
     /// Local development cluster: three servers in one process, in-process peer transport.
     Dev(DevArgs),
+    /// Back up a stopped server's data directory (docs/upgrade-backup.md).
+    Backup {
+        /// Data directory of the stopped server (holds raft.wal + audit.log).
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// New backup directory to create; must not exist yet.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore a backup into a fresh server data directory
+    /// (docs/upgrade-backup.md).
+    Restore {
+        /// Backup directory made by `fleetr backup`.
+        #[arg(long)]
+        backup: PathBuf,
+        /// Data directory to restore into; must not exist yet or be empty.
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
     /// Create credential files for a cluster.
     Pki {
         #[command(subcommand)]
@@ -386,6 +405,33 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 #[tokio::main]
 async fn main() {
     match Cli::parse().command {
+        Command::Backup { data_dir, out } => {
+            let report =
+                backup::backup(&data_dir, &out).unwrap_or_else(|e| fail(format!("backup: {e}")));
+            println!(
+                "backup of {} written to {} (raft.wal {} bytes, audit.log {} bytes, fleetr {})",
+                data_dir.display(),
+                out.display(),
+                report.file_bytes[0],
+                report.file_bytes[1],
+                report.fleetr_version
+            );
+        }
+        Command::Restore {
+            backup: dir,
+            data_dir,
+        } => {
+            let report =
+                backup::restore(&dir, &data_dir).unwrap_or_else(|e| fail(format!("restore: {e}")));
+            println!(
+                "restored {} into {} (raft.wal {} bytes, audit.log {} bytes, backup written by fleetr {})",
+                dir.display(),
+                data_dir.display(),
+                report.file_bytes[0],
+                report.file_bytes[1],
+                report.fleetr_version
+            );
+        }
         Command::Pki {
             command:
                 PkiCommand::Init {
@@ -817,6 +863,35 @@ mod tests {
         assert!(msg.contains("only supported on Linux"), "{msg}");
         assert!(msg.contains("macos"), "{msg}");
         assert!(msg.contains("--runtime fake"), "{msg}");
+    }
+
+    #[test]
+    fn backup_and_restore_flags_parse() {
+        let cli = Cli::try_parse_from(["fleetr", "backup", "--data-dir", "n1", "--out", "bk/n1"])
+            .unwrap_or_else(|e| panic!("backup flags did not parse: {e}"));
+        let Command::Backup { data_dir, out } = cli.command else {
+            panic!("not backup")
+        };
+        assert_eq!(data_dir, PathBuf::from("n1"));
+        assert_eq!(out, PathBuf::from("bk/n1"));
+        let cli = Cli::try_parse_from([
+            "fleetr",
+            "restore",
+            "--backup",
+            "bk/n1",
+            "--data-dir",
+            "n1-new",
+        ])
+        .unwrap_or_else(|e| panic!("restore flags did not parse: {e}"));
+        let Command::Restore { backup, data_dir } = cli.command else {
+            panic!("not restore")
+        };
+        assert_eq!(backup, PathBuf::from("bk/n1"));
+        assert_eq!(data_dir, PathBuf::from("n1-new"));
+        // Both directories are required: no default could pick the wrong
+        // cluster state to copy or overwrite.
+        assert!(Cli::try_parse_from(["fleetr", "backup", "--data-dir", "n1"]).is_err());
+        assert!(Cli::try_parse_from(["fleetr", "restore", "--backup", "bk/n1"]).is_err());
     }
 
     #[test]

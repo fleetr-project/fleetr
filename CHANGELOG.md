@@ -9,6 +9,21 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Backup/restore and upgrade runbook (fleetr#153): `fleetr backup
+  --data-dir <dir> --out <dir>` copies a stopped server's `raft.wal` +
+  `audit.log` into a new directory with a `manifest.json` (format
+  version, writing `fleetr` version, per-file size and SHA-256) after
+  validating the copies the way server startup would open them;
+  `fleetr restore --backup <dir> --data-dir <dir>` verifies the
+  manifest and restores into a non-existent or empty data directory,
+  never overwriting existing state. docs/upgrade-backup.md is the
+  runbook: per-node backups, when not to restore (quorum intact),
+  whole-cluster and single-surviving-backup restore, rolling upgrade
+  order (servers one at a time, then agents, then `ctl`), version-skew
+  limits, and downgrade via the pre-upgrade backup. A test backs up one
+  node, wipes every data directory, restores, and checks state, audit
+  history and new writes.
+
 - Load harness (fleetr#152): `scripts/load.sh` runs API reads and Pod
   create-to-ready-to-delete churn against three in-process servers and
   a fake-runtime agent at stated rates, reporting latency percentiles

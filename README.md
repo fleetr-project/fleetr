@@ -8,6 +8,7 @@ Integration repo: project goal (GOAL.md), rules (RULES.md), runner spec (docs/RU
 - [docs/ctl.md](docs/ctl.md) — `fleetr ctl` reference: connection settings, manifests, every subcommand.
 - [docs/images.md](docs/images.md) — the three container image forms (`rootfs:`, `oci-layout:`, registry reference), the image cache, pull policy and registry credentials, and running a real registry image (`examples/real-image.k`).
 - [docs/load.md](docs/load.md) — the load harness: API reads and Pod churn at stated rates, error-rate gate, recorded baseline.
+- [docs/upgrade-backup.md](docs/upgrade-backup.md) — rolling upgrade order and version-skew rules, offline `fleetr backup` / `fleetr restore` of a server data directory, and the downgrade path.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — symptom → cause → fix for the common failures (Pending Pods, NotReady nodes, cgroup/overlay/root requirements, `rootfs:` images).
 
 ## Install

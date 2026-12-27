@@ -19,6 +19,9 @@ fleetr-metrics = { git = "https://github.com/fleetr-project/fleetr-metrics", bra
 fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
 fleetr-pki = { git = "https://github.com/fleetr-project/fleetr-pki", branch = "main" }
 serde = "1"
+# SHA-256 for the backup manifest (fleetr#153); already in the lockfile
+# through other dependencies, this only makes it direct.
+sha2 = "0.10"
 # `poll` on stdout, so `ctl get -w | head` stops instead of polling a closed pipe.
 libc = "0.2"
 rustls = "0.23.49"
