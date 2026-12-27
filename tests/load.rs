@@ -347,6 +347,21 @@ fn churn_pod(name: &str) -> Pod {
     }
 }
 
+/// Flatten the ready-wait timeout outcome. The inner `Err` (an API error
+/// from `get` while waiting) must propagate just like the elapsed case:
+/// swallowing it would record a successful create-to-ready sample and the
+/// error would never reach the error-rate gate.
+fn ready_wait_result(
+    name: &str,
+    outcome: Result<Result<(), String>, tokio::time::error::Elapsed>,
+) -> Result<(), String> {
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("{name} not Running+ready in 30s ({e})")),
+    }
+}
+
 /// One churn cycle: create, wait until Running+ready, delete. Returns the
 /// three phase latencies, or the first error seen (best-effort delete on
 /// the ready-wait failure path so a failed cycle leaves no Pod behind).
@@ -373,9 +388,12 @@ async fn churn_cycle(
             }
         }
     };
-    if let Err(e) = tokio::time::timeout(Duration::from_secs(30), ready).await {
+    if let Err(e) = ready_wait_result(
+        name,
+        tokio::time::timeout(Duration::from_secs(30), ready).await,
+    ) {
         let _ = client.delete::<Pod>(name, None, Some("load-cleanup")).await;
-        return Err(format!("{name} not Running+ready in 30s ({e})"));
+        return Err(e);
     }
     let to_ready = started.elapsed();
 
@@ -574,6 +592,24 @@ fn percentile_is_nearest_rank_and_errors_carry_no_latency() {
     assert_eq!(empty.percentile(95), None);
     assert_eq!(empty.error_rate(), 0.0);
     assert!(empty.row("x", Duration::from_secs(1)).contains("| - |"));
+}
+
+#[tokio::test]
+async fn ready_wait_propagates_get_errors_not_only_timeouts() {
+    // Ready: proceeds.
+    assert_eq!(ready_wait_result("p", Ok(Ok(()))), Ok(()));
+    // An API error during the wait must reach the caller (and thus the
+    // error-rate gate), not fall through as a successful sample.
+    assert_eq!(
+        ready_wait_result("p", Ok(Err("get p: boom".to_string()))),
+        Err("get p: boom".to_string())
+    );
+    // Elapsed: keeps the timeout message naming the Pod.
+    let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    let err = ready_wait_result("p", Err(elapsed)).unwrap_err();
+    assert!(err.starts_with("p not Running+ready in 30s ("), "{err}");
 }
 
 #[test]
