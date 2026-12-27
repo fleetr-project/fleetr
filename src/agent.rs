@@ -220,8 +220,9 @@ pub struct SyncState {
     /// Node-local log store the shipper copies segments into every tick.
     pub store: LogStore,
     /// Node-local metrics TSDB fed by the collector on the tick
-    /// (fleetr#146, [`crate::metrics`]).
-    pub metrics: MetricsCollector,
+    /// (fleetr#146, [`crate::metrics`]); shared with the log listener,
+    /// which serves the top query from it (fleetr#147).
+    pub metrics: std::sync::Arc<std::sync::Mutex<MetricsCollector>>,
     /// This Node's capacity, for the node capacity series; set from
     /// `AgentConfig` by `run_until` (zero until then).
     pub capacity: Resources,
@@ -240,7 +241,7 @@ impl SyncState {
             probes: ProbeTracker::new(probes),
             logs,
             store,
-            metrics: MetricsCollector::new(),
+            metrics: std::sync::Arc::new(std::sync::Mutex::new(MetricsCollector::new())),
             capacity: Resources::default(),
             failed: BTreeMap::new(),
         }
@@ -358,15 +359,16 @@ fn collect_metrics<R: ContainerRuntime>(
             container: c.key.container.clone(),
         })
         .collect();
-    if let Some(report) = state
+    let mut metrics = state
         .metrics
-        .collect_if_due(now_ms, node, state.capacity, &samples)
-    {
+        .lock()
+        .expect("metrics collector lock poisoned");
+    if let Some(report) = metrics.collect_if_due(now_ms, node, state.capacity, &samples) {
         if report.rejected > 0 {
             eprintln!(
                 "fleetr agent: metrics collection rejected {} sample(s), {} total",
                 report.rejected,
-                state.metrics.rejected_total()
+                metrics.rejected_total()
             );
         }
     }
@@ -1306,6 +1308,13 @@ pub async fn run_until<R: ContainerRuntime>(
     stop: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(stop);
+    let mut state = SyncState::new(
+        BackoffConfig::default(),
+        ProbeConfig::default(),
+        PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
+        LogStore::new(cfg.log_dir.clone()),
+    );
+    state.capacity = cfg.capacity;
     // The Pod log listener: bind first so the registered address is the bound
     // one (port 0 is ephemeral). A bind failure is not fatal to the agent --
     // Pods still run -- but `ctl logs` then reports no registered address.
@@ -1316,6 +1325,8 @@ pub async fn run_until<R: ContainerRuntime>(
                 listener,
                 tls.server.clone(),
                 cfg.log_dir.clone(),
+                cfg.node.clone(),
+                state.metrics.clone(),
             ));
             let registered = bound.and_then(|a| match registered_log_address(a) {
                 Ok(addr) => Some(addr),
@@ -1345,13 +1356,6 @@ pub async fn run_until<R: ContainerRuntime>(
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
-    let mut state = SyncState::new(
-        BackoffConfig::default(),
-        ProbeConfig::default(),
-        PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
-        LogStore::new(cfg.log_dir.clone()),
-    );
-    state.capacity = cfg.capacity;
     let mut runner = NetProbeRunner;
     let mut network = NetworkState::default();
     // One activity tracker for proxy + Ingress (fleetr#141).
@@ -1662,7 +1666,8 @@ mod tests {
             )
             .unwrap()
         };
-        let store = st.metrics.store();
+        let metrics = st.metrics.lock().unwrap();
+        let store = metrics.store();
         // 1.5 CPU-seconds over the 15 s between collections.
         let rate = store
             .rate(&labels("pod_cpu_seconds_total"), 0, 20_000)
@@ -1672,7 +1677,7 @@ mod tests {
             store.gauge_mean(&labels("pod_memory_bytes"), 0, 20_000),
             Some(1_536.0)
         );
-        assert_eq!(st.metrics.rejected_total(), 0);
+        assert_eq!(metrics.rejected_total(), 0);
     }
 
     #[test]

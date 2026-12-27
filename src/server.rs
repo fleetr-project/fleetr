@@ -412,6 +412,11 @@ pub async fn start_with(
     server.set_log_fetcher(Arc::new(crate::logs::AgentLogFetcher::new(
         tls.client.clone(),
     )));
+    // Metrics top: the API route fans out to every Node's agent
+    // through this fetcher (fleetr#147).
+    server.set_metrics_fetcher(Arc::new(crate::metrics::AgentMetricsFetcher::new(
+        tls.client.clone(),
+    )));
     let api_addr = api.local_addr()?;
     // With a local wire there is no peer socket; report the API address in its place.
     let peer_addr = match &wire {

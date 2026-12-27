@@ -11,7 +11,7 @@
 //! - [`agent`]: the node agent loop.
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - [`log_store`]: the node-local log store and its shipper (fleetr#144).
-//! - [`metrics`]: agent-side Pod/Node metrics collection into `fleetr-metrics` (fleetr#146).
+//! - [`metrics`]: agent-side Pod/Node metrics collection and the top query (fleetr#146, fleetr#147).
 //! - `oci_runtime` (Linux only): the agent's container runtime on `fleetr-runtime`.
 //! - [`ctl`]: `fleetr ctl` over the mutual-TLS API.
 

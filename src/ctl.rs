@@ -11,7 +11,9 @@
 //! the output from the agent of the Node the Pod is bound to.
 
 use fleetr_api::api::{Audit, Error as ApiError, Event, EventType};
-use fleetr_api::http::{At, AuditEntry, AuditFilter, Client as Http, ClientError, LogQuery};
+use fleetr_api::http::{
+    At, AuditEntry, AuditFilter, Client as Http, ClientError, LogQuery, MetricsQuery, MetricsReport,
+};
 use fleetr_api::types::{
     Binding, Deployment, Ingress, Kind, Lease, Node, Pod, Role, Service, Volume, VolumeClaim,
 };
@@ -414,6 +416,21 @@ impl Client for NetClient {
         Err(convert(last))
     }
 
+    fn top(&self, query: &MetricsQuery) -> Result<MetricsReport, Error> {
+        // Like logs: an Unavailable is the route's answer (no fetcher
+        // installed), not a reason to retry the next server.
+        let mut last = ClientError::Transport("no API server configured".into());
+        for c in &self.servers {
+            let query = *query;
+            match self.handle.block_on(async move { c.metrics(&query).await }) {
+                Err(e @ ClientError::Transport(_)) => last = e,
+                Err(e) => return Err(convert(e)),
+                Ok(v) => return Ok(v),
+            }
+        }
+        Err(convert(last))
+    }
+
     fn list_with_rev(&self, kind: Kind) -> Result<(Vec<Value>, u64), Error> {
         by_kind!(kind, T => self
             .try_each(|c| async move { c.list::<T>(At::Latest).await })
@@ -645,6 +662,9 @@ mod tests {
             unimplemented!()
         }
         fn logs(&self, _pod: &str, _query: &LogQuery) -> Result<String, Error> {
+            unimplemented!()
+        }
+        fn top(&self, _query: &MetricsQuery) -> Result<MetricsReport, Error> {
             unimplemented!()
         }
         fn list_with_rev(&self, _kind: Kind) -> Result<(Vec<Value>, u64), Error> {

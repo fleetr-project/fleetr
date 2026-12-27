@@ -162,15 +162,18 @@ Rejected for now:
   grows when new verbs or kinds land. The built-in `cluster-admin` is
   the only wildcard, and it is code, not data.
 
-**Kindless verbs.** `plan` (`POST /v1/plan`) and `audit`
-(`POST /v1/audit`) act on no kind, so they are represented by a rule
-with an empty `kinds` list: `{verbs: [plan], kinds: [], scope: all}`.
-Empty `kinds` is valid only when every verb in the rule is `plan` or
-`audit`, the scope is `all`, and `history` is absent; conversely
-`plan`/`audit` may not appear in a rule with non-empty `kinds`, and
-every other verb requires non-empty `kinds`. There is no name or
-`self` scoping for kindless verbs — holding `plan` is holding all of
-it, which is why neither seeded system role (section 5) gets it.
+**Kindless verbs.** `plan` (`POST /v1/plan`), `audit`
+(`POST /v1/audit`), and `metrics` (`GET /v1/metrics`, the
+`ctl top` query, fleetr#147) act on no kind, so they are
+represented by a rule with an empty `kinds` list:
+`{verbs: [plan], kinds: [], scope: all}`. Empty `kinds` is valid
+only when every verb in the rule is kindless, the scope is `all`,
+and `history` is absent; conversely a kindless verb may not appear
+in a rule with non-empty `kinds`, and every other verb requires
+non-empty `kinds`. There is no name or `self` scoping for kindless
+verbs — holding `plan` is holding all of it, which is why neither
+seeded system role (section 5) gets any of them; `metrics` stays
+`admin`-only until an operator binds a `metrics` grant.
 
 **Pod logs.** `GET /v1/Pod/{name}/logs` is its own verb, `logs`, on
 kind `Pod`: it is not implied by `get Pod` (container output is more
