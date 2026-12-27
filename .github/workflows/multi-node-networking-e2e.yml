@@ -66,6 +66,10 @@ jobs:
       - name: scripts/multi-node-networking-e2e.sh (root)
         # sudo drops the environment (and -E is ignored on the hosted
         # runner), so pass the variables the script needs explicitly.
-        run: sudo env "PATH=$PATH" MULTI_NODE_E2E_SKIP_BUILD=1 bash scripts/multi-node-networking-e2e.sh
+        # HOME too: the script compiles testdata/netprobe.rs with rustc,
+        # which must find the toolchain the build step installed for
+        # the runner user instead of auto-installing another copy
+        # under root's HOME.
+        run: sudo env "PATH=$PATH" "HOME=$HOME" RUSTUP_AUTO_INSTALL=0 MULTI_NODE_E2E_SKIP_BUILD=1 bash scripts/multi-node-networking-e2e.sh
       - name: Cargo.lock unchanged
         run: git diff --exit-code Cargo.lock

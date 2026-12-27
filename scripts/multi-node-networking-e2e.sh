@@ -240,10 +240,24 @@ apply_workloads() {
 step "apply web (agent-b) + client (agent-a) + Service + Ingress"
 TIMEOUT=60 until_ok apply_workloads || fail "apply workloads"
 
-pods_ready() {
-  [ "$(timeout 10 ctl -o json get pod 2>/dev/null | jq '[.[] | select(.status.ready == true)] | length')" = 2 ]
+ready_count() {
+  timeout 10 ctl -o json get pod 2>/dev/null \
+    | jq '[.[] | select(.status.ready == true)] | length' 2>/dev/null || echo 0
 }
-TIMEOUT=120 until_ok pods_ready || fail "Pods did not become Ready"
+# Container start plus readiness probing on a loaded 2-core runner is
+# the slow step (the first CI run needed just over 120 s); poll with
+# progress so a stuck Pod is visible in the log, not just at the end.
+wait_pods_ready() {
+  local end=$((SECONDS + 300)) n=0
+  while :; do
+    n=$(ready_count)
+    [ "$n" = 2 ] && return 0
+    [ $SECONDS -lt $end ] || return 1
+    echo "waiting for Pods: $n/2 ready"
+    sleep 10
+  done
+}
+wait_pods_ready || fail "Pods did not become Ready"
 ctl get pod; ctl get svc; ctl get ing
 
 pod_field() { # <deployment> <jq-path>
