@@ -107,7 +107,7 @@ the fake-runtime dev cluster and waits for the Pod to reach `Running`.
 The real pull path is verified by `scripts/registry-e2e.sh`
 (fleetr#150): as root on Linux it starts three servers and an
 `--runtime oci` agent with an empty image cache, applies a Deployment
-running `docker.io/library/nginx` pinned by digest plus a Service and
+running `ghcr.io/nginxinc/nginx-unprivileged` pinned by digest plus a Service and
 an Ingress, waits for the Pod to become Ready, and asserts the nginx
 welcome page through both the Service cluster IP and the Ingress
 listener. `.github/workflows/registry-e2e.yml` runs it on
