@@ -155,6 +155,7 @@ impl Cluster {
             node_address: None,
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
             service_cidr: self.service_cidr.clone(),
+            nat_egress: true,
         };
         tokio::spawn(agent::run(cfg, tls, FakeRuntime::default(), server::now_ms))
     }

@@ -9,6 +9,15 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- NAT egress wiring (fleetr#157): the agent syncs the runtime NAT
+  table (fleetr-runtime#39) every tick once its Pod slice is ensured
+  and its lease is fresh, so Pods can reach LAN/internet addresses
+  through masquerade on their Node. `fleetr agent --no-nat-egress`
+  disables masquerade; the table is still synced, scoped to
+  Pod-to-Pod with other forwarded Pod traffic dropped. A sync
+  failure is logged every tick and does not flap Node readiness.
+  Privileged Pod-to-external verification remains fleetr#134.
+
 - Backup/restore and upgrade runbook (fleetr#153): `fleetr backup
   --data-dir <dir> --out <dir>` copies a stopped server's `raft.wal` +
   `audit.log` into a new directory with a `manifest.json` (format

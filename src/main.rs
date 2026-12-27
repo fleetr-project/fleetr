@@ -348,6 +348,12 @@ struct AgentArgs {
     /// Service cluster-IP range, as `fleetr server --service-cidr`.
     #[arg(long, default_value = agent::DEFAULT_SERVICE_CIDR)]
     service_cidr: String,
+    /// Do not masquerade Pod traffic leaving the cluster
+    /// (docs/cross-node-networking.md, fleetr#157). The NAT table is
+    /// still synced every tick, scoped to Pod-to-Pod with other
+    /// forwarded Pod traffic dropped.
+    #[arg(long)]
+    no_nat_egress: bool,
 }
 
 /// Validate `--pod-cidr` / `--node-cidr-mask` / `--service-cidr` at
@@ -520,6 +526,7 @@ async fn main() {
                 node_address: a.node_address,
                 pod_cidr: a.pod_cidr,
                 service_cidr: a.service_cidr,
+                nat_egress: !a.no_nat_egress,
             };
             match a.runtime {
                 RuntimeKind::Fake => {
