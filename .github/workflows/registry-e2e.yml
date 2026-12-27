@@ -49,8 +49,8 @@ jobs:
       - name: cargo build
         run: cargo build
       - name: scripts/registry-e2e.sh (root)
-        env:
-          REGISTRY_E2E_SKIP_BUILD: "1"
-        run: sudo -E env "PATH=$PATH" bash scripts/registry-e2e.sh
+        # sudo drops the environment (and -E is ignored on the hosted
+        # runner), so pass the two variables the script needs explicitly.
+        run: sudo env "PATH=$PATH" REGISTRY_E2E_SKIP_BUILD=1 bash scripts/registry-e2e.sh
       - name: Cargo.lock unchanged
         run: git diff --exit-code Cargo.lock

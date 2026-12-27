@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-registry pull-and-run verification (fleetr#150): pull a named
-# public image by digest from Docker Hub, run it as a Pod through the
+# public image by digest from GHCR, run it as a Pod through the
 # real OCI runtime, and assert an HTTP response through both the
 # Service cluster IP and the Ingress listener.
 #
@@ -18,11 +18,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-# nginx 1.27, pinned by its multi-arch index digest so the exact image
-# bytes are verified on every run (tags can move). To bump: resolve the
-# new tag's Docker-Content-Digest from registry-1.docker.io and update
+# nginx-unprivileged 1.27 from GHCR, pinned by its multi-arch index
+# digest so the exact image bytes are verified on every run (tags can
+# move). It serves the nginx welcome page on port 8080. To bump:
+# resolve the new tag's Docker-Content-Digest from ghcr.io and update
 # this line; the ci_config test checks the reference stays digest-pinned.
-IMAGE=${REGISTRY_E2E_IMAGE:-docker.io/library/nginx@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d}
+# GHCR, not Docker Hub: fleetr-runtime currently maps docker.io to
+# https://docker.io, which redirects /v2/ to www.docker.com HTML
+# instead of answering as a registry (the real API host is
+# registry-1.docker.io) -- found by this script's first CI run,
+# tracked in fleetr-runtime#49. Switch back to a docker.io reference
+# once that is fixed and the lockfile bumped.
+IMAGE=${REGISTRY_E2E_IMAGE:-ghcr.io/nginxinc/nginx-unprivileged@sha256:2ab8a5f2333e28ddb38819b0eb86fb71b959f5a481cec62cef574570f2d8c573}
 
 [ "$(uname -s)" = Linux ] || { echo "registry-e2e: Linux only" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "registry-e2e: must run as root (real OCI runtime, bridge)" >&2; exit 1; }
@@ -121,7 +128,7 @@ web = Deployment {
                 name = "web"
                 image = "$IMAGE"
                 resources = {cpuMillis = 250, memoryBytes = 256 * 1024 * 1024}
-                readiness = {tcp.port = 80}
+                readiness = {tcp.port = 8080}
             }]
         }
     }
@@ -131,7 +138,7 @@ web_svc = Service {
     metadata.name = "web"
     spec = {
         selector = _labels
-        ports = [{name = "http", port = 80, targetPort = 80}]
+        ports = [{name = "http", port = 80, targetPort = 8080}]
     }
 }
 
