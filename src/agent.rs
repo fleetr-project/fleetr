@@ -1182,7 +1182,6 @@ fn registered_log_address(bound: SocketAddr) -> Result<String, String> {
     }
 }
 
-/// Parse `"10.244.0.0/16"` into `(network, prefix_len)`; host bits masked.
 /// Sync the NAT egress table through the runtime (fleetr#157): the
 /// cluster Pod/Service CIDRs and the `--no-nat-egress` flag, which
 /// only flips `nat_enabled` -- the sync itself is never skipped, so
@@ -1206,6 +1205,7 @@ fn sync_nat_egress<R: ContainerRuntime>(cfg: &AgentConfig, rt: &mut R) -> Result
         .map_err(|e| format!("syncing NAT egress failed: {e:?}"))
 }
 
+/// Parse `"10.244.0.0/16"` into `(network, prefix_len)`; host bits masked.
 fn parse_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
     let (addr, prefix) = cidr.split_once('/')?;
     let addr: Ipv4Addr = addr.parse().ok()?;
@@ -3138,9 +3138,6 @@ mod tests {
             0,
         ))
         .unwrap();
-        // The proxy reconciled against the live Service list: the
-        // cluster IP was synced onto the runtime (the /32 on a real
-        // Node), so its listener could bind.
         // NAT egress synced in the same pass (fleetr#157): cluster
         // CIDRs, NAT on by default.
         assert_eq!(
@@ -3151,6 +3148,9 @@ mod tests {
                 true
             ))
         );
+        // The proxy reconciled against the live Service list: the
+        // cluster IP was synced onto the runtime (the /32 on a real
+        // Node), so its listener could bind.
         assert_eq!(
             fake.service_addresses(),
             &["127.0.0.1".parse().unwrap()].into_iter().collect()
