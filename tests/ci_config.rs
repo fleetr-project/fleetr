@@ -71,3 +71,63 @@ fn toolchain_is_pinned_and_ci_keeps_lockfile() {
         "CI must fail if a run re-resolves Cargo.lock"
     );
 }
+
+#[test]
+fn registry_e2e_workflow_is_dispatch_scheduled_and_digest_pinned() {
+    // fleetr#150: the real-registry pull must stay verifiable without
+    // making unrelated PRs depend on a public registry. If the workflow
+    // loses its dispatch/schedule triggers, gains an unfiltered PR
+    // trigger, leaves ubuntu-latest (RULES.md #12), or the script stops
+    // pinning the image by digest, this fails instead of the coverage
+    // silently going soft.
+    let wf = read(".github/workflows/registry-e2e.yml");
+    for needle in [
+        "workflow_dispatch:",
+        "schedule:",
+        "runs-on: ubuntu-latest",
+        "permissions:\n  contents: read",
+        "bash scripts/registry-e2e.sh",
+        // PR runs are path-gated to the files under test only.
+        "paths:",
+        "\"scripts/registry-e2e.sh\"",
+    ] {
+        assert!(
+            wf.contains(needle),
+            "registry-e2e.yml missing {needle}:\n{wf}"
+        );
+    }
+    for banned in ["macos-", "windows-", "contents: write"] {
+        assert!(
+            !wf.contains(banned),
+            "registry-e2e.yml must not contain {banned}"
+        );
+    }
+    for line in wf.lines().filter(|l| l.contains("uses:")) {
+        let action = line.split("uses:").nth(1).unwrap().trim();
+        let (_, rev) = action
+            .split_once('@')
+            .unwrap_or_else(|| panic!("unpinned action: {line}"));
+        let sha = rev.split_whitespace().next().unwrap();
+        assert_eq!(sha.len(), 40, "action not pinned by SHA: {line}");
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "action not pinned by SHA: {line}"
+        );
+    }
+
+    let script = read("scripts/registry-e2e.sh");
+    let digest = script
+        .split("@sha256:")
+        .nth(1)
+        .expect("registry-e2e.sh must pin the image by digest");
+    let hex: String = digest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    assert_eq!(hex.len(), 64, "image digest must be a full sha256: {hex}");
+    // The assertion is an HTTP response from the pulled image, through
+    // both the Service cluster IP and the Ingress listener.
+    for needle in ["Welcome to nginx", "clusterIp", "Host: shop.example.com"] {
+        assert!(script.contains(needle), "registry-e2e.sh missing {needle}");
+    }
+}

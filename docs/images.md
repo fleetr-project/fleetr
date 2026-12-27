@@ -98,12 +98,22 @@ picked up by the next restart. `rootfs:` directories are used as-is.
 
 ## Verifying this page
 
-CI never pulls a public image. The fixture tests in
-`src/oci_runtime.rs` pull through an injected fixture transport
-(cache hit on the second start, eviction protecting the started-with
-digest, pull failure as a visible exited container), and
-`tests/real_image_example.rs` applies `examples/real-image.k` to the
-fake-runtime dev cluster and waits for the Pod to reach `Running`.
-A manual run of the commands above against the public nginx image is
-the evidence for the real pull path; record it in the PR or Issue that
-changes this behavior rather than adding a network dependency to CI.
+The fixture tests in `src/oci_runtime.rs` pull through an injected
+fixture transport (cache hit on the second start, eviction protecting
+the started-with digest, pull failure as a visible exited container),
+and `tests/real_image_example.rs` applies `examples/real-image.k` to
+the fake-runtime dev cluster and waits for the Pod to reach `Running`.
+
+The real pull path is verified by `scripts/registry-e2e.sh`
+(fleetr#150): as root on Linux it starts three servers and an
+`--runtime oci` agent with an empty image cache, applies a Deployment
+running `docker.io/library/nginx` pinned by digest plus a Service and
+an Ingress, waits for the Pod to become Ready, and asserts the nginx
+welcome page through both the Service cluster IP and the Ingress
+listener. `.github/workflows/registry-e2e.yml` runs it on
+`workflow_dispatch`, weekly on a schedule, and on PRs that touch the
+script or the workflow — deliberately not as a gate on unrelated PRs,
+so public-registry or network flakiness cannot make PR CI red. A red
+scheduled run means the pull path, the pinned digest, or the
+Service/Ingress path broke; the script prints `ctl` state and log
+tails to diagnose it.
