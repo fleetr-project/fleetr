@@ -222,3 +222,77 @@ fn live_migration_e2e_triggers_on_cargo_pin_changes() {
         );
     }
 }
+
+#[test]
+fn multi_node_networking_e2e_workflow_and_legs_stay_wired() {
+    // fleetr#134: the two-Node networking E2E is the only CI proof that
+    // Pod IP, Service, DNS, Ingress and NAT egress work together across
+    // Nodes. If the workflow loses its dispatch/schedule/path triggers,
+    // leaves ubuntu-latest (RULES.md #12), gains write access, or the
+    // script drops a leg, this fails instead of the coverage silently
+    // going soft.
+    let wf = read(".github/workflows/multi-node-networking-e2e.yml");
+    for needle in [
+        "workflow_dispatch:",
+        "schedule:",
+        "runs-on: ubuntu-latest",
+        "permissions:\n  contents: read",
+        "bash scripts/multi-node-networking-e2e.sh",
+        // PR runs are path-gated to the networking paths and the Cargo
+        // pins of the crates under test.
+        "paths:",
+        "\"scripts/multi-node-networking-e2e.sh\"",
+        "\"testdata/netprobe.rs\"",
+        "\"Cargo.lock\"",
+        "\"src/agent.rs\"",
+    ] {
+        assert!(
+            wf.contains(needle),
+            "multi-node-networking-e2e.yml missing {needle}:\n{wf}"
+        );
+    }
+    for banned in ["macos-", "windows-", "contents: write"] {
+        assert!(
+            !wf.contains(banned),
+            "multi-node-networking-e2e.yml must not contain {banned}"
+        );
+    }
+    for line in wf.lines().filter(|l| l.contains("uses:")) {
+        let action = line.split("uses:").nth(1).unwrap().trim();
+        let (_, rev) = action
+            .split_once('@')
+            .unwrap_or_else(|| panic!("unpinned action: {line}"));
+        let sha = rev.split_whitespace().next().unwrap();
+        assert_eq!(sha.len(), 40, "action not pinned by SHA: {line}");
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "action not pinned by SHA: {line}"
+        );
+    }
+
+    // Every leg of the Issue must stay asserted, by name, in the script:
+    // Pod IP both directions with the real peer IP, Service cluster IP,
+    // DNS resolution to that cluster IP, Ingress host routing, and NAT
+    // egress observed as the Node's host address at the external host.
+    let script = read("scripts/multi-node-networking-e2e.sh");
+    for needle in [
+        "leg 1: Pod IP",
+        "web peer=$CLIENT_IP:",
+        "client peer=$WEB_IP:",
+        "leg 2: Service cluster IP",
+        "/fetch/$CLUSTER_IP:80/",
+        "leg 3: cluster DNS",
+        "/resolve/web.svc.cluster.local",
+        "leg 4: Ingress",
+        "Host: shop.example.com",
+        "leg 5: NAT egress",
+        "external peer=$NODE_A_IP:",
+        // Placement is pinned, not left to the scheduler's score.
+        "nodeSelector",
+    ] {
+        assert!(
+            script.contains(needle),
+            "multi-node-networking-e2e.sh missing leg assertion {needle}"
+        );
+    }
+}

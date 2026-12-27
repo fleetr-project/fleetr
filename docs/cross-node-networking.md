@@ -414,9 +414,16 @@ pattern rather than inventing a new one:
   runner change is diagnosed from the log, as the bridge workflow
   already does for namespace creation.
 - The full multi-Node end-to-end (real agents, Service, DNS,
-  Ingress, egress together) is fleetr#134 and builds on this
-  topology test; it is not a substitute for it, because a failure
-  there must be attributable to one layer.
+  Ingress, egress together) is fleetr#134:
+  `scripts/multi-node-networking-e2e.sh` (workflow
+  `.github/workflows/multi-node-networking-e2e.yml`, dispatch +
+  weekly + path-gated PRs) runs two real agents in two namespaces on
+  a LAN bridge plus an external-host namespace, pins a `web` Pod to
+  one Node and a `client` Pod to the other, and asserts each leg
+  separately (Pod IP both directions with the real peer IP, Service
+  cluster IP, DNS, Ingress, NAT egress observed as the Node's host
+  address). It builds on this topology test; it is not a substitute
+  for it, because a failure there must be attributable to one layer.
 
 ## Out of scope, with revisit triggers
 

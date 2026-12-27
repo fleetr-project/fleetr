@@ -1,0 +1,71 @@
+name: Multi-Node networking E2E
+
+# fleetr#134 acceptance: two real agents as two Nodes (netns each, LAN
+# bridge between them) proving Pod IP, Service cluster IP, cluster
+# DNS, Ingress, and NAT egress in one topology, each leg asserted
+# separately. Needs root/namespaces/nftables, so it is not a PR gate
+# for unrelated changes: it runs on demand, weekly (so a networking
+# regression is noticed even in a quiet week), and on PRs that touch
+# the networking paths or the Cargo pins of the crates under test,
+# where the run is the point. ubuntu-latest only (RULES.md #12).
+# There is no skip path in the script: a runner that cannot do
+# namespaces/bridges fails with the leg named, never green-with-skip.
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 03:47 UTC (off the top of the hour).
+    - cron: "47 3 * * 1"
+  pull_request:
+    paths:
+      - ".github/workflows/multi-node-networking-e2e.yml"
+      - "scripts/multi-node-networking-e2e.sh"
+      - "testdata/netprobe.rs"
+      # The agent networking wiring and the crates it links: a pin
+      # bump of fleetr-runtime / fleetr-agent must re-prove the legs.
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/agent.rs"
+      - "src/dns.rs"
+      - "src/proxy.rs"
+      - "src/ingress.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multi-node-networking-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  multi-node-networking-e2e:
+    name: multi-node-networking-e2e.sh (two Nodes, root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show toolchain and kernel
+        run: |
+          rustc --version && cargo --version
+          uname -r
+          sysctl net.ipv4.ip_forward || true
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-multi-node-e2e-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-multi-node-e2e-
+      # Build as the runner user (cargo cache stays usable), then run
+      # the script as root: namespaces, bridges and nftables need it.
+      # The script prints ctl state, routes, nft rulesets and log tails
+      # on failure, so no artifact upload is needed to diagnose a red run.
+      - name: cargo build
+        run: cargo build
+      - name: scripts/multi-node-networking-e2e.sh (root)
+        # sudo drops the environment (and -E is ignored on the hosted
+        # runner), so pass the variables the script needs explicitly.
+        run: sudo env "PATH=$PATH" MULTI_NODE_E2E_SKIP_BUILD=1 bash scripts/multi-node-networking-e2e.sh
+      - name: Cargo.lock unchanged
+        run: git diff --exit-code Cargo.lock
