@@ -315,8 +315,12 @@ impl Running {
     }
 
     /// Run until a task ends (they only end on a fatal listener error).
+    /// Cancellation-safe: the handles stay in `self.tasks`, so a caller
+    /// racing this against a shutdown signal (main.rs) still holds them
+    /// for [`Drop`] to abort; draining them here would detach the tasks
+    /// when the signal wins.
     pub async fn wait(&mut self) {
-        for t in self.tasks.drain(..) {
+        for t in &mut self.tasks {
             let _ = t.await;
         }
     }
@@ -601,6 +605,52 @@ mod tests {
         assert_eq!(
             denial_flush_grace(Duration::from_secs(1)),
             Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_leaves_tasks_for_drop_to_abort() {
+        // The production stop path races wait() against a shutdown
+        // signal, then drops Running to stop every task. If wait()
+        // drained the handles, cancelling it would detach the tasks
+        // and the drop would abort nothing.
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = aborted.clone();
+        let task = tokio::spawn(async move {
+            let _guard = Guard(flag);
+            std::future::pending::<()>().await;
+        });
+        let mut running = Running {
+            id: 1,
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            leader: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            server: Server::new(fleetr_api::api::Api::new()),
+            tick: Duration::from_millis(50),
+            tasks: vec![task],
+        };
+        tokio::select! {
+            _ = running.wait() => panic!("wait returned while its task still runs"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        assert!(!aborted.load(Ordering::SeqCst), "task ended on its own");
+        drop(running);
+        for _ in 0..100 {
+            if aborted.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "drop after a cancelled wait must abort the tasks"
         );
     }
 
