@@ -215,6 +215,10 @@ impl fleetr_api::cluster::Host for Tracked {
         self.check()?;
         self.member.submit_denial(record, at_ms)
     }
+    fn flush_denial_audit(&mut self) -> io::Result<Out> {
+        self.check()?;
+        self.member.flush_denial_audit()
+    }
     fn read(&mut self) -> io::Result<(ReqId, Out)> {
         self.check()?;
         self.member.read()
@@ -300,6 +304,8 @@ pub struct Running {
     pub peer_addr: SocketAddr,
     leader: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    server: Arc<Server>,
+    tick: Duration,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -309,10 +315,40 @@ impl Running {
     }
 
     /// Run until a task ends (they only end on a fatal listener error).
-    pub async fn wait(mut self) {
+    pub async fn wait(&mut self) {
         for t in self.tasks.drain(..) {
             let _ = t.await;
         }
+    }
+
+    /// Emit every coalesced RBAC denial record now, window or not
+    /// (docs/rbac.md section 4, fleetr#168). The records are proposed
+    /// through Raft (or forwarded to the leader), so they only land if
+    /// the node keeps ticking for [`Running::denial_flush_grace`]
+    /// afterwards; [`Running::shutdown`] does both for one node, and a
+    /// caller stopping several nodes flushes all of them first so a
+    /// follower's forwarded record still has a leader to land on.
+    pub fn flush_denial_audit(&self) {
+        self.server.flush_denial_audit();
+    }
+
+    /// How long to keep ticking after [`Running::flush_denial_audit`]
+    /// so the flushed records can be forwarded, proposed and committed
+    /// before the node stops. Best-effort: a partitioned node cannot
+    /// commit them however long it waits, and denial audit is already
+    /// lossy under flood (docs/rbac.md section 4), so the wait is
+    /// bounded instead of blocking shutdown on quorum.
+    pub fn denial_flush_grace(&self) -> Duration {
+        denial_flush_grace(self.tick)
+    }
+
+    /// Stop gracefully: flush coalesced denial audit records, give
+    /// them [`Running::denial_flush_grace`] to commit, then stop every
+    /// task (the drop). Dropping without this is the crash path and
+    /// loses the last coalescing window's denials.
+    pub async fn shutdown(self) {
+        self.flush_denial_audit();
+        tokio::time::sleep(self.denial_flush_grace()).await;
     }
 }
 
@@ -323,6 +359,12 @@ impl Drop for Running {
             t.abort();
         }
     }
+}
+
+/// The bounded wait after a denial-audit flush; see
+/// [`Running::denial_flush_grace`].
+fn denial_flush_grace(tick: Duration) -> Duration {
+    (tick * 20).clamp(Duration::from_millis(100), Duration::from_secs(2))
 }
 
 /// Starts the tasks that route one node's outbox; see [`Wire::Local`].
@@ -484,6 +526,8 @@ pub async fn start_with(
         peer_addr,
         leader,
         stopped,
+        server,
+        tick: cfg.tick,
         tasks,
     })
 }
@@ -543,6 +587,22 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denial_flush_grace_scales_with_tick_and_is_bounded() {
+        assert_eq!(
+            denial_flush_grace(Duration::from_millis(50)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            denial_flush_grace(Duration::from_millis(1)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            denial_flush_grace(Duration::from_secs(1)),
+            Duration::from_secs(2)
+        );
+    }
 
     #[test]
     fn compaction_target_waits_for_the_slack_then_retains_the_window() {

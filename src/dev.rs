@@ -269,7 +269,9 @@ impl Dev {
     }
 
     /// Stop the in-process agent gracefully (it drains and stops its fake
-    /// containers, as on SIGTERM), then stop the servers by dropping them.
+    /// containers, as on SIGTERM), flush every node's coalesced RBAC
+    /// denial audit records (docs/rbac.md section 4, fleetr#168), then
+    /// stop the servers by dropping them.
     pub async fn shutdown(mut self) {
         if let Some(mut agent) = self.agent.take() {
             if let Some(binding) = agent.binding.take() {
@@ -287,6 +289,19 @@ impl Dev {
                 agent.handle.abort();
             }
         }
+        // Flush all nodes before any of them stops: a follower's
+        // flushed record is forwarded to the leader, which must still
+        // be ticking to propose and commit it.
+        let grace = self
+            .nodes
+            .values()
+            .map(|n| n.denial_flush_grace())
+            .max()
+            .unwrap_or_default();
+        for node in self.nodes.values() {
+            node.flush_denial_audit();
+        }
+        tokio::time::sleep(grace).await;
     }
 }
 

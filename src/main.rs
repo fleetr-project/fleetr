@@ -403,6 +403,30 @@ fn read_manifest(path: &str) -> std::io::Result<String> {
     }
 }
 
+/// Resolve on SIGINT or (on Unix) SIGTERM, the signals a supervisor
+/// stops a server with.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("fleetr: {msg}");
     std::process::exit(1);
@@ -478,14 +502,24 @@ async fn main() {
             cfg.retention_revisions = a.retention_revisions;
             cfg.pod_network = pod_network;
             cfg.service_network = service_network;
-            let running = server::start(cfg, tls, a.api_addr, a.peer_addr)
+            let mut running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
             eprintln!(
                 "fleetr server {}: api {} peers {}",
                 running.id, running.api_addr, running.peer_addr
             );
-            running.wait().await;
+            // SIGINT/SIGTERM stop gracefully so the shutdown flush
+            // records the last window's coalesced RBAC denials
+            // (docs/rbac.md section 4, fleetr#168); a task ending on
+            // its own takes the same path.
+            tokio::select! {
+                _ = shutdown_signal() => {
+                    eprintln!("fleetr server {}: stopping", running.id);
+                }
+                _ = running.wait() => {}
+            }
+            running.shutdown().await;
         }
         Command::Agent(a) => {
             if a.pod_mtu == 0 {
