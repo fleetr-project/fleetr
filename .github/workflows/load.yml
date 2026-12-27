@@ -1,0 +1,69 @@
+name: Load
+
+# Load harness (fleetr#152): manual dispatch only, so no PR or push pays
+# for it and no absolute latency number gates anything (CI variance).
+# The gate inside the harness is completion plus error rate; the report
+# lands in the run summary. See docs/load.md.
+on:
+  workflow_dispatch:
+    inputs:
+      api_ops:
+        description: "API read operations"
+        default: "300"
+      api_rate:
+        description: "Target API rate (ops/s, 0 = unpaced)"
+        default: "100"
+      workers:
+        description: "API worker tasks"
+        default: "8"
+      churn_cycles:
+        description: "Pod create-to-ready-to-delete cycles"
+        default: "30"
+      churn_workers:
+        description: "Pod churn worker tasks"
+        default: "4"
+      max_error_rate:
+        description: "Error-rate gate (0..1)"
+        default: "0.01"
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    name: load.sh (API + Pod churn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-load-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-load-
+      - name: scripts/load.sh
+        env:
+          FLEETR_LOAD_API_OPS: ${{ inputs.api_ops }}
+          FLEETR_LOAD_API_RATE: ${{ inputs.api_rate }}
+          FLEETR_LOAD_WORKERS: ${{ inputs.workers }}
+          FLEETR_LOAD_CHURN_CYCLES: ${{ inputs.churn_cycles }}
+          FLEETR_LOAD_CHURN_WORKERS: ${{ inputs.churn_workers }}
+          FLEETR_LOAD_MAX_ERROR_RATE: ${{ inputs.max_error_rate }}
+          FLEETR_LOAD_REPORT: ${{ github.workspace }}/load-report.md
+        run: bash scripts/load.sh
+      - name: Load report to run summary
+        if: always()
+        run: |
+          if [ -f load-report.md ]; then
+            cat load-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "load harness produced no report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Cargo.lock unchanged
+        run: git diff --exit-code Cargo.lock

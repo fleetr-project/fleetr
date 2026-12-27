@@ -9,6 +9,13 @@ GitHub Release notes, so write it for operators, not for the commit log.
 
 ## [Unreleased]
 
+- Load harness (fleetr#152): `scripts/load.sh` runs API reads and Pod
+  create-to-ready-to-delete churn against three in-process servers and
+  a fake-runtime agent at stated rates, reporting latency percentiles
+  and error rate; the gate is completion plus error rate, never
+  absolute latency. Also runnable via the dispatch-only Load workflow.
+  Baseline recorded in docs/load.md.
+
 - Live migration E2E (fleetr#149): `tests/live_migration.rs` moves a
   stateful workload between two simulated Nodes using the real
   fleetr-migrate orchestration and CRIU checkpoint/restore, with
