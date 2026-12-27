@@ -341,3 +341,73 @@ async fn seeded_policy_is_enforced_for_admin_node_agent_and_unknown() {
     drop(cluster);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn dev_config(dir: &std::path::Path) -> DevConfig {
+    DevConfig {
+        dir: dir.to_path_buf(),
+        port: 0,
+        seed: 0,
+        faults: false,
+        tick: Duration::from_millis(20),
+        retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
+        agent_node: None,
+        pod_network: fleetr::controller::PodCidrConfig::default(),
+        service_network: fleetr::controller::ServiceCidrConfig::default(),
+        ingress_port: 0,
+    }
+}
+
+// Shutdown flush (fleetr#168, docs/rbac.md section 4): a denial in the
+// last coalescing window before a graceful stop is in the audit log
+// after restart. The one-minute window has not expired, so without
+// the flush on shutdown the record never lands and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denial_before_shutdown_is_in_audit_after_restart() {
+    let dir = std::env::temp_dir().join(format!("fleetr-rbac-shutdown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cluster: Dev = dev::start(dev_config(&dir)).await.unwrap();
+    let leader = eventually("a leader", || async { cluster.leader() }).await;
+    let addr = cluster.api_addrs()[&leader];
+    let server = node_identity(leader);
+    let admin = client(&dir, ADMIN, addr, &server);
+    // Wait for the seeded policy so the denial is an RBAC denial
+    // against a written store, not the pre-seed startup denial (which
+    // is deliberately not audit-logged).
+    eventually("seeded policy", || async {
+        let (roles, _) = admin.list::<Role>(At::Latest).await.ok()?;
+        (roles.len() == 2).then_some(())
+    })
+    .await;
+    let agent = client(&dir, AGENT, addr, &server);
+    assert_forbidden(
+        "agent creates a Deployment",
+        agent.create(&deployment(), Some("rbac test")).await,
+    );
+    cluster.shutdown().await;
+
+    let cluster: Dev = dev::start(dev_config(&dir)).await.unwrap();
+    let leader = eventually("a leader after restart", || async { cluster.leader() }).await;
+    let admin = client(
+        &dir,
+        ADMIN,
+        cluster.api_addrs()[&leader],
+        &node_identity(leader),
+    );
+    let entries = eventually("denial in audit after restart", || async {
+        let entries = admin.audit(&Default::default()).await.ok()?;
+        entries
+            .iter()
+            .any(|e| e.actor == AGENT && e.denial.is_some())
+            .then_some(entries)
+    })
+    .await;
+    let denial = entries
+        .iter()
+        .find(|e| e.actor == AGENT && e.denial.is_some())
+        .expect("denial recorded");
+    let d = denial.denial.as_ref().unwrap();
+    assert_eq!(d.verb, "create");
+    assert_eq!(d.kind.as_deref(), Some("Deployment"));
+    drop(cluster);
+    let _ = std::fs::remove_dir_all(&dir);
+}
