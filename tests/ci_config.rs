@@ -175,3 +175,50 @@ fn load_workflow_is_dispatch_only_and_runs_the_harness() {
         "scripts/load.sh must run the load harness:\n{script}"
     );
 }
+
+#[test]
+fn live_migration_e2e_triggers_on_cargo_pin_changes() {
+    // fleetr#183: the gated CRIU live-migration E2E exercises the
+    // fleetr-runtime / fleetr-migrate code pinned in Cargo.toml /
+    // Cargo.lock, so a pin-only PR must trigger it. If either path
+    // drops out of the trigger list (or the workflow leaves
+    // ubuntu-latest / gains write access), this fails instead of a
+    // pin bump merging with only the skip-path check.sh green.
+    let wf = read(".github/workflows/live-migration-e2e.yml");
+    // Only the trigger block counts: a mention elsewhere in the file
+    // (step commands, comments) must not satisfy this.
+    let paths = wf
+        .split("pull_request:")
+        .nth(1)
+        .and_then(|rest| rest.split("\npermissions:").next())
+        .expect("live-migration-e2e.yml must gate pull requests");
+    for needle in [
+        "- Cargo.toml",
+        "- Cargo.lock",
+        "- tests/live_migration.rs",
+        "- testdata/counter.rs",
+        "- docs/live-migration.md",
+        "- .github/workflows/live-migration-e2e.yml",
+    ] {
+        assert!(
+            paths.lines().any(|l| l.trim() == needle),
+            "live-migration-e2e.yml pull_request paths missing {needle}:\n{paths}"
+        );
+    }
+    for needle in [
+        "runs-on: ubuntu-latest",
+        "permissions:\n  contents: read",
+        "FLEETR_REQUIRE_CRIU=1",
+    ] {
+        assert!(
+            wf.contains(needle),
+            "live-migration-e2e.yml missing {needle}:\n{wf}"
+        );
+    }
+    for banned in ["macos-", "windows-", "contents: write"] {
+        assert!(
+            !wf.contains(banned),
+            "live-migration-e2e.yml must not contain {banned}"
+        );
+    }
+}
