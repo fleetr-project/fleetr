@@ -35,6 +35,7 @@ struct Cluster {
     nodes: BTreeMap<u64, Running>,
     admin: Arc<ClientConfig>,
     agent_tls: Tls,
+    agent_b_tls: Tls,
 }
 
 fn leaf_tls(dir: &std::path::Path, identity: &str) -> Tls {
@@ -60,6 +61,7 @@ impl Cluster {
         let _ = std::fs::remove_dir_all(&dir);
         let mut ids: Vec<String> = IDS.iter().map(|i| peer::node_identity(*i)).collect();
         ids.push("agent-a".into());
+        ids.push("agent-b".into());
         ids.push("admin".into());
         creds::init(&dir, &ids, Duration::from_secs(3600)).unwrap();
 
@@ -81,6 +83,7 @@ impl Cluster {
                 .collect(),
             admin: leaf_tls(&dir, "admin").client,
             agent_tls: leaf_tls(&dir, "agent-a"),
+            agent_b_tls: leaf_tls(&dir, "agent-b"),
             dir,
             peers,
             apis,
@@ -123,8 +126,16 @@ impl Cluster {
     }
 
     fn start_agent(&self) -> JoinHandle<()> {
+        self.start_agent_named("agent-a", self.agent_tls.clone())
+    }
+
+    fn start_agent_b(&self) -> JoinHandle<()> {
+        self.start_agent_named("agent-b", self.agent_b_tls.clone())
+    }
+
+    fn start_agent_named(&self, node: &str, tls: Tls) -> JoinHandle<()> {
         let cfg = agent::AgentConfig {
-            node: "agent-a".into(),
+            node: node.into(),
             servers: IDS
                 .iter()
                 .map(|i| (self.apis[i], peer::node_identity(*i)))
@@ -135,7 +146,7 @@ impl Cluster {
             },
             tick: Duration::from_millis(100),
             lease_ttl: LEASE_TTL,
-            log_dir: self.dir.join("agent-logs"),
+            log_dir: self.dir.join(format!("{node}-logs")),
             log_addr: "127.0.0.1:0".parse().unwrap(),
             pod_mtu: agent::DEFAULT_POD_MTU,
             ingress_port: 0,
@@ -145,12 +156,7 @@ impl Cluster {
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
             service_cidr: self.service_cidr.clone(),
         };
-        tokio::spawn(agent::run(
-            cfg,
-            self.agent_tls.clone(),
-            FakeRuntime::default(),
-            server::now_ms,
-        ))
+        tokio::spawn(agent::run(cfg, tls, FakeRuntime::default(), server::now_ms))
     }
 }
 
@@ -210,6 +216,16 @@ fn deployment(replicas: i64) -> Deployment {
 async fn running_pods(c: &Client) -> Option<Vec<Pod>> {
     let (pods, _) = c.list::<Pod>(At::Latest).await.ok()?;
     Some(pods)
+}
+
+/// Exactly `n` Pods, all Running and ready, on any Node.
+async fn all_ready_pods(c: &Client, n: usize) -> Option<Vec<Pod>> {
+    let pods = running_pods(c).await?;
+    let ok = pods.len() == n
+        && pods
+            .iter()
+            .all(|p| p.status.phase == PodPhase::Running && p.status.ready);
+    ok.then_some(pods)
 }
 
 /// Pods bound to agent-a and reported Running and ready; `n` of them exactly.
@@ -818,6 +834,207 @@ async fn scale_to_zero_synthetic_traffic_e2e() {
     .await;
     eventually("1 ready pod after force-wake", || async {
         ready_pods(&api, 1).await
+    })
+    .await;
+}
+
+/// Multi-Node failure (fleetr#151): Pods spread over two agents, one agent
+/// is killed, and within a stated bound its lease lapses (Node NotReady),
+/// its Pods are recreated on the survivor, and the Service endpoint set
+/// converges to the survivor's Pods with the survivor's proxy accepting
+/// connections again. Byte-level Service traffic cannot complete here:
+/// FakeRuntime Pod IPs are unroutable in-process (see the scale-to-zero
+/// test), so traffic recovery is asserted as endpoint convergence plus a
+/// live proxy listener on the survivor; the real-traffic leg needs the
+/// OCI runtime (fleetr#134 / the owner's lab).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killing_one_of_two_agents_reschedules_pods_and_service_recovers_within_bound() {
+    // Design bound: lease TTL (3 s) + one controller pass to mark the Node
+    // NotReady and delete its Pods + scheduling/agent ticks to recreate
+    // them ready on the survivor -- a few seconds locally. The asserted
+    // bound keeps a wide margin for a loaded 2-core CI runner running the
+    // cluster tests in parallel (same call as the scale-to-zero bound),
+    // while still failing a stuck reschedule instead of waiting forever.
+    const RECOVERY_BOUND: Duration = Duration::from_secs(20);
+    const SVC_PORT: u16 = 18097;
+    let c = Cluster::start_with_service_cidr("node-kill", "127.1.0.0/16").await;
+    c.wait_leader().await;
+    let api = c.client(1);
+    // Only agent-a is bound by the seeded policy (docs/rbac.md section 5);
+    // a second agent needs its own Binding to the `agent` Role, written by
+    // admin once the seed is visible -- the same step an operator (or
+    // `fleetr dev --with-agent`) performs for a real second Node.
+    eventually("agent-b binding", || async {
+        api.get::<Role>("agent", At::Latest).await.ok()?;
+        let binding = Binding {
+            metadata: ObjectMeta {
+                name: "agent-b".into(),
+                ..Default::default()
+            },
+            spec: BindingSpec {
+                subject: fleetr_api::policy::Subject::Exact("agent-b".into()),
+                roles: vec!["agent".to_string()],
+            },
+        };
+        api.create(&binding, Some("test agent binding")).await.ok()
+    })
+    .await;
+    let _agent_a = c.start_agent();
+    let agent_b = c.start_agent_b();
+
+    // Both Nodes Ready before the Deployment exists, so the scheduler
+    // spreads replicas over both instead of binding all to the first Node.
+    eventually("both nodes ready", || async {
+        let (nodes, _) = api.list::<Node>(At::Latest).await.ok()?;
+        (nodes.len() == 2 && nodes.iter().all(|n| n.status.ready)).then_some(())
+    })
+    .await;
+
+    let svc = Service {
+        metadata: ObjectMeta {
+            name: "web".into(),
+            ..Default::default()
+        },
+        spec: ServiceSpec {
+            selector: [("app".to_string(), "web".to_string())].into(),
+            ports: vec![ServicePort {
+                name: "http".into(),
+                port: SVC_PORT,
+                target_port: 8080,
+                protocol: Protocol::Tcp,
+            }],
+        },
+        status: Default::default(),
+    };
+    eventually("deployment+service create", || async {
+        api.create(&deployment(4), Some("test")).await.ok()?;
+        api.create(&svc, Some("test")).await.ok()
+    })
+    .await;
+    let before = eventually("4 ready pods", || async { all_ready_pods(&api, 4).await }).await;
+    let on = |pods: &[Pod], node: &str| {
+        pods.iter()
+            .filter(|p| p.spec.node_name.as_deref() == Some(node))
+            .count()
+    };
+    assert_eq!(
+        (on(&before, "agent-a"), on(&before, "agent-b")),
+        (2, 2),
+        "replicas spread over both Nodes: {before:?}"
+    );
+    let cluster_ip = eventually("service endpoints cover all 4 pods", || async {
+        let svc = api.get::<Service>("web", At::Latest).await.ok()?;
+        (svc.status.endpoints.len() == 4)
+            .then_some(svc.status.cluster_ip)
+            .flatten()
+    })
+    .await;
+    let addr: SocketAddr = format!("{cluster_ip}:{SVC_PORT}").parse().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+        .await
+        .expect("proxy listener accepts before the kill")
+        .expect("proxy listener accepts before the kill");
+
+    // Kill agent-b outright: no graceful drain, its lease simply stops
+    // being renewed.
+    let killed_at = Instant::now();
+    agent_b.abort();
+    // Let any renewal already in flight land, then pin the Lease revision:
+    // it must not move again (no split-brain renewal from the dead agent).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lease_rv = api
+        .get::<Lease>("agent-b", At::Latest)
+        .await
+        .unwrap()
+        .metadata
+        .resource_version;
+
+    let mut not_ready_at = None;
+    let recovered = loop {
+        let elapsed = killed_at.elapsed();
+        assert!(
+            elapsed < RECOVERY_BOUND,
+            "not recovered {elapsed:?} after killing agent-b (bound {RECOVERY_BOUND:?}); \
+             node not-ready at {not_ready_at:?}"
+        );
+        if not_ready_at.is_none() {
+            if let Ok(node) = api.get::<Node>("agent-b", At::Latest).await {
+                if !node.status.ready {
+                    not_ready_at = Some(elapsed);
+                }
+            }
+        }
+        let pods_ok = match all_ready_pods(&api, 4).await {
+            Some(pods) if on(&pods, "agent-a") == 4 => Some(pods),
+            _ => None,
+        };
+        if let (Some(_), Some(pods)) = (not_ready_at, pods_ok) {
+            let want: std::collections::BTreeSet<&str> =
+                pods.iter().map(|p| p.metadata.name.as_str()).collect();
+            let endpoints_ok = match api.get::<Service>("web", At::Latest).await {
+                Ok(svc) => {
+                    svc.status.endpoints.len() == 4
+                        && svc.status.endpoints.iter().all(|e| {
+                            e.node.as_deref() == Some("agent-a") && want.contains(e.pod.as_str())
+                        })
+                }
+                Err(_) => false,
+            };
+            // The survivor's proxy accepts again. Whichever agent held the
+            // listener before the kill, agent-b is dead now, so a live
+            // listener is agent-a's (it retries the bind every tick).
+            let proxy_ok = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+            if endpoints_ok && proxy_ok {
+                break elapsed;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let not_ready_at = not_ready_at.expect("node marked not ready");
+    eprintln!(
+        "node-kill E2E: agent-b NotReady {not_ready_at:?} after kill, \
+         Pods+endpoints+proxy recovered {recovered:?} after kill (bound {RECOVERY_BOUND:?})"
+    );
+    // Fencing is lease-driven, not instant: the Node stays Ready until the
+    // lease lapses, so NotReady cannot precede roughly one TTL minus the
+    // renewal period (2.5 s measured locally). The 1.5 s floor leaves
+    // margin for the last renewal landing well before the kill; an
+    // implementation that evicted on first missed tick would trip this.
+    assert!(
+        not_ready_at >= Duration::from_millis(1500),
+        "agent-b marked NotReady {not_ready_at:?} after kill, before its lease could lapse"
+    );
+    assert!(
+        recovered < RECOVERY_BOUND,
+        "recovery {recovered:?} past the bound {RECOVERY_BOUND:?}"
+    );
+
+    // No split-brain: the dead agent never renewed its lease, exactly one
+    // server leads, and a write through the API still succeeds.
+    assert_eq!(
+        api.get::<Lease>("agent-b", At::Latest)
+            .await
+            .unwrap()
+            .metadata
+            .resource_version,
+        lease_rv,
+        "dead agent's lease was renewed after the kill"
+    );
+    assert_eq!(
+        c.nodes.values().filter(|n| n.is_leader()).count(),
+        1,
+        "exactly one leader after the kill"
+    );
+    eventually("write after node kill", || async {
+        let mut d = api.get::<Deployment>("web", At::Latest).await.ok()?;
+        d.metadata.labels.insert("after-kill".into(), "1".into());
+        api.update(&d, Some("after node kill")).await.ok()
     })
     .await;
 }
