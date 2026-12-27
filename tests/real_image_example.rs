@@ -1,10 +1,10 @@
 //! fleetr#116: `examples/real-image.k` runs from a real registry image
-//! reference end to end. CI never pulls a public image, so this applies
-//! the shipped example manifest to the fake-runtime dev cluster (the
-//! fixture E2E) and waits for the Pod to reach Running; the pull path
-//! itself is covered by the fixture-transport tests in
-//! `src/oci_runtime.rs`, and docs/images.md documents the manual run
-//! against the public image.
+//! reference end to end. This applies the shipped example manifest to
+//! the fake-runtime dev cluster (the fixture E2E) and waits for the Pod
+//! to reach Running; the pull path itself is covered by the
+//! fixture-transport tests in `src/oci_runtime.rs`, and the real
+//! public-registry pull by `scripts/registry-e2e.sh` (fleetr#150, run
+//! from `.github/workflows/registry-e2e.yml`, not PR-gating CI).
 
 use fleetr::creds;
 use fleetr::dev::{self, Dev, DevConfig, ADMIN};
