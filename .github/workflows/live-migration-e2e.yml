@@ -46,7 +46,7 @@ jobs:
           set -o pipefail
           sudo env "PATH=$PATH" "HOME=$HOME" "FLEETR_REQUIRE_CRIU=1" \
             cargo test --test live_migration \
-              stateful_pod_live_migrates_node_a_to_node_b \
+              e2e::stateful_pod_live_migrates_node_a_to_node_b \
               -- --exact --nocapture --test-threads=1 2>&1 | tee live-migration-e2e.log
           if grep -q 'skipping' live-migration-e2e.log; then
             echo '::error::test skipped on the runner; live migration NOT verified'
