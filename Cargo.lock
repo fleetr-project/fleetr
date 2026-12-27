@@ -1000,7 +1000,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#62d12b7e835fca22e2d78574840f569a0701e46e"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#e07f3df86417b7e69079a1cfd03eb9e4605ff50f"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1021,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#d312512d43fda8ba42b645851970f5e7e95f35cf"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#240bdd82581b58cd786a98350a3926fc969ff0f1"
 dependencies = [
  "clap",
  "fleetr-api",
