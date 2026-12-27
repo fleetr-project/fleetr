@@ -69,10 +69,10 @@ PIDS=()
 cleanup() {
   # Delete the workloads first so the agents stop the containers
   # themselves; killing an agent first would orphan Pod processes.
-  timeout 15 ctl delete deployment web --reason "multi-node e2e cleanup" >/dev/null 2>&1 || true
-  timeout 15 ctl delete deployment client --reason "multi-node e2e cleanup" >/dev/null 2>&1 || true
+  ctl delete deployment web --reason "multi-node e2e cleanup" >/dev/null 2>&1 || true
+  ctl delete deployment client --reason "multi-node e2e cleanup" >/dev/null 2>&1 || true
   for _ in $(seq 1 30); do
-    [ "$(timeout 10 ctl -o json get pod 2>/dev/null | jq 'length' 2>/dev/null || echo 0)" = 0 ] && break
+    [ "$(ctl -o json get pod 2>/dev/null | jq 'length' 2>/dev/null || echo 0)" = 0 ] && break
     sleep 0.5
   done
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done
@@ -241,12 +241,13 @@ step "apply web (agent-b) + client (agent-a) + Service + Ingress"
 TIMEOUT=60 until_ok apply_workloads || fail "apply workloads"
 
 ready_count() {
-  timeout 10 ctl -o json get pod 2>/dev/null \
+  ctl -o json get pod 2>/dev/null \
     | jq '[.[] | select(.status.ready == true)] | length' 2>/dev/null || echo 0
 }
-# Container start plus readiness probing on a loaded 2-core runner is
-# the slow step (the first CI run needed just over 120 s); poll with
-# progress so a stuck Pod is visible in the log, not just at the end.
+# Poll with progress so a stuck Pod is visible in the log, not just
+# at the end. (ctl is a shell function: wrapping it in `timeout`
+# silently runs nothing, which is how the first CI runs reported
+# 0/2 ready while both Pods were Ready -- do not re-add that.)
 wait_pods_ready() {
   local end=$((SECONDS + 300)) n=0
   while :; do
