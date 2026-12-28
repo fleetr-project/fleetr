@@ -23,7 +23,7 @@
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
     lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress,
-    Lease, Node, Pod, Service, Volume, VolumeClaim,
+    Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
 };
 use fleetr_ctrl::{reconcile, Action, ScaleToZeroInput, State};
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,6 +163,15 @@ pub enum Step {
         cluster_ip: Option<String>,
         endpoints: Vec<Endpoint>,
     },
+    /// Restore a Deployment's `spec.template` to the previous template
+    /// (metrics-driven rollback, fleetr-ctrl rule 9): the rollout at
+    /// `from_revision` is written back to `to_revision`'s template.
+    RollbackDeployment {
+        name: String,
+        from_revision: u64,
+        to_revision: Option<u64>,
+        template: PodTemplate,
+    },
 }
 
 /// What to do now. Reconcile actions win over binds: a bind decided from a snapshot that
@@ -199,11 +208,27 @@ pub fn plan_pass(
             Action::UpdateDeploymentStatus { name, status } => {
                 status_steps.push(Step::UpdateDeploymentStatus { name, status })
             }
-            // shortcut: unreachable while `State::analysis` is empty
-            // (see run_pass); the follow-up that wires verdict
-            // production must turn this into a Step that writes the
-            // previous template back to the Deployment.
-            Action::RollbackDeployment { .. } => {}
+            // A rollback is a reconcile step, not a status step: it
+            // runs in this pass alongside creates/deletes (reconcile
+            // parks the rolling-back Deployment itself, so it emits no
+            // creates/deletes for it), ahead of binds, which wait for
+            // the next pass as with any reconcile step. It must not
+            // ride with the status steps: both write the same
+            // Deployment object, so the status write planned from the
+            // same listed resourceVersion would CAS-conflict with the
+            // rollback write; deferring status to a quieter pass (the
+            // existing reconcile-steps rule) avoids that.
+            Action::RollbackDeployment {
+                name,
+                from_revision,
+                to_revision,
+                template,
+            } => reconcile_steps.push(Step::RollbackDeployment {
+                name,
+                from_revision,
+                to_revision,
+                template,
+            }),
         }
     }
     if !reconcile_steps.is_empty() {
@@ -542,8 +567,11 @@ pub async fn run_pass(
         // shortcut: no rollout-analysis verdicts are produced yet
         // (fleetr-ctrl#41 companion); a Deployment without an entry
         // reconciles exactly as before, so no rollback can fire.
-        // The follow-up wires verdict production, persists the
-        // RollbackState, and applies Action::RollbackDeployment.
+        // The follow-up wires verdict production and persists the
+        // RollbackState (switching plan_pass to
+        // reconcile_with_analysis, or the exactly-once emission is
+        // lost); applying Action::RollbackDeployment is done
+        // (fleetr#198).
         analysis: BTreeMap::new(),
     };
     let reason = Some("controller");
@@ -618,6 +646,34 @@ pub async fn run_pass(
                 service.status.cluster_ip = cluster_ip.clone();
                 service.status.endpoints = endpoints.clone();
                 client.update_status(&service, reason).await.map(|_| ())
+            }
+            Step::RollbackDeployment {
+                name,
+                from_revision,
+                to_revision,
+                template,
+            } => {
+                let Some(deployment) = state.deployments.iter().find(|d| &d.metadata.name == name)
+                else {
+                    continue;
+                };
+                // Same CAS pattern as the status steps: mutate the
+                // listed object (preserving replicas, selector and
+                // status) and write the spec back at the listed
+                // resourceVersion, so a concurrent write conflicts,
+                // counts as a lost race, and the next pass recomputes.
+                // `update` replaces the spec and keeps the stored
+                // status, so this cannot clobber fresher counts.
+                eprintln!(
+                    "controller: rolling back Deployment {name} from revision \
+                     {from_revision} to {to_revision:?}"
+                );
+                let mut deployment = deployment.clone();
+                deployment.spec.template = template.clone();
+                client
+                    .update(&deployment, Some("rollback"))
+                    .await
+                    .map(|_| ())
             }
             Step::Bind { pod, node } => {
                 // `spec.nodeName` is immutable on a plain update; the bind
@@ -832,6 +888,57 @@ mod tests {
                     ready_replicas: 1,
                     ..Default::default()
                 },
+            }]
+        );
+    }
+
+    /// fleetr#198: a decided rollback becomes a step carrying the
+    /// previous template, in the same pass. It sits with the reconcile
+    /// steps: the parked rollout plans no creates/deletes for the
+    /// Deployment, binds wait, and the Deployment status write (whose
+    /// counts are stale here) is deferred instead of CAS-conflicting
+    /// with the rollback write on the same object. On the old
+    /// drop-the-action code this pass planned only the status step.
+    #[test]
+    fn a_decided_rollback_plans_a_step_with_the_previous_template() {
+        use fleetr_ctrl::{AnalysisVerdict, RollbackConfig, RollbackState, RolloutAnalysisInput};
+        // `web` mid-rollout to image `img2`; both live Pods still run
+        // the previous template (image `img`).
+        let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
+        let previous_template = s.deployments[0].spec.template.clone();
+        s.deployments[0].spec.template.spec.containers[0].image = "img2".into();
+        // Without an analysis entry the rollout just advances.
+        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
+        assert!(
+            !steps
+                .iter()
+                .any(|st| matches!(st, Step::RollbackDeployment { .. })),
+            "no analysis, no rollback: {steps:?}"
+        );
+        // A latched rollback decision for revision 2 (sustained breach
+        // already counted by fleetr-ctrl) emits the action once.
+        s.analysis.insert(
+            "web".into(),
+            RolloutAnalysisInput {
+                revision: 2,
+                previous_revision: Some(1),
+                previous_template: Some(previous_template.clone()),
+                verdict: AnalysisVerdict::Breach,
+                config: RollbackConfig::default(),
+                state: RollbackState {
+                    revision: Some(2),
+                    rollback_decided: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
+            vec![Step::RollbackDeployment {
+                name: "web".into(),
+                from_revision: 2,
+                to_revision: Some(1),
+                template: previous_template,
             }]
         );
     }
