@@ -149,6 +149,16 @@ struct ServerArgs {
     /// --pod-cidr. Set the same value on every server.
     #[arg(long, default_value = "10.96.0.0/16")]
     service_cidr: String,
+    /// Enable Raft self-healing: the leader demotes a persistently
+    /// silent voter to learner and promotes it back after resync
+    /// (fleetr#195). Off by default because the monitor thresholds
+    /// are unverified until the fleetr-sim fault-injection sweep
+    /// measures them; set the same value on every server.
+    #[arg(long, overrides_with = "no_raft_heal")]
+    raft_heal: bool,
+    /// Disable Raft self-healing (the default).
+    #[arg(long = "no-raft-heal", overrides_with = "raft_heal")]
+    no_raft_heal: bool,
 }
 
 #[derive(Args)]
@@ -502,6 +512,7 @@ async fn main() {
             cfg.retention_revisions = a.retention_revisions;
             cfg.pod_network = pod_network;
             cfg.service_network = service_network;
+            cfg.raft_heal = a.raft_heal;
             let mut running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -806,6 +817,33 @@ mod tests {
             ),
             ("10.42.0.0/16", 25, "10.97.0.0/16")
         );
+        // Raft self-healing is off unless opted in (fleetr#195).
+        assert!(!a.raft_heal && !a.no_raft_heal);
+        let cli = Cli::try_parse_from([
+            "fleetr",
+            "server",
+            "--id",
+            "1",
+            "--data-dir",
+            "n1",
+            "--creds",
+            "pki",
+            "--peer-addr",
+            "127.0.0.1:7101",
+            "--peer",
+            "1=127.0.0.1:7101",
+            "--raft-heal",
+            "--no-raft-heal",
+        ])
+        .unwrap_or_else(|e| panic!("server heal flags did not parse: {e}"));
+        let Command::Server(heal_a) = cli.command else {
+            panic!("not server")
+        };
+        assert!(
+            !heal_a.raft_heal && heal_a.no_raft_heal,
+            "the last heal flag wins"
+        );
+
         // The parsed pair is what startup validates before serving.
         assert_eq!(
             controller::PodCidrConfig::parse(&a.pod_cidr, a.node_cidr_mask)
