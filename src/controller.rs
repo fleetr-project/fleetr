@@ -199,6 +199,11 @@ pub fn plan_pass(
             Action::UpdateDeploymentStatus { name, status } => {
                 status_steps.push(Step::UpdateDeploymentStatus { name, status })
             }
+            // shortcut: unreachable while `State::analysis` is empty
+            // (see run_pass); the follow-up that wires verdict
+            // production must turn this into a Step that writes the
+            // previous template back to the Deployment.
+            Action::RollbackDeployment { .. } => {}
         }
     }
     if !reconcile_steps.is_empty() {
@@ -534,6 +539,12 @@ pub async fn run_pass(
         // fails awake and never wakes (docs/scale-to-zero.md
         // section 2).
         activity,
+        // shortcut: no rollout-analysis verdicts are produced yet
+        // (fleetr-ctrl#41 companion); a Deployment without an entry
+        // reconciles exactly as before, so no rollback can fire.
+        // The follow-up wires verdict production, persists the
+        // RollbackState, and applies Action::RollbackDeployment.
+        analysis: BTreeMap::new(),
     };
     let reason = Some("controller");
     let mut report = PassReport::default();
@@ -725,6 +736,7 @@ mod tests {
             now_ms: now,
             lease_ttl_ms: 3000,
             activity: BTreeMap::new(),
+            analysis: BTreeMap::new(),
         }
     }
 
