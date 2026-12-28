@@ -12,11 +12,12 @@
 use crate::controller::{self, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
 use crate::peer::{self, node_identity};
 use fleetr_api::api::Audit;
-use fleetr_api::cluster::{Envelope, Member, Out, RbacMode, ReqId, Write};
+use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
 use fleetr_api::policy::{DenialRecord, PolicySnapshot};
 use fleetr_pki::{Leaf, LeafResolver, Trust};
-use fleetr_raft::{NodeId, Role};
+use fleetr_raft::heal::{HealAction, HealConfig, HealthMonitor, MemberHealth, Observation};
+use fleetr_raft::{Index, Membership, NodeId, Role};
 use fleetr_store::replica::{FileWal, Replica};
 use fleetr_store::{AuditQuery, AuditRecord, FileAudit, Store};
 use rustls::pki_types::CertificateDer;
@@ -65,6 +66,14 @@ pub struct NodeConfig {
     /// Service cluster-IP range the leader's controller allocates cluster
     /// IPs from (`--service-cidr`). Set the same value on every server.
     pub service_network: ServiceCidrConfig,
+    /// Feed peer health into the Raft self-healing monitor and apply
+    /// its demote/promote decisions (`--raft-heal`, fleetr#195).
+    /// Default off: the monitor thresholds are unverified until the
+    /// fleetr-sim fault-injection sweep measures detection delay
+    /// against false demotions, so an operator opts in explicitly.
+    /// Set the same value on every server: whichever node leads
+    /// decides.
+    pub raft_heal: bool,
 }
 
 impl NodeConfig {
@@ -81,6 +90,7 @@ impl NodeConfig {
             retention_revisions: DEFAULT_RETENTION_REVISIONS,
             pod_network: PodCidrConfig::default(),
             service_network: ServiceCidrConfig::default(),
+            raft_heal: false,
         }
     }
 }
@@ -118,6 +128,155 @@ impl Tls {
     }
 }
 
+/// Drives `fleetr_raft::heal::HealthMonitor` from the signals this
+/// server actually observes (fleetr#195): `AppendResp` arrivals from
+/// peers (a response, successful or not, proves the peer is alive; a
+/// successful one also carries its match index) and the membership /
+/// commit index of the local Raft node. One observation is fed per
+/// heartbeat window (`heartbeat_ticks` server ticks); a peer counts
+/// one missed heartbeat per whole window of silence beyond the first
+/// (a response to the heartbeat sent one window ago may legitimately
+/// arrive just before this observation, so silence of exactly one
+/// window is still healthy).
+///
+/// Signals the server cannot observe yet are fed as absent/false,
+/// never fabricated:
+/// shortcut: `latency_ticks` is `None` (Append round trips are not
+/// timed; silence is reported through `missed_heartbeats` instead),
+/// and `disk_error` / `snapshot_inconsistent` are `false` (peers do
+/// not report either; revisit when a peer health message exists).
+///
+/// Only the leader observes and proposes. Losing leadership resets
+/// the monitor and the response table, so a re-elected leader starts
+/// from a fresh baseline instead of acting on stale silence; a
+/// learner demoted by a previous leader is then that leader's to
+/// promote (the monitor only promotes learners it demoted itself),
+/// or an operator's.
+struct HealDriver {
+    monitor: HealthMonitor,
+    /// Server ticks per observation window (the heartbeat interval).
+    window: u64,
+    tick: u64,
+    was_leader: bool,
+    /// Last `AppendResp` per peer: (tick it arrived, highest match
+    /// index a successful response reported).
+    last_resp: BTreeMap<NodeId, (u64, Index)>,
+}
+
+impl HealDriver {
+    fn new(heartbeat_ticks: u32) -> Self {
+        HealDriver {
+            monitor: HealthMonitor::new(HealConfig::default()),
+            window: u64::from(heartbeat_ticks.max(1)),
+            tick: 0,
+            was_leader: false,
+            last_resp: BTreeMap::new(),
+        }
+    }
+
+    fn note_response(&mut self, from: NodeId, success: bool, index: Index) {
+        let entry = self.last_resp.entry(from).or_insert((self.tick, 0));
+        entry.0 = self.tick;
+        if success {
+            entry.1 = entry.1.max(index);
+        }
+    }
+
+    /// Advance one server tick. Returns the action to propose and the
+    /// observation that produced it (for the log line), or `None`.
+    /// A non-leader never returns an action.
+    fn tick(
+        &mut self,
+        is_leader: bool,
+        self_id: NodeId,
+        membership: &Membership,
+        commit: Index,
+        last_index: Index,
+    ) -> Option<(HealAction, Observation)> {
+        self.tick += 1;
+        if !is_leader {
+            if self.was_leader {
+                self.monitor = HealthMonitor::new(HealConfig::default());
+                self.last_resp.clear();
+                self.was_leader = false;
+            }
+            return None;
+        }
+        if !self.was_leader {
+            self.was_leader = true;
+            // Fresh-leader baseline: peers have had no chance to answer
+            // this leader yet, so count them as answering now rather
+            // than failing them for silence under the previous leader.
+            for id in membership
+                .all_voters()
+                .into_iter()
+                .chain(membership.learners.iter().copied())
+            {
+                if id != self_id {
+                    self.last_resp.entry(id).or_insert((self.tick, 0));
+                }
+            }
+        }
+        if !self.tick.is_multiple_of(self.window) {
+            return None;
+        }
+        // A member that joined after this leader took over gets the
+        // same fresh baseline as at election time, once; members that
+        // left are forgotten so the table stays membership-sized.
+        self.last_resp.retain(|id, _| membership.contains(*id));
+        for id in membership
+            .all_voters()
+            .into_iter()
+            .chain(membership.learners.iter().copied())
+        {
+            if id != self_id {
+                self.last_resp.entry(id).or_insert((self.tick, 0));
+            }
+        }
+        let members = membership
+            .all_voters()
+            .into_iter()
+            .chain(membership.learners.iter().copied())
+            .map(|id| {
+                if id == self_id {
+                    MemberHealth {
+                        id,
+                        latency_ticks: Some(0),
+                        missed_heartbeats: 0,
+                        disk_error: false,
+                        snapshot_inconsistent: false,
+                        match_index: last_index,
+                    }
+                } else {
+                    let (seen, matched) =
+                        self.last_resp.get(&id).copied().unwrap_or((self.tick, 0));
+                    let silent = self.tick.saturating_sub(seen);
+                    MemberHealth {
+                        id,
+                        // shortcut: see the type-level note.
+                        latency_ticks: None,
+                        missed_heartbeats: u32::try_from(
+                            silent.saturating_sub(self.window) / self.window,
+                        )
+                        .unwrap_or(u32::MAX),
+                        disk_error: false,
+                        snapshot_inconsistent: false,
+                        match_index: matched,
+                    }
+                }
+            })
+            .collect();
+        let obs = Observation {
+            now: self.tick,
+            leader: self_id,
+            leader_commit: commit,
+            membership: membership.clone(),
+            members,
+        };
+        self.monitor.observe(&obs).map(|action| (action, obs))
+    }
+}
+
 type Disk = Member<FileWal, FileAudit>;
 
 /// A [`Member`] that publishes whether it is the Raft leader, so the controller task can
@@ -130,6 +289,8 @@ struct Tracked {
     /// listeners outlive the listener tasks, so an aborted node would otherwise keep
     /// serving and writing its files; every member call fails once this is set.
     stopped: Arc<AtomicBool>,
+    /// Raft self-healing driver, when `NodeConfig::raft_heal` is on.
+    heal: Option<HealDriver>,
 }
 
 impl Tracked {
@@ -144,6 +305,45 @@ impl Tracked {
     fn publish(&self) {
         let lead = self.member.replica().node().role() == Role::Leader;
         self.leader.store(lead, Ordering::SeqCst);
+    }
+
+    /// One self-healing step (fleetr#195): feed this tick's peer
+    /// health to the monitor and, on the leader only, propose the one
+    /// action it returns through `Member::propose_conf`. A refused
+    /// proposal (another change uncommitted, leadership just lost) is
+    /// logged, not fatal: the monitor re-emits the action after its
+    /// cooldown if the membership still does not reflect it.
+    fn heal(&mut self, out: &mut Out) -> io::Result<()> {
+        let Some(driver) = &mut self.heal else {
+            return Ok(());
+        };
+        let node = self.member.replica().node();
+        let Some((action, obs)) = driver.tick(
+            node.role() == Role::Leader,
+            node.id(),
+            node.membership(),
+            node.commit(),
+            node.last_index(),
+        ) else {
+            return Ok(());
+        };
+        let target = match action {
+            HealAction::Demote(id) | HealAction::Promote(id) => id,
+        };
+        let health = obs.members.iter().find(|m| m.id == target);
+        let (proposed, more) = self.member.propose_conf(action.conf_change())?;
+        merge_out(out, more);
+        eprintln!(
+            "fleetr server: raft heal {action:?} member={target} \
+             missed_heartbeats={} match_index={} leader_commit={} \
+             voters={:?} learners={:?} proposed={proposed:?}",
+            health.map_or(0, |m| m.missed_heartbeats),
+            health.map_or(0, |m| m.match_index),
+            obs.leader_commit,
+            obs.membership.voters,
+            obs.membership.learners,
+        );
+        Ok(())
     }
 
     /// Bound retained history and the local WAL (fleetr#26). The leader proposes
@@ -237,11 +437,17 @@ impl fleetr_api::cluster::Host for Tracked {
         )?;
         merge_out(&mut out, seed);
         self.compact(&mut out);
+        self.heal(&mut out)?;
         self.publish();
         Ok(out)
     }
     fn receive(&mut self, env: Envelope) -> io::Result<Out> {
         self.check()?;
+        if let (Some(driver), Body::Raft(m)) = (&mut self.heal, &env.body) {
+            if let fleetr_raft::Body::AppendResp { success, index } = m.body {
+                driver.note_response(m.from, success, index);
+            }
+        }
         let out = self.member.receive(env);
         self.publish();
         out
@@ -441,6 +647,7 @@ pub async fn start_with(
             retention_revisions: cfg.retention_revisions,
             leader: leader.clone(),
             stopped: stopped.clone(),
+            heal: cfg.raft_heal.then(|| HealDriver::new(cfg.heartbeat_ticks)),
         },
         outbox_tx,
     );
@@ -591,6 +798,114 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn membership(voters: &[u64], learners: &[u64]) -> Membership {
+        Membership {
+            voters: voters.iter().copied().collect(),
+            learners: learners.iter().copied().collect(),
+            new_voters: None,
+        }
+    }
+
+    #[test]
+    fn heal_demotes_a_silent_voter_once_and_promotes_it_after_resync() {
+        // Window 1: one observation per tick. Leader 1, voter 2
+        // answers every tick, voter 3 is silent.
+        let mut driver = HealDriver::new(1);
+        let mut m = membership(&[1, 2, 3], &[]);
+        let mut actions = Vec::new();
+        for _ in 0..30 {
+            driver.note_response(2, true, 10);
+            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10) {
+                actions.push(action);
+                // The proposal lands: 3 becomes a learner, and stays
+                // silent, so no promote and no second demote may follow
+                // while healing is in flight.
+                m = membership(&[1, 2], &[3]);
+            }
+        }
+        assert_eq!(actions, vec![HealAction::Demote(3)]);
+
+        // 3 answers again, caught up to the commit index: exactly one
+        // promote, and only after the monitor cooldown.
+        let mut promotes = Vec::new();
+        for round in 0..30 {
+            driver.note_response(2, true, 10);
+            driver.note_response(3, true, 10);
+            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10) {
+                promotes.push((round, action));
+                // The proposal lands: 3 is a voter again.
+                m = membership(&[1, 2, 3], &[]);
+            }
+        }
+        assert_eq!(promotes.len(), 1, "{promotes:?}");
+        assert_eq!(promotes[0].1, HealAction::Promote(3));
+        assert!(
+            promotes[0].0 >= 10,
+            "promote before the cooldown: {promotes:?}"
+        );
+    }
+
+    #[test]
+    fn heal_member_joining_mid_term_gets_one_baseline_then_counts_silence() {
+        let mut driver = HealDriver::new(1);
+        // Leader 1 with voter 2 answering; voter 3 joins mid-term and
+        // never answers. Its first observation is the baseline (not a
+        // failure), then silence counts until the demote.
+        let before = membership(&[1, 2], &[]);
+        for _ in 0..5 {
+            driver.note_response(2, true, 10);
+            assert_eq!(driver.tick(true, 1, &before, 10, 10).map(|(a, _)| a), None);
+        }
+        let after = membership(&[1, 2, 3], &[]);
+        let mut actions = Vec::new();
+        for _ in 0..10 {
+            driver.note_response(2, true, 10);
+            if let Some((action, _)) = driver.tick(true, 1, &after, 10, 10) {
+                actions.push(action);
+                break;
+            }
+        }
+        assert_eq!(actions, vec![HealAction::Demote(3)]);
+    }
+
+    #[test]
+    fn heal_healthy_cluster_produces_no_proposals() {
+        let mut driver = HealDriver::new(3);
+        let m = membership(&[1, 2, 3], &[]);
+        for _ in 0..300 {
+            driver.note_response(2, true, 10);
+            driver.note_response(3, true, 10);
+            assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+        }
+    }
+
+    #[test]
+    fn heal_non_leader_never_proposes_and_leadership_loss_resets() {
+        let m = membership(&[1, 2, 3], &[]);
+        let mut driver = HealDriver::new(1);
+        // A follower watching a silent voter proposes nothing.
+        for _ in 0..100 {
+            driver.note_response(2, true, 10);
+            assert_eq!(driver.tick(false, 1, &m, 10, 10).map(|(a, _)| a), None);
+        }
+        // Two failing observations as leader, then leadership is lost:
+        // the counts reset, so on regaining leadership the silent
+        // voter needs a full new failure streak before any demote.
+        for _ in 0..3 {
+            driver.note_response(2, true, 10);
+            assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+        }
+        assert_eq!(driver.tick(false, 1, &m, 10, 10).map(|(a, _)| a), None);
+        for _ in 0..3 {
+            driver.note_response(2, true, 10);
+            assert_eq!(
+                driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a),
+                None,
+                "stale failure counts survived the leadership loss"
+            );
+        }
+    }
 
     #[test]
     fn denial_flush_grace_scales_with_tick_and_is_bounded() {

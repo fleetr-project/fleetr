@@ -51,7 +51,7 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Volumes: RWX share, locality score, Volume/VolumeClaim resources | fleetr-volume | volume#5, volume#12, api#36, f#41 |
 | Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | logs#1, f#27, f#36 |
 | Live migration stages 1 and 2 | fleetr-migrate | migrate#1 |
-| Raft self-healing | fleetr-raft | raft#24 |
+| Raft self-healing | fleetr-raft | raft#24, f#195 |
 | Automatic live evacuation | fleetr-ctrl | ctrl#35 |
 | Metrics-driven rollback | fleetr-ctrl | ctrl#36 |
 | Node auto-packing and sleep | fleetr-ctrl | ctrl#37 |
