@@ -19,13 +19,27 @@
 //! whether or not a Lease exists yet. Node-object rewrites are not renewals: a bind
 //! rewrites the Node unchanged at the Pod's revision, and neither that nor a capacity
 //! or readiness write extends a dead agent's lease.
+//!
+//! Evacuation (fleetr#199, `--evacuate`, default off): when enabled, each
+//! pass also runs [`fleetr_ctrl::plan_evacuation`] over the Nodes'
+//! published conditions (`status.conditions`, fleetr-agent#27) and the
+//! lease times above, and executes its Pod moves by deleting the Pod so
+//! its Deployment recreates it elsewhere. The hysteresis latch
+//! ([`Evacuation`]) is in-memory only: it lives in the leader's control
+//! loop and resets on leadership loss, so a new leader re-derives it
+//! from fresh reports (a Node still over the evacuate threshold
+//! re-latches on the first pass; one only inside the hysteresis band
+//! does not, which is the accepted cost of not persisting it).
 
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
-    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress,
+    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress, Kind,
     Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
 };
-use fleetr_ctrl::{reconcile, Action, ScaleToZeroInput, State};
+use fleetr_ctrl::{
+    plan_evacuation, reconcile, risk_score, Action, EvacuateConfig, EvacuateInput, EvacuateState,
+    EvacuationPlan, NodeRiskInput, PodPlacement, ScaleToZeroInput, State,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -145,6 +159,15 @@ pub enum Step {
     },
     MarkNodeNotReady(String),
     DeletePod(String),
+    /// Delete a Pod to move it off a draining Node (evacuation,
+    /// fleetr#199): the owning Deployment recreates it, and the
+    /// latched Node is excluded from binds, so the replacement lands
+    /// elsewhere. Carries the Node and its risk score for the log.
+    EvacuatePod {
+        name: String,
+        from_node: String,
+        risk_score: u32,
+    },
     CreatePod(Pod),
     Bind {
         pod: String,
@@ -174,6 +197,146 @@ pub enum Step {
     },
 }
 
+/// How old a Node conditions report may be before it stops counting
+/// as fresh: three missed heartbeats
+/// ([`fleetr_agent::CONDITIONS_PUBLISH_INTERVAL_MS`] each). A stale
+/// report is unknown, never healthy (fleetr-agent conditions docs):
+/// its latched conditions stay in effect -- a condition is proven
+/// cleared only by a fresh report saying so -- and its lease signal
+/// ages from the report time instead of the last lease renewal, so a
+/// Node that stopped reporting conditions scores the lease-delay cap
+/// even while its lease still renews. That cap alone (40 by default)
+/// keeps a latched Node latched but never starts an evacuation by
+/// itself; starting one still needs a latched condition or a truly
+/// overdue lease on top. A Node with no report at all is unknown the
+/// same way, with no lease record for scoring.
+const CONDITIONS_FRESH_MS: u64 = 3 * fleetr_agent::CONDITIONS_PUBLISH_INTERVAL_MS;
+
+/// The evacuation wiring's across-pass state (fleetr#199): the
+/// planner config and the hysteresis latch. In-memory only (see the
+/// module docs); the control loop owns one while this server leads
+/// and resets it on leadership loss. Present only when `--evacuate`
+/// is on; `plan_pass` takes `None` when it is off, and then no
+/// evacuation step is planned and no Node is excluded from binds.
+#[derive(Debug, Default)]
+pub struct Evacuation {
+    config: EvacuateConfig,
+    state: EvacuateState,
+}
+
+impl Evacuation {
+    /// Forget the latch; call when this server stops being leader.
+    pub fn reset(&mut self) {
+        self.state = EvacuateState::default();
+    }
+
+    /// Run the planner over this pass's snapshot, persist the latch,
+    /// and log the blocked Pods with their Node's risk score and the
+    /// reason they cannot move yet. The moves themselves are logged
+    /// when executed (`Step::EvacuatePod`).
+    fn plan(&mut self, s: &State) -> EvacuationPlan {
+        // The lease-delay component must agree with the controller's
+        // own lease expiry, not the planner's standalone default.
+        let config = EvacuateConfig {
+            lease_ttl_ms: s.lease_ttl_ms,
+            ..self.config
+        };
+        let input = EvacuateInput {
+            nodes: s.nodes.iter().map(|n| node_risk_input(s, n)).collect(),
+            pods: s
+                .pods
+                .iter()
+                .filter_map(|p| {
+                    p.spec.node_name.as_ref().map(|node| PodPlacement {
+                        name: p.metadata.name.clone(),
+                        node: node.clone(),
+                        owner_deployment: live_owner(s, p),
+                        ready: p.status.ready,
+                    })
+                })
+                .collect(),
+            state: self.state.clone(),
+            now_ms: s.now_ms,
+        };
+        let scores: BTreeMap<&str, u32> = input
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), risk_score(n, &config, s.now_ms)))
+            .collect();
+        let plan = plan_evacuation(&input, &config);
+        for blocked in &plan.blocked {
+            eprintln!(
+                "controller: evacuation blocked pod={} node={} risk={} reason={:?}",
+                blocked.pod,
+                blocked.node,
+                scores.get(blocked.node.as_str()).copied().unwrap_or(0),
+                blocked.reason,
+            );
+        }
+        for node in &plan.deferred_nodes {
+            eprintln!(
+                "controller: evacuation deferred node={node} risk={} \
+                 (concurrency cap; still latched and excluded from binds)",
+                scores.get(node.as_str()).copied().unwrap_or(0),
+            );
+        }
+        self.state = plan.next_state.clone();
+        plan
+    }
+}
+
+/// One Node's evacuation signals from its published conditions and
+/// the leader's lease clock (see [`CONDITIONS_FRESH_MS`] for the
+/// stale/absent-report rules). Report times in the leader's future
+/// are clamped to `now_ms` rather than trusted (agent clock skew),
+/// as in `aggregate_activity`.
+fn node_risk_input(s: &State, node: &Node) -> NodeRiskInput {
+    let name = node.metadata.name.clone();
+    let lease = s.leases.get(&name).copied();
+    let Some(report) = &node.status.conditions else {
+        return NodeRiskInput {
+            name,
+            disk_error: false,
+            memory_pressure: false,
+            lease_last_renewed_ms: None,
+        };
+    };
+    let reported_at = report.reported_at_ms.min(s.now_ms);
+    let lease_last_renewed_ms = if s.now_ms - reported_at <= CONDITIONS_FRESH_MS {
+        lease
+    } else {
+        Some(lease.map_or(reported_at, |l| l.min(reported_at)))
+    };
+    NodeRiskInput {
+        name,
+        disk_error: report.disk_error_since_ms.is_some(),
+        memory_pressure: report.memory_pressure_since_ms.is_some(),
+        lease_last_renewed_ms,
+    }
+}
+
+/// The Deployment that would recreate `p` if it were deleted: its
+/// recorded owner, when that Deployment still exists in the same
+/// incarnation (the same test reconcile's garbage collection uses).
+/// A Pod with no recorded owner is reported unowned even when a
+/// Deployment's selector matches it: reconcile would adopt and
+/// recreate such a legacy Pod, but evacuation deleting a Pod nobody
+/// recorded owning is the irreversible-looking case, so it stays
+/// blocked and logged instead (hypothesis: recorded owners cover
+/// every Pod reconcile creates, so this only ever blocks hand-made
+/// Pods; verify by checking blocked-pod logs on a real cluster).
+fn live_owner(s: &State, p: &Pod) -> Option<String> {
+    let owner = p.metadata.owner.as_ref()?;
+    if owner.kind != Kind::Deployment {
+        return None;
+    }
+    s.deployments
+        .iter()
+        .find(|d| d.metadata.name == owner.name)
+        .filter(|_| owner.incarnation >= s.created_revs.get(&owner.name).copied().unwrap_or(0))
+        .map(|d| d.metadata.name.clone())
+}
+
 /// What to do now. Reconcile actions win over binds: a bind decided from a snapshot that
 /// reconcile is about to change would be stale, so binds wait for the next pass.
 ///
@@ -182,10 +345,26 @@ pub enum Step {
 /// than writing counts that are already stale; but it never blocks binds, or a
 /// Deployment whose status counts differ would starve scheduling on every pass.
 /// Binds do not change the counts, so the two run together.
+///
+/// Evacuation (`evacuation: Some`, `--evacuate`) runs every pass,
+/// ahead of the early return, so the latch is maintained even while
+/// reconcile churns. Its moves ride with the reconcile steps (they
+/// are deletes; binds wait for the next pass, when the replacement
+/// is created and the still-latched Node is excluded below), except
+/// a move whose Pod reconcile already deletes, or whose Deployment
+/// already loses a Pod to reconcile this pass: the planner's
+/// sole-Ready guard counted the snapshot's Ready replicas, and a
+/// second delete from the same Deployment in the same pass could
+/// take it to zero Ready. A skipped move is re-planned next pass.
+/// Latched Nodes (draining or deferred) receive no binds: the
+/// scheduler sees them marked unschedulable in a copy, never written
+/// back, so the exclusion lasts exactly as long as the latch does
+/// across passes and lifts by itself when the score clears.
 pub fn plan_pass(
     s: &State,
     pod_network: &PodCidrConfig,
     service_network: &ServiceCidrConfig,
+    evacuation: Option<&mut Evacuation>,
 ) -> Vec<Step> {
     // Slice assignment rides along with every pass, ahead of reconcile:
     // a Node without a slice stays NotReady and unschedulable, so letting
@@ -231,11 +410,62 @@ pub fn plan_pass(
             }),
         }
     }
+    let evacuation_plan = evacuation.map(|e| e.plan(s));
+    if let Some(plan) = &evacuation_plan {
+        let reconcile_deleted: BTreeSet<String> = reconcile_steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::DeletePod(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let deployments_losing_a_pod: BTreeSet<String> = s
+            .pods
+            .iter()
+            .filter(|p| reconcile_deleted.contains(&p.metadata.name))
+            .filter_map(|p| live_owner(s, p))
+            .collect();
+        for mv in &plan.moves {
+            if reconcile_deleted.contains(&mv.pod) {
+                continue;
+            }
+            let owner = s
+                .pods
+                .iter()
+                .find(|p| p.metadata.name == mv.pod)
+                .and_then(|p| live_owner(s, p));
+            if owner.is_some_and(|o| deployments_losing_a_pod.contains(&o)) {
+                continue;
+            }
+            reconcile_steps.push(Step::EvacuatePod {
+                name: mv.pod.clone(),
+                from_node: mv.from_node.clone(),
+                risk_score: mv.risk_score,
+            });
+        }
+    }
     if !reconcile_steps.is_empty() {
         steps.extend(reconcile_steps);
         return steps;
     }
-    let binds: Vec<Step> = fleetr_sched::schedule(&s.nodes, &s.pods)
+    // No binds onto a latched Node while the latch holds (see the
+    // plan_pass docs): mark them unschedulable in the copy the
+    // scheduler sees.
+    let nodes: Vec<Node> = match &evacuation_plan {
+        Some(plan) if !plan.next_state.latched.is_empty() => s
+            .nodes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                if plan.next_state.latched.contains(&n.metadata.name) {
+                    n.spec.unschedulable = true;
+                }
+                n
+            })
+            .collect(),
+        _ => s.nodes.clone(),
+    };
+    let binds: Vec<Step> = fleetr_sched::schedule(&nodes, &s.pods)
         .into_iter()
         .map(|b| Step::Bind {
             pod: b.pod,
@@ -535,6 +765,7 @@ pub async fn run_pass(
     lease_ttl_ms: u64,
     pod_network: &PodCidrConfig,
     service_network: &ServiceCidrConfig,
+    evacuation: Option<&mut Evacuation>,
 ) -> Result<PassReport, ClientError> {
     use fleetr_api::http::At;
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
@@ -579,7 +810,7 @@ pub async fn run_pass(
     // Node revisions this pass's binds landed at: a second bind to the same Node
     // must expect the revision the first bind returned, not the listed one.
     let mut bound_node_versions: BTreeMap<String, u64> = BTreeMap::new();
-    for step in plan_pass(&state, pod_network, service_network) {
+    for step in plan_pass(&state, pod_network, service_network, evacuation) {
         let res: Result<(), ClientError> = match &step {
             Step::AssignPodCidr { name, cidr } => {
                 let Some(node) = state.nodes.iter().find(|n| &n.metadata.name == name) else {
@@ -612,6 +843,28 @@ pub async fn run_pass(
                     .find(|p| &p.metadata.name == name)
                     .map(|p| p.metadata.resource_version);
                 client.delete::<Pod>(name, rv, reason).await.map(|_| ())
+            }
+            Step::EvacuatePod {
+                name,
+                from_node,
+                risk_score,
+            } => {
+                // Same delete as DeletePod, audited as "evacuation"
+                // so `ctl audit` tells a move from a reconcile
+                // delete; the Deployment recreates the Pod and the
+                // latched Node takes no binds, so it lands elsewhere.
+                eprintln!(
+                    "controller: evacuating pod={name} from node={from_node} risk={risk_score}"
+                );
+                let rv = state
+                    .pods
+                    .iter()
+                    .find(|p| &p.metadata.name == name)
+                    .map(|p| p.metadata.resource_version);
+                client
+                    .delete::<Pod>(name, rv, Some("evacuation"))
+                    .await
+                    .map(|_| ())
             }
             Step::CreatePod(pod) => client.create(pod, reason).await.map(|_| ()),
             Step::UpdateDeploymentStatus { name, status } => {
@@ -803,6 +1056,7 @@ mod tests {
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         assert_eq!(steps.len(), 2);
         assert!(steps.iter().all(|s| matches!(s, Step::CreatePod(_))));
@@ -814,6 +1068,7 @@ mod tests {
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         let pods: Vec<Pod> = first
             .into_iter()
@@ -829,6 +1084,7 @@ mod tests {
             &state(vec![node("n1", 5)], pods, &[("n1", 0)], 10),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         // Both binds land in this pass; the stale status counts (0/0 observed
         // as 2 live, 0 ready) ride along instead of blocking scheduling.
@@ -859,7 +1115,12 @@ mod tests {
         // the observed counts, nothing else.
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            ),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 status: DeploymentStatus {
@@ -874,14 +1135,30 @@ mod tests {
         s.deployments[0].status.replicas = 2;
         s.deployments[0].status.ready_replicas = 2;
         assert!(
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()).is_empty(),
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
+            .is_empty(),
             "{:?}",
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
         );
         // One Pod not ready: ready_replicas drops, replicas does not.
         s.pods[0].status.ready = false;
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            ),
             vec![Step::UpdateDeploymentStatus {
                 name: "web".into(),
                 status: DeploymentStatus {
@@ -909,7 +1186,12 @@ mod tests {
         let previous_template = s.deployments[0].spec.template.clone();
         s.deployments[0].spec.template.spec.containers[0].image = "img2".into();
         // Without an analysis entry the rollout just advances.
-        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
         assert!(
             !steps
                 .iter()
@@ -934,7 +1216,12 @@ mod tests {
             },
         );
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            ),
             vec![Step::RollbackDeployment {
                 name: "web".into(),
                 from_revision: 2,
@@ -951,6 +1238,7 @@ mod tests {
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 10),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         )
         .into_iter()
         .map(|s| match s {
@@ -967,13 +1255,210 @@ mod tests {
         .collect()
     }
 
+    /// A Node whose agent published the given conditions at
+    /// `reported_at_ms` (fleetr-agent#27 report shape).
+    fn node_with_conditions(
+        name: &str,
+        reported_at_ms: u64,
+        disk_error: bool,
+        memory_pressure: bool,
+    ) -> Node {
+        let mut n = node(name, 5);
+        n.status.conditions = Some(fleetr_api::types::NodeConditionsReport {
+            reported_at_ms,
+            disk_error_since_ms: disk_error.then_some(reported_at_ms),
+            memory_pressure_since_ms: memory_pressure.then_some(reported_at_ms),
+        });
+        n
+    }
+
+    /// fleetr#199: with evacuation on, a Node with fresh disk-error
+    /// and memory-pressure conditions (risk 50 plus 30 = 80, over
+    /// the 70 threshold) moves its Deployment-owned Pods, but the sole
+    /// remaining Ready replica stays: web-0 moves, web-1 is blocked
+    /// (logged, no step). With the flag off (`None`) the identical
+    /// snapshot plans no evacuation step at all. Both assertions
+    /// fail if the wiring is removed.
+    #[test]
+    fn evacuation_moves_pods_off_a_latched_node_but_keeps_a_ready_replica() {
+        let now = 10_000;
+        let s = state(
+            vec![
+                node_with_conditions("n1", now, true, true),
+                node_with_conditions("n2", now, false, false),
+            ],
+            owned_pods(),
+            &[("n1", now), ("n2", now)],
+            now,
+        );
+        let mut evacuation = Evacuation::default();
+        assert_eq!(
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                Some(&mut evacuation),
+            ),
+            vec![Step::EvacuatePod {
+                name: "web-0".into(),
+                from_node: "n1".into(),
+                risk_score: 80,
+            }]
+        );
+        assert!(
+            evacuation.state.latched.contains("n1"),
+            "the latch persists for the next pass: {:?}",
+            evacuation.state
+        );
+        // Flag off: no evacuation step, and web-0/web-1 stay put
+        // (only the stale status counts are written).
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|st| matches!(st, Step::EvacuatePod { .. } | Step::DeletePod(_))),
+            "flag off plans no moves: {steps:?}"
+        );
+    }
+
+    /// fleetr#199: a stale conditions report is unknown, never
+    /// healthy. After n1 latches and web-0's replacement is Ready
+    /// on n2, n1's report goes stale claiming all-clear while its
+    /// lease keeps renewing: the lease signal ages from the report,
+    /// scoring the 40 cap, which holds the latch (clear threshold
+    /// 40) and moves the remaining Pod. A fresh all-clear report
+    /// instead clears the latch and moves nothing. Treating the
+    /// stale report as healthy would score 0 and fail the first
+    /// assertion.
+    #[test]
+    fn a_stale_conditions_report_does_not_score_as_healthy() {
+        let mut evacuation = Evacuation::default();
+        // Pass 1: fresh bad conditions latch n1 (as above).
+        let s = state(
+            vec![
+                node_with_conditions("n1", 10_000, true, true),
+                node_with_conditions("n2", 10_000, false, false),
+            ],
+            owned_pods(),
+            &[("n1", 10_000), ("n2", 10_000)],
+            10_000,
+        );
+        plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            Some(&mut evacuation),
+        );
+        assert!(evacuation.state.latched.contains("n1"));
+
+        // Pass 2 at t=100s: web-0 recreated and Ready on n2, web-1
+        // still on n1. n1's last report (t=10s) claimed all-clear
+        // and nothing fresher arrived; its lease renewed at t=100s.
+        let mut pods = owned_pods();
+        pods[0].spec.node_name = Some("n2".into());
+        let mut s = state(
+            vec![
+                node_with_conditions("n1", 10_000, false, false),
+                node_with_conditions("n2", 100_000, false, false),
+            ],
+            pods,
+            &[("n1", 100_000), ("n2", 100_000)],
+            100_000,
+        );
+        s.deployments[0].status.replicas = 2;
+        s.deployments[0].status.ready_replicas = 2;
+        assert_eq!(
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                Some(&mut evacuation),
+            ),
+            vec![Step::EvacuatePod {
+                name: "web-1".into(),
+                from_node: "n1".into(),
+                risk_score: 40,
+            }],
+            "stale all-clear holds the latch at the lease-delay cap"
+        );
+
+        // The same pass with a fresh all-clear report from n1
+        // clears the latch: no move.
+        s.nodes[0] = node_with_conditions("n1", 100_000, false, false);
+        assert_eq!(
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                Some(&mut evacuation),
+            ),
+            Vec::<Step>::new(),
+            "fresh all-clear clears the latch"
+        );
+        assert!(evacuation.state.latched.is_empty());
+    }
+
+    /// fleetr#199: a latched Node receives no new binds while the
+    /// latch holds. web-1 is unbound and n1 is the emptier Node
+    /// (the scheduler's least-allocated pick), but n1 is latched,
+    /// so web-1 binds to n2. Without the exclusion this binds n1.
+    #[test]
+    fn a_latched_node_receives_no_new_binds() {
+        let now = 10_000;
+        let mut pods = owned_pods();
+        pods[0].spec.node_name = Some("n2".into());
+        pods[1].spec.node_name = None;
+        pods[1].status.ready = false;
+        pods[1].status.phase = fleetr_api::types::PodPhase::Pending;
+        let mut s = state(
+            vec![
+                node_with_conditions("n1", now, true, true),
+                node_with_conditions("n2", now, false, false),
+            ],
+            pods,
+            &[("n1", now), ("n2", now)],
+            now,
+        );
+        s.deployments[0].status.replicas = 2;
+        s.deployments[0].status.ready_replicas = 1;
+        let mut evacuation = Evacuation::default();
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            Some(&mut evacuation),
+        );
+        assert_eq!(
+            steps,
+            vec![Step::Bind {
+                pod: "web-1".into(),
+                node: "n2".into(),
+            }],
+            "the replacement must not land back on the draining Node"
+        );
+        assert!(
+            !s.nodes[0].spec.unschedulable,
+            "the exclusion is a scheduler-copy mark, never written back"
+        );
+    }
+
     #[test]
     fn pods_of_a_deleted_deployment_are_garbage_collected() {
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         s.deployments.clear();
         s.created_revs.clear();
         assert_eq!(
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default()),
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            ),
             vec![
                 Step::DeletePod("web-0".into()),
                 Step::DeletePod("web-1".into())
@@ -990,7 +1475,12 @@ mod tests {
         s.deployments[0].metadata.resource_version = 25;
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
-        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
         let deleted: Vec<&str> = steps
             .iter()
             .filter_map(|s| match s {
@@ -1025,9 +1515,14 @@ mod tests {
         s.deployments[0].metadata.create_revision = 20;
         s.created_revs = created_revs(&s.deployments);
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
-                .iter()
-                .any(|s| matches!(s, Step::DeletePod(_))),
+            !plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
+            .iter()
+            .any(|s| matches!(s, Step::DeletePod(_))),
             "current incarnation's Pods must not be collected"
         );
     }
@@ -1047,9 +1542,14 @@ mod tests {
             s.created_revs
         );
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
-                .iter()
-                .any(|s| matches!(s, Step::DeletePod(_))),
+            !plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
+            .iter()
+            .any(|s| matches!(s, Step::DeletePod(_))),
             "Pods of a Deployment with unknown create revision must not be collected"
         );
 
@@ -1064,12 +1564,14 @@ mod tests {
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 3000),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         assert_eq!(steps[0], Step::MarkNodeNotReady("n1".into()));
         let fresh = plan_pass(
             &state(vec![node("n1", 5)], vec![], &[("n1", 0)], 2999),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         assert!(!fresh.contains(&Step::MarkNodeNotReady("n1".into())));
     }
@@ -1097,7 +1599,12 @@ mod tests {
                 condition: Condition::Ready,
             });
             s.volumes = volumes;
-            plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None,
+            )
         };
         // Fully live chain: the Deployment's Pods are created.
         let steps = gated(vec![volume(&["n1"])], vec![node("n1", 5)], &[("n1", 0)]);
@@ -1137,10 +1644,15 @@ mod tests {
     }
 
     fn service_steps(s: &State) -> Vec<Step> {
-        plan_pass(s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
-            .into_iter()
-            .filter(|step| matches!(step, Step::UpdateServiceStatus { .. }))
-            .collect()
+        plan_pass(
+            s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        )
+        .into_iter()
+        .filter(|step| matches!(step, Step::UpdateServiceStatus { .. }))
+        .collect()
     }
 
     #[test]
@@ -1303,6 +1815,7 @@ mod tests {
                 3_000,
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
+                None,
             ))
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
@@ -1317,6 +1830,7 @@ mod tests {
                 3_000,
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
+                None,
             ))
             .unwrap();
         assert_eq!(
@@ -1342,6 +1856,7 @@ mod tests {
             3_000,
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -1370,6 +1885,7 @@ mod tests {
             3_000,
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         ))
         .unwrap();
         assert_eq!(tracker.leases()["n1"], 2_100, "Lease write renews");
@@ -1382,6 +1898,7 @@ mod tests {
             3_000,
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -1396,6 +1913,7 @@ mod tests {
             3_000,
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -1410,6 +1928,7 @@ mod tests {
             &state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10),
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         );
         assert!(
             !steps.iter().any(|s| matches!(s, Step::Bind { .. })),
@@ -1473,6 +1992,7 @@ mod tests {
             3_000,
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
+            None,
         ))
         .unwrap();
         let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
@@ -1581,6 +2101,7 @@ mod tests {
                 3_000,
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
+                None,
             ))
             .unwrap()
         };
@@ -1698,6 +2219,7 @@ mod tests {
                 3_000,
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
+                None,
             ))
             .unwrap()
         };
@@ -1917,7 +2439,12 @@ mod tests {
         let mut fresh = node_with_cidr("n1", None);
         fresh.status.ready = false;
         let s = state(vec![fresh], vec![], &[("n1", 0)], 10);
-        let steps = plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default());
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
         assert_eq!(
             steps[0],
             Step::AssignPodCidr {
@@ -1935,9 +2462,14 @@ mod tests {
         assigned.status.ready = false;
         let s = state(vec![assigned], vec![], &[("n1", 0)], 10);
         assert!(
-            !plan_pass(&s, &PodCidrConfig::default(), &ServiceCidrConfig::default())
-                .iter()
-                .any(|st| matches!(st, Step::AssignPodCidr { .. })),
+            !plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
+            .iter()
+            .any(|st| matches!(st, Step::AssignPodCidr { .. })),
             "assigned Node must not be reassigned"
         );
     }

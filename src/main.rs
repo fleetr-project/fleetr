@@ -159,6 +159,18 @@ struct ServerArgs {
     /// Disable Raft self-healing (the default).
     #[arg(long = "no-raft-heal", overrides_with = "raft_heal")]
     no_raft_heal: bool,
+    /// Enable automatic evacuation: the leader scores Nodes from
+    /// their published disk-error / memory-pressure conditions and
+    /// lease delay, and moves Pods off a latched Node by deleting
+    /// them for their Deployment to recreate elsewhere (fleetr#199).
+    /// Off by default because the risk weights and thresholds are
+    /// unverified until the fleetr-sim false-evacuation sweep
+    /// measures them; set the same value on every server.
+    #[arg(long, overrides_with = "no_evacuate")]
+    evacuate: bool,
+    /// Disable automatic evacuation (the default).
+    #[arg(long = "no-evacuate", overrides_with = "evacuate")]
+    no_evacuate: bool,
 }
 
 #[derive(Args)]
@@ -513,6 +525,7 @@ async fn main() {
             cfg.pod_network = pod_network;
             cfg.service_network = service_network;
             cfg.raft_heal = a.raft_heal;
+            cfg.evacuate = a.evacuate;
             let mut running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -842,6 +855,33 @@ mod tests {
         assert!(
             !heal_a.raft_heal && heal_a.no_raft_heal,
             "the last heal flag wins"
+        );
+        // Evacuation is off unless opted in (fleetr#199), and the
+        // last flag wins there too.
+        assert!(!a.evacuate && !a.no_evacuate);
+        let cli = Cli::try_parse_from([
+            "fleetr",
+            "server",
+            "--id",
+            "1",
+            "--data-dir",
+            "n1",
+            "--creds",
+            "pki",
+            "--peer-addr",
+            "127.0.0.1:7101",
+            "--peer",
+            "1=127.0.0.1:7101",
+            "--evacuate",
+            "--no-evacuate",
+        ])
+        .unwrap_or_else(|e| panic!("server evacuate flags did not parse: {e}"));
+        let Command::Server(evac_a) = cli.command else {
+            panic!("not server")
+        };
+        assert!(
+            !evac_a.evacuate && evac_a.no_evacuate,
+            "the last evacuate flag wins"
         );
 
         // The parsed pair is what startup validates before serving.
