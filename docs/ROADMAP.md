@@ -52,8 +52,8 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | logs#1, f#27, f#36 |
 | Live migration stages 1 and 2 | fleetr-migrate | migrate#1 |
 | Raft self-healing | fleetr-raft | raft#24, f#195 |
-| Automatic live evacuation | fleetr-ctrl | ctrl#35 |
-| Metrics-driven rollback | fleetr-ctrl | ctrl#36 |
+| Automatic live evacuation | fleetr-ctrl | ctrl#35, api#98, agent#27, f#199 |
+| Metrics-driven rollback | fleetr-ctrl | ctrl#36, ctrl#41, f#198 |
 | Node auto-packing and sleep | fleetr-ctrl | ctrl#37 |
 | Scale to zero | fleetr-ctrl | ctrl#15 |
 | Joint consensus | fleetr-raft | raft#15 |
