@@ -743,6 +743,7 @@ mod tests {
                 pod_cidr: Some("10.244.0.0/24".into()),
                 address: None,
                 service_activity: None,
+                conditions: None,
             },
         }
     }

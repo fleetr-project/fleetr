@@ -128,9 +128,9 @@ use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
-    apply, plan_with_backoff, BackoffConfig, Caps, ContainerRuntime, ContainerState, LeaseRenewer,
-    NetProbeRunner, Op, PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, RestartTracker,
-    RunningContainer,
+    apply, plan_with_backoff, BackoffConfig, Caps, ConditionConfig, ConditionPublisher,
+    ContainerRuntime, ContainerState, LeaseRenewer, NetProbeRunner, Op, PodLogs, ProbeConfig,
+    ProbeRunner, ProbeTracker, ProcHostSampler, RestartTracker, RunningContainer,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
@@ -812,6 +812,7 @@ async fn renew_once<R: ContainerRuntime>(
                     pod_cidr: None,
                     address: node_address.clone(),
                     service_activity: None,
+                    conditions: None,
                 },
             };
             let created = servers
@@ -914,41 +915,75 @@ async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Resul
     }
 }
 
-/// Publish the activity report into this Node's status if one is
-/// due (fleetr#141): on the tick from the listed Node object, and
-/// out of tick when a held wake-up connection raises the wake
-/// signal (fleetr#142), fetching the Node fresh. `node` is the
-/// object carrying the CAS revision when the caller already has
-/// one. A conflict (the controller assigned a slice meanwhile)
-/// leaves the report unmarked and the next publish retries from a
-/// fresh read. A publish failure never fails the caller: Pods
-/// keep running, the report goes stale, and scale-to-zero fails
-/// awake -- except that a wake publish failing delays the wake
-/// to the next tick's retry, with the connection held meanwhile.
-async fn publish_activity(
+/// Publish the due Node-status reports -- service activity
+/// (fleetr#141) and latched Node conditions (fleetr-agent#27) --
+/// in one status write, preserving the rest of the status. On
+/// the tick `conditions` samples the host and a due conditions
+/// report rides the same write as a due activity report; out of
+/// tick (a held wake-up connection, fleetr#142) `conditions` is
+/// `None` and only the activity report is considered, fetching
+/// the Node fresh. `node` is the object carrying the CAS
+/// revision when the caller already has one. A conflict (the
+/// controller assigned a slice meanwhile) leaves both reports
+/// unmarked and the next publish retries from a fresh read. A
+/// publish failure never fails the caller: Pods keep running,
+/// the reports go stale, and scale-to-zero fails awake while
+/// condition freshness reads unknown -- except that a wake
+/// publish failing delays the wake to the next tick's retry,
+/// with the connection held meanwhile.
+///
+/// No caller notes disk errors into the sampler yet, so
+/// `disk_error_since_ms` stays `None` in the real binary until a
+/// volume/runtime failure path is wired to
+/// `ProcHostSampler::note_disk_error`; memory pressure is sampled
+/// from `/proc/meminfo` on every tick.
+async fn publish_node_reports(
     servers: &Servers,
     node: Option<Node>,
     proxy: &mut ServiceProxy,
+    conditions: Option<&mut ConditionPublisher<ProcHostSampler>>,
     now_ms: u64,
 ) {
-    let Some((report, generation)) = proxy.activity_publish(now_ms) else {
+    let activity = proxy.activity_publish(now_ms);
+    // Sample even when the Node object is missing, so the monitor
+    // stays warm; the report stays unmarked and due.
+    let mut conditions = conditions;
+    let condition_report = conditions.as_deref_mut().and_then(|c| c.tick(now_ms));
+    if activity.is_none() && condition_report.is_none() {
         return;
-    };
+    }
     let Some(mut node) = node else {
         return; // Node not registered yet; nothing to publish into
     };
-    node.status.service_activity = Some(report.clone());
+    if let Some((report, _)) = &activity {
+        node.status.service_activity = Some(report.clone());
+    }
+    if let Some(report) = &condition_report {
+        node.status.conditions = Some(*report);
+    }
+    let reason = if activity.is_some() {
+        "activity"
+    } else {
+        "conditions"
+    };
     match servers
         .try_each(|c| {
             let node = node.clone();
-            async move { c.update_status(&node, Some("activity")).await }
+            async move { c.update_status(&node, Some(reason)).await }
         })
         .await
     {
-        Ok(_) => proxy.mark_activity_published(report.reported_at_ms, generation),
+        Ok(_) => {
+            if let Some((report, generation)) = &activity {
+                proxy.mark_activity_published(report.reported_at_ms, *generation);
+            }
+            if let (Some(publisher), Some(report)) = (conditions, &condition_report) {
+                publisher.mark_published(report);
+            }
+        }
         Err(ClientError::Api(_)) => {}
         Err(e) => {
-            eprintln!("fleetr agent: publishing activity report failed: {e:?}")
+            eprintln!("fleetr agent: publishing Node reports failed: {e:?}")
         }
     }
 }
@@ -969,6 +1004,7 @@ pub async fn sync_once<R: ContainerRuntime>(
     dns: &mut ClusterDns,
     dns_addr: Option<std::net::SocketAddr>,
     ingress: &mut IngressController,
+    conditions: &mut ConditionPublisher<ProcHostSampler>,
     now_ms: u64,
 ) -> Result<(), ClientError> {
     if lease.fenced(now_ms) {
@@ -1076,14 +1112,17 @@ pub async fn sync_once<R: ContainerRuntime>(
             .try_each(|c| async move { c.list::<Ingress>(At::Latest).await })
             .await?;
         ingress.reconcile(&ingresses, &services, &deployments).await;
-        // Publish the activity report into this Node's status
-        // (fleetr#141), from the Node object the list above
-        // carries.
+        // Publish the due activity (fleetr#141) and Node
+        // conditions (fleetr-agent#27) reports into this Node's
+        // status in one write, from the Node object the list
+        // above carries. While fenced or unaddressed nothing is
+        // sampled or published, so both reports go stale instead
+        // of claiming state nobody observed.
         let node = nodes
             .iter()
             .find(|n| n.metadata.name == servers_cfg.node)
             .cloned();
-        publish_activity(&servers, node, proxy, now_ms).await;
+        publish_node_reports(&servers, node, proxy, Some(conditions), now_ms).await;
     } else {
         proxy.clear();
         dns.clear();
@@ -1405,6 +1444,11 @@ pub async fn run_until<R: ContainerRuntime>(
     let activity = std::sync::Arc::new(ActivityTracker::new());
     let mut proxy = ServiceProxy::with_activity(activity.clone());
     let mut dns = ClusterDns::new();
+    // Node conditions (disk error, memory pressure) for
+    // evacuation risk scoring (fleetr-agent#27), published into
+    // the Node status on the tick alongside the activity report.
+    let mut conditions =
+        ConditionPublisher::new(ProcHostSampler::new(), ConditionConfig::default());
     // Ingress TLS certificates load at startup and rotate on the tick
     // when their PEM files change (fleetr#136). The CLI validates them
     // before starting (a typo is a startup error there); a load failure
@@ -1451,7 +1495,7 @@ pub async fn run_until<R: ContainerRuntime>(
                         })
                         .await
                         .ok();
-                    publish_activity(&servers, node, &mut proxy, now_ms()).await;
+                    publish_node_reports(&servers, node, &mut proxy, None, now_ms()).await;
                 }
                 continue;
             }
@@ -1530,6 +1574,7 @@ pub async fn run_until<R: ContainerRuntime>(
                 .flatten()
                 .map(|net| std::net::SocketAddr::from((net.gateway, 53))),
             &mut ingress,
+            &mut conditions,
             now,
         )
         .await
@@ -1594,6 +1639,29 @@ mod tests {
     }
 
     /// A fresh, empty log root unique to this call.
+    /// Conditions publisher sampling a scripted meminfo file
+    /// (fleetr-agent#27): `available_kib` of 1000 kB total, so
+    /// 500 is healthy and 50 is 95% used (pressured). The latch
+    /// and clear windows are 0 so one tick latches/clears.
+    fn conditions_publisher(name: &str, available_kib: u64) -> ConditionPublisher<ProcHostSampler> {
+        let dir = log_root(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let meminfo = dir.join("meminfo");
+        std::fs::write(
+            &meminfo,
+            format!("MemTotal: 1000 kB\nMemAvailable: {available_kib} kB\n"),
+        )
+        .unwrap();
+        ConditionPublisher::new(
+            ProcHostSampler::with_meminfo_path(meminfo),
+            ConditionConfig {
+                memory_pressure_permille: 900,
+                memory_latch_ms: 0,
+                clear_window_ms: 0,
+            },
+        )
+    }
+
     fn log_root(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2249,6 +2317,7 @@ mod tests {
         // only the early-fence branch makes the fenced call below succeed.
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
+        let mut conditions = conditions_publisher("fenced", 500);
         let res = sync_once(
             &cfg,
             &[],
@@ -2261,6 +2330,7 @@ mod tests {
             &mut ClusterDns::new(),
             None,
             &mut IngressController::new(None, None),
+            &mut conditions,
             0,
         )
         .await;
@@ -2281,6 +2351,7 @@ mod tests {
             &mut ClusterDns::new(),
             None,
             &mut IngressController::new(None, None),
+            &mut conditions,
             100_000,
         )
         .await;
@@ -2580,6 +2651,7 @@ mod tests {
                     pod_cidr: None,
                     address: None,
                     service_activity: None,
+                    conditions: None,
                 },
             },
             Audit::new("admin", None),
@@ -3122,6 +3194,9 @@ mod tests {
         let mut proxy = ServiceProxy::new();
         let mut dns = ClusterDns::new();
         let mut ingress = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
+        // 95% memory used: the conditions report must latch and
+        // ride the same Node status write (fleetr-agent#27).
+        let mut conditions = conditions_publisher("conditions", 50);
         rt.block_on(sync_once(
             &cfg,
             &clients,
@@ -3135,6 +3210,7 @@ mod tests {
             // Port 0 stands in for gateway:53 (binding 53 needs root).
             Some("127.0.0.1:0".parse().unwrap()),
             &mut ingress,
+            &mut conditions,
             0,
         ))
         .unwrap();
@@ -3206,6 +3282,15 @@ mod tests {
         assert_eq!(report.reported_at_ms, 0);
         assert_eq!(report.services["web"].last_connection_ms, 0);
         assert_eq!(report.services["web"].observed_since_ms, 0);
+        // Conditions report published in the same write: memory
+        // pressure latched at the tick, no disk error source yet.
+        let condition_report = stored_node
+            .status
+            .conditions
+            .expect("conditions report published");
+        assert_eq!(condition_report.reported_at_ms, 0);
+        assert_eq!(condition_report.memory_pressure_since_ms, Some(0));
+        assert_eq!(condition_report.disk_error_since_ms, None);
         // Publish cadence across ticks:
         let tick = |proxy: &mut ServiceProxy,
                     dns: &mut ClusterDns,
@@ -3213,6 +3298,7 @@ mod tests {
                     fake: &mut FakeRuntime,
                     st: &mut SyncState,
                     r: &mut Script,
+                    conditions: &mut ConditionPublisher<ProcHostSampler>,
                     now_ms: u64| {
             rt.block_on(sync_once(
                 &cfg,
@@ -3226,6 +3312,7 @@ mod tests {
                 dns,
                 Some("127.0.0.1:0".parse().unwrap()),
                 ingress,
+                conditions,
                 now_ms,
             ))
             .unwrap();
@@ -3240,6 +3327,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
             200,
         );
         let after_connection = rt
@@ -3266,6 +3354,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
             400,
         );
         let after_quiet = rt
@@ -3284,6 +3373,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
             600,
         );
         let after_activity = rt
@@ -3297,6 +3387,13 @@ mod tests {
         assert!(
             after_activity.metadata.resource_version > after_quiet.metadata.resource_version,
             "recorded activity republishes on the next tick"
+        );
+        // The activity-only rewrite preserved the conditions
+        // report instead of dropping it.
+        assert_eq!(
+            after_activity.status.conditions,
+            Some(condition_report),
+            "conditions report preserved across activity publish"
         );
         ingress.clear();
         proxy.clear();
@@ -3533,12 +3630,14 @@ mod tests {
         let mut proxy = ServiceProxy::with_activity(activity.clone());
         let mut dns = ClusterDns::new();
         let mut ingress = IngressController::new(None, None);
+        let mut conditions = conditions_publisher("wake", 500);
         let sync = |proxy: &mut ServiceProxy,
                     dns: &mut ClusterDns,
                     ingress: &mut IngressController,
                     fake: &mut FakeRuntime,
                     st: &mut SyncState,
-                    r: &mut Script| {
+                    r: &mut Script,
+                    conditions: &mut ConditionPublisher<ProcHostSampler>| {
             rt.block_on(sync_once(
                 &cfg,
                 &clients,
@@ -3551,6 +3650,7 @@ mod tests {
                 dns,
                 Some("127.0.0.1:0".parse().unwrap()),
                 ingress,
+                conditions,
                 crate::proxy::now_ms(),
             ))
             .unwrap();
@@ -3562,6 +3662,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
         );
 
         // Connect to the asleep Service: held, not refused.
@@ -3599,6 +3700,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
         );
         let stored_node = rt
             .block_on(clients[0].get::<Node>("agent-a", At::Latest))
@@ -3633,6 +3735,7 @@ mod tests {
             &mut fake,
             &mut st,
             &mut r,
+            &mut conditions,
         );
         let mut got = Vec::new();
         while got.len() < 5 {
