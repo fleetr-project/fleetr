@@ -1638,7 +1638,6 @@ mod tests {
         }
     }
 
-    /// A fresh, empty log root unique to this call.
     /// Conditions publisher sampling a scripted meminfo file
     /// (fleetr-agent#27): `available_kib` of 1000 kB total, so
     /// 500 is healthy and 50 is 95% used (pressured). The latch
@@ -1662,6 +1661,7 @@ mod tests {
         )
     }
 
+    /// A fresh, empty log root unique to this call.
     fn log_root(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
