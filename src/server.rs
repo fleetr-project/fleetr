@@ -9,7 +9,7 @@
 //! startup (docs/rbac.md): the leader seeds the default policy into a fresh store, and
 //! `admin` is the break-glass identity that can always repair policy.
 
-use crate::controller::{self, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
+use crate::controller::{self, Evacuation, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
 use crate::peer::{self, node_identity};
 use fleetr_api::api::Audit;
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
@@ -74,6 +74,14 @@ pub struct NodeConfig {
     /// Set the same value on every server: whichever node leads
     /// decides.
     pub raft_heal: bool,
+    /// Run the evacuation planner in the leader's controller and
+    /// move Pods off latched Nodes (`--evacuate`, fleetr#199).
+    /// Default off: the risk weights and thresholds are an
+    /// unverified hypothesis until the fleetr-sim
+    /// false-evacuation sweep measures them, so an operator opts
+    /// in explicitly. Set the same value on every server:
+    /// whichever node leads decides.
+    pub evacuate: bool,
 }
 
 impl NodeConfig {
@@ -91,6 +99,7 @@ impl NodeConfig {
             pod_network: PodCidrConfig::default(),
             service_network: ServiceCidrConfig::default(),
             raft_heal: false,
+            evacuate: false,
         }
     }
 }
@@ -730,6 +739,7 @@ pub async fn start_with(
         cfg.lease_ttl,
         cfg.pod_network,
         cfg.service_network,
+        cfg.evacuate,
     )));
     Ok(Running {
         id: cfg.id,
@@ -745,6 +755,7 @@ pub async fn start_with(
 
 /// Run a controller pass every `lease_ttl / 6` while this node is the leader, through the
 /// node's own API (so the writes are audited as `node-<id>` and replicated like any other).
+#[allow(clippy::too_many_arguments)] // one flag per NodeConfig field it threads through
 async fn control_loop(
     leader: Arc<AtomicBool>,
     api_addr: SocketAddr,
@@ -753,11 +764,16 @@ async fn control_loop(
     lease_ttl: Duration,
     pod_network: PodCidrConfig,
     service_network: ServiceCidrConfig,
+    evacuate: bool,
 ) {
     let Ok(client) = Client::new(api_addr, &identity, tls) else {
         return;
     };
     let mut tracker = LeaseTracker::default();
+    // The evacuation latch is in-memory only (fleetr#199): it lives
+    // here, resets with the lease clock on leadership loss, and a
+    // new leader re-derives it from fresh condition reports.
+    let mut evacuation = evacuate.then(Evacuation::default);
     let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_leader = false;
@@ -776,6 +792,9 @@ async fn control_loop(
         }
         if !is_leader {
             tracker.reset();
+            if let Some(evacuation) = &mut evacuation {
+                evacuation.reset();
+            }
             continue;
         }
         let ttl = lease_ttl.as_millis() as u64;
@@ -786,6 +805,7 @@ async fn control_loop(
             ttl,
             &pod_network,
             &service_network,
+            evacuation.as_mut(),
         )
         .await
         {
