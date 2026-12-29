@@ -15,7 +15,7 @@ use fleetr_api::api::Audit;
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
 use fleetr_api::policy::{DenialRecord, PolicySnapshot};
-use fleetr_pki::{Leaf, LeafResolver, Trust};
+use fleetr_pki::{Leaf, LeafResolver, Trust, Usage};
 use fleetr_raft::heal::{HealAction, HealConfig, HealthMonitor, MemberHealth, Observation};
 use fleetr_raft::{Index, Membership, NodeId, Role};
 use fleetr_store::replica::{FileWal, Replica};
@@ -107,23 +107,54 @@ impl NodeConfig {
 /// The TLS configs a node derives from the CA certificate and its own leaf.
 /// Both configs present the leaf through a shared [`LeafResolver`], so a
 /// renewed leaf can be hot-swapped into the live configs with
-/// [`Tls::swap_leaf`] instead of restarting the process.
+/// [`Tls::swap_leaf`] instead of restarting the process. The leaf is
+/// verified against the CA at startup and on every swap (fleetr#222), so a
+/// leaf copied from another cluster's credentials directory is refused
+/// instead of being presented to peers that will reject it.
 #[derive(Clone)]
 pub struct Tls {
     pub server: Arc<ServerConfig>,
     pub client: Arc<ClientConfig>,
     /// The resolver both configs present; kept reachable for renewal.
     pub leaf: Arc<LeafResolver>,
+    /// The CA trust both configs verify peers against; also verifies this
+    /// process's own leaf before it is presented.
+    trust: Trust,
+}
+
+/// Check that `leaf` chains to `trust` in every direction its usage is
+/// presented in: a `Peer` leaf must pass both server and client
+/// verification, a single-usage leaf the one direction it carries. The
+/// underlying verification also covers expiry, extended key usage and (for
+/// server use) that the certificate names the leaf's identity.
+fn verify_leaf(trust: &Trust, leaf: &Leaf) -> Result<(), fleetr_pki::Error> {
+    let now = SystemTime::now();
+    match leaf.usage {
+        Usage::Server => trust.verify_server(&leaf.cert, &leaf.identity, now),
+        Usage::Client => trust.verify_client(&leaf.cert, now),
+        // `Tls` presents a node/agent/admin leaf, never a Pod leaf: the
+        // non-Pod verifiers reject a Pod-marked certificate, so a Pod leaf
+        // copied into this file is refused here rather than presented.
+        Usage::Peer | Usage::Pod => {
+            trust.verify_server(&leaf.cert, &leaf.identity, now)?;
+            trust.verify_client(&leaf.cert, now)
+        }
+    }
 }
 
 impl Tls {
+    /// Build the configs, failing if `leaf` does not chain to `ca` (see
+    /// [`verify_leaf`]): startup with a foreign-CA leaf would otherwise
+    /// come up presenting a certificate every peer rejects.
     pub fn new(ca: &CertificateDer<'static>, leaf: &Leaf) -> Result<Tls, fleetr_pki::Error> {
         let trust = Trust::new(std::slice::from_ref(ca))?;
+        verify_leaf(&trust, leaf)?;
         let resolver = LeafResolver::new(leaf)?;
         Ok(Tls {
             server: Arc::new(trust.server_config(&resolver)?),
             client: Arc::new(trust.client_config(&resolver)?),
             leaf: resolver,
+            trust,
         })
     }
 
@@ -132,7 +163,11 @@ impl Tls {
     /// operator action (`fleetr pki issue` rewrites the leaf file); the
     /// server and agent entry points poll that file with
     /// `creds::LeafReloader` and call this when it changes (fleetr#219).
+    /// A leaf that does not chain to this process's CA is rejected and the
+    /// current leaf stays in use (fleetr#222); the reloader reports the
+    /// rejection once per distinct bad content.
     pub fn swap_leaf(&self, leaf: &Leaf) -> Result<(), fleetr_pki::Error> {
+        verify_leaf(&self.trust, leaf)?;
         self.leaf.swap(leaf)
     }
 }
