@@ -12,7 +12,7 @@ applies there and reaches `Running` as bookkeeping only.
 | Form | Example | Where the bytes come from |
 |---|---|---|
 | `rootfs:<dir>` | `rootfs:/srv/images/web` | An unpacked root filesystem directory on the **agent's** filesystem, used read-only as the overlay lower layer. The container's `command` is a path inside it; no image config is read. |
-| `oci-layout:<dir>` | `oci-layout:/var/lib/fleetr/images/web` | A local OCI image layout directory on the agent. Unpacked (digest-verified) per container start under `<state-dir>/.images/`; the image config applies (below). |
+| `oci-layout:<dir>` | `oci-layout:/var/lib/fleetr/images/web` | A local OCI image layout directory on the agent. Unpacked (digest-verified) once per manifest digest under `<state-dir>/.images/<hex>/` and shared read-only by containers of the same layout content; a changed layout re-unpacks, a damaged cached tree is repaired by re-unpacking, and at most 8 cached trees are kept (least recently used evicted first, never one a running container uses). The image config applies (below). |
 | Registry reference | `docker.io/library/nginx:1.27`, `ghcr.io/owner/app:1.2`, `nginx` | Pulled from the registry through the agent's content-addressed cache (`<state-dir>/.image-cache/`). A bare name means Docker Hub. The image config applies (below). |
 
 Anything else is rejected at start: the container lists as exited
@@ -92,9 +92,10 @@ Pin a digest (`docker.io/library/nginx@sha256:<digest>`) instead of a
 tag when the exact image bytes matter: under `always`, a tag can move
 between two starts of the same Pod spec.
 
-`oci-layout:` images do not use the cache: each start re-unpacks the
-layout and the tree is removed on stop, so fixing a layout in place is
-picked up by the next restart. `rootfs:` directories are used as-is.
+`oci-layout:` images use their own content-keyed cache (above), not
+the registry cache or its environment variables: fixing a layout in
+place changes its manifest digest, so the next restart unpacks the
+fixed content fresh. `rootfs:` directories are used as-is.
 
 ## Verifying this page
 
