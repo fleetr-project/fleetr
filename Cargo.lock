@@ -1002,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#9190c806ce7be473b7c502600b9eef6377432b35"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#5714094de9885b7685c62eb5c1f560debe747861"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1023,7 +1023,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#240bdd82581b58cd786a98350a3926fc969ff0f1"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#c74e141636203b81f015558f7472f8118a9fd2d2"
 dependencies = [
  "clap",
  "fleetr-api",
@@ -5086,7 +5086,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
