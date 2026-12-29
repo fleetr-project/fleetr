@@ -219,10 +219,11 @@ pub const LOG_CAPS: Caps = Caps {
 /// agent restart, after which every probe starts again (a Pod is not ready until its
 /// probe passes).
 ///
-/// `failed` remembers each Pod the agent decided is Failed, with the spec it was decided
-/// for, until the API lists that Pod as Failed. Without it a lost status write (conflict,
-/// no leader) would show the Pod as Running again with its containers already stopped, and
-/// the next plan would restart it with a fresh restart budget.
+/// `terminal` remembers each Pod the agent decided is Failed or Succeeded
+/// (fleetr-agent#43), with the spec it was decided for, until the API lists
+/// that Pod in the decided phase. Without it a lost status write (conflict,
+/// no leader) would show the Pod as Running again with its containers
+/// already stopped, and the next plan would restart it.
 #[derive(Debug)]
 pub struct SyncState {
     pub restarts: RestartTracker,
@@ -238,7 +239,7 @@ pub struct SyncState {
     /// This Node's capacity, for the node capacity series; set from
     /// `AgentConfig` by `run_until` (zero until then).
     pub capacity: Resources,
-    failed: BTreeMap<String, PodSpec>,
+    terminal: BTreeMap<String, (PodSpec, PodPhase)>,
 }
 
 impl SyncState {
@@ -255,7 +256,7 @@ impl SyncState {
             store,
             metrics: std::sync::Arc::new(std::sync::Mutex::new(MetricsCollector::new())),
             capacity: Resources::default(),
-            failed: BTreeMap::new(),
+            terminal: BTreeMap::new(),
         }
     }
 }
@@ -263,10 +264,11 @@ impl SyncState {
 /// One decision pass over the Pods listed from the API, without any API I/O.
 ///
 /// Runs the due probes, stores each changed Pod status into `pods` (so `plan` sees a
-/// `Failed` Pod and stops its containers instead of restarting them), applies the stop
+/// terminal Pod and stops its containers instead of restarting them), applies the stop
 /// requests of failed liveness probes together with the backoff-aware plan, and returns the
-/// Pods whose status must be written back. A Failed decision is remembered and its write is
-/// returned again on every pass until the API lists the Pod as Failed.
+/// Pods whose status must be written back. A terminal (`Failed`/`Succeeded`) decision is
+/// remembered and its write is returned again on every pass until the API lists the Pod
+/// in that phase.
 pub fn decide<R: ContainerRuntime>(
     node: &str,
     pods: &mut [Pod],
@@ -278,16 +280,15 @@ pub fn decide<R: ContainerRuntime>(
 ) -> Vec<Pod> {
     // Forget decisions the API has caught up with, or that no longer apply (Pod deleted
     // or its spec replaced).
-    state.failed.retain(|name, spec| {
-        pods.iter().any(|p| {
-            p.metadata.name == *name && p.spec == *spec && p.status.phase != PodPhase::Failed
-        })
+    state.terminal.retain(|name, (spec, phase)| {
+        pods.iter()
+            .any(|p| p.metadata.name == *name && p.spec == *spec && p.status.phase != *phase)
     });
     let mut writes = Vec::new();
     for pod in pods.iter_mut() {
-        if state.failed.contains_key(&pod.metadata.name) {
+        if let Some((_, phase)) = state.terminal.get(&pod.metadata.name) {
             pod.status = PodStatus {
-                phase: PodPhase::Failed,
+                phase: *phase,
                 ready: false,
                 container_statuses: Vec::new(),
                 // Terminal phase: no Pod IP is reported (docs/networking.md).
@@ -300,16 +301,16 @@ pub fn decide<R: ContainerRuntime>(
         .probes
         .tick(node, pods, &rt.list(), &mut state.restarts, runner, now_ms);
     for pod in pods.iter_mut() {
-        if state.failed.contains_key(&pod.metadata.name) {
+        if state.terminal.contains_key(&pod.metadata.name) {
             continue;
         }
         if let Some(st) = out.status.get(&pod.metadata.name) {
             if *st != pod.status {
                 pod.status = st.clone();
-                if st.phase == PodPhase::Failed {
+                if matches!(st.phase, PodPhase::Failed | PodPhase::Succeeded) {
                     state
-                        .failed
-                        .insert(pod.metadata.name.clone(), pod.spec.clone());
+                        .terminal
+                        .insert(pod.metadata.name.clone(), (pod.spec.clone(), st.phase));
                 }
                 writes.push(pod.clone());
             }
@@ -1601,7 +1602,7 @@ mod tests {
     use super::*;
     use fleetr_agent::sync::fake::FakeRuntime;
     use fleetr_agent::{ContainerKey, ContainerState};
-    use fleetr_api::types::{Container, PodPhase, PodSpec, PodStatus, Probe};
+    use fleetr_api::types::{Container, PodPhase, PodSpec, PodStatus, Probe, RestartPolicy};
     use std::collections::VecDeque;
     use std::sync::Arc;
 
@@ -1684,6 +1685,7 @@ mod tests {
                 memory_pressure_permille: 900,
                 memory_latch_ms: 0,
                 clear_window_ms: 0,
+                ..Default::default()
             },
         )
     }
@@ -2062,14 +2064,55 @@ mod tests {
         let mut landed = listed.clone();
         landed[0].status.phase = PodPhase::Failed;
         assert!(decide(NODE, &mut landed, &mut rt, &mut st, &r.arc(), true, 100_100).is_empty());
-        assert!(st.failed.is_empty());
+        assert!(st.terminal.is_empty());
         // A replaced spec is a new Pod: the old decision does not apply and it starts.
         let mut again = listed.clone();
         again[0].spec.containers[0].image = "img2".into();
-        st.failed.insert("a".into(), listed[0].spec.clone());
+        st.terminal
+            .insert("a".into(), (listed[0].spec.clone(), PodPhase::Failed));
         let w = decide(NODE, &mut again, &mut rt, &mut st, &r.arc(), true, 200_000);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(rt.list().len(), 1);
+    }
+
+    /// fleetr-agent#43: a `Never` Pod that exits 0 is Succeeded, and a
+    /// lost Succeeded write does not resurrect it (the decision is
+    /// remembered like a Failed one).
+    #[test]
+    fn a_lost_succeeded_write_does_not_resurrect_the_pod() {
+        let mut pods = vec![pod("a", Some(NODE))];
+        pods[0].spec.containers[0].readiness = None;
+        pods[0].spec.restart_policy = RestartPolicy::Never;
+        let mut rt = FakeRuntime::default();
+        let mut st = state();
+        let r = Script::new(VecDeque::new(), true);
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
+        pass(&mut pods, &mut rt, &mut st, &r, 100);
+        assert_eq!(pods[0].status.phase, PodPhase::Running);
+        rt.exit(&key(), 0);
+        // decide says Succeeded, but the API write is lost: later lists
+        // still say Running.
+        let listed = pods.clone();
+        let mut tick = listed.clone();
+        let w = decide(NODE, &mut tick, &mut rt, &mut st, &r.arc(), true, 200);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].status.phase, PodPhase::Succeeded);
+        assert!(
+            rt.list().is_empty(),
+            "Succeeded Pod's containers are stopped"
+        );
+        for t in [300u64, 5_000, 100_000] {
+            let mut tick = listed.clone();
+            let w = decide(NODE, &mut tick, &mut rt, &mut st, &r.arc(), true, t);
+            assert!(rt.list().is_empty(), "restarted at {t}: {w:?}");
+            assert_eq!(w.len(), 1, "at {t}: {w:?}");
+            assert_eq!(w[0].status.phase, PodPhase::Succeeded);
+        }
+        // Once the API lists it Succeeded the memory is dropped.
+        let mut landed = listed.clone();
+        landed[0].status.phase = PodPhase::Succeeded;
+        assert!(decide(NODE, &mut landed, &mut rt, &mut st, &r.arc(), true, 100_100).is_empty());
+        assert!(st.terminal.is_empty());
     }
 
     #[test]
