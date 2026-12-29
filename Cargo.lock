@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#e8dd55e8bf85a4168447d8ff667926131e3a912d"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#5ae85cff832986c6a995fe0f4464f25cf5bced0d"
 dependencies = [
  "fleetr-api",
 ]
