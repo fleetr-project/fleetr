@@ -116,9 +116,9 @@
 //! the deployed `lease_ttl`; widen the margin via `LeaseRenewer::with_margin` if stops
 //! regularly exceed it.
 //!
-//! shortcut: probes run synchronously inside the agent tick (`NetProbeRunner` blocks for
-//! up to the probe timeout per due probe). Move them to `spawn_blocking` if many slow probes
-//! delay lease renewal; renewal has `lease_ttl` of slack today.
+//! Probes run on bounded worker threads inside `fleetr-agent`
+//! (fleetr-agent#33): the tick dispatches due probes and collects results
+//! on a later tick, so a slow probe cannot delay lease renewal.
 
 use crate::dns::ClusterDns;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
@@ -272,7 +272,7 @@ pub fn decide<R: ContainerRuntime>(
     pods: &mut [Pod],
     rt: &mut R,
     state: &mut SyncState,
-    runner: &mut impl ProbeRunner,
+    runner: &std::sync::Arc<dyn ProbeRunner>,
     network_ready: bool,
     now_ms: u64,
 ) -> Vec<Pod> {
@@ -447,7 +447,7 @@ pub fn decide_tick<R: ContainerRuntime>(
     pods: &mut [Pod],
     rt: &mut R,
     state: &mut SyncState,
-    runner: &mut impl ProbeRunner,
+    runner: &std::sync::Arc<dyn ProbeRunner>,
     lease: &LeaseRenewer,
     network_ready: bool,
     now_ms: u64,
@@ -997,7 +997,7 @@ pub async fn sync_once<R: ContainerRuntime>(
     clients: &[Client],
     rt: &mut R,
     state: &mut SyncState,
-    runner: &mut impl ProbeRunner,
+    runner: &std::sync::Arc<dyn ProbeRunner>,
     lease: &LeaseRenewer,
     network_ready: bool,
     proxy: &mut ServiceProxy,
@@ -1438,7 +1438,7 @@ pub async fn run_until<R: ContainerRuntime>(
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
-    let mut runner = NetProbeRunner;
+    let runner: std::sync::Arc<dyn ProbeRunner> = std::sync::Arc::new(NetProbeRunner);
     let mut network = NetworkState::default();
     // One activity tracker for proxy + Ingress (fleetr#141).
     let activity = std::sync::Arc::new(ActivityTracker::new());
@@ -1561,7 +1561,7 @@ pub async fn run_until<R: ContainerRuntime>(
             &clients,
             &mut rt,
             &mut state,
-            &mut runner,
+            &runner,
             &lease,
             network.network_ready(),
             &mut proxy,
@@ -1596,20 +1596,35 @@ mod tests {
     const NODE: &str = "n1";
 
     /// Probe results scripted in order; `default` after the script ends.
+    /// Shared interior: probes run on worker threads (fleetr-agent#33), so
+    /// every clone draws from the same scripted sequence.
+    #[derive(Clone)]
     struct Script {
-        results: VecDeque<bool>,
-        default: bool,
+        inner: Arc<std::sync::Mutex<(VecDeque<bool>, bool)>>,
+    }
+
+    impl Script {
+        fn new(results: VecDeque<bool>, default: bool) -> Self {
+            Script {
+                inner: Arc::new(std::sync::Mutex::new((results, default))),
+            }
+        }
+
+        fn arc(&self) -> Arc<dyn ProbeRunner> {
+            Arc::new(self.clone())
+        }
     }
 
     impl ProbeRunner for Script {
         fn run(
-            &mut self,
+            &self,
             _: &ContainerKey,
             _: std::net::IpAddr,
             _: &Probe,
             _: u64,
         ) -> fleetr_agent::ProbeResult {
-            if self.results.pop_front().unwrap_or(self.default) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.0.pop_front().unwrap_or(inner.1) {
                 Ok(())
             } else {
                 Err("scripted failure".into())
@@ -1700,7 +1715,7 @@ mod tests {
         pods: &mut [Pod],
         rt: &mut FakeRuntime,
         st: &mut SyncState,
-        r: &mut Script,
+        r: &Script,
         now: u64,
     ) -> Vec<Pod> {
         // The fake runtime allocates Pod IPs from the ensured slice, like
@@ -1709,7 +1724,16 @@ mod tests {
             &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
         ))
         .unwrap();
-        let writes = decide(NODE, pods, rt, st, r, true, now);
+        // Probes run on worker threads and land on a later tick
+        // (fleetr-agent#33). Wait for the previous pass's workers so this
+        // pass deterministically collects their results; probes dispatched
+        // by this pass land on the next one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while st.probes.probes_running() > 0 {
+            assert!(std::time::Instant::now() < deadline, "probe worker stuck");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let writes = decide(NODE, pods, rt, st, &r.arc(), true, now);
         for w in &writes {
             let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
             p.unwrap().status = w.status.clone();
@@ -1738,10 +1762,7 @@ mod tests {
             cpu_millis: 2_000,
             memory_bytes: 4_000_000,
         };
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         let key = ContainerKey {
             pod: "web-0".into(),
             container: "c".into(),
@@ -1753,7 +1774,7 @@ mod tests {
                 memory_bytes: Some(1_024),
             },
         );
-        pass(&mut pods, &mut rt, &mut st, &mut r, 1_000);
+        pass(&mut pods, &mut rt, &mut st, &r, 1_000);
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         rt.set_stats(
             &key,
@@ -1763,8 +1784,8 @@ mod tests {
             },
         );
         // Inside the 15 s interval: gated, no second point yet.
-        pass(&mut pods, &mut rt, &mut st, &mut r, 2_000);
-        pass(&mut pods, &mut rt, &mut st, &mut r, 16_000);
+        pass(&mut pods, &mut rt, &mut st, &r, 2_000);
+        pass(&mut pods, &mut rt, &mut st, &r, 16_000);
         let labels = |name: &str| {
             SeriesKey::new(
                 name,
@@ -1898,11 +1919,8 @@ mod tests {
         let mut pods = vec![pod("a", Some(NODE)), pod("b", Some(NODE))];
         let mut rt = FakeRuntime::default();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
-        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        let r = Script::new(VecDeque::new(), true);
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
         assert_eq!(rt.list().len(), 2);
         rt.emit(&key(), b"final words\n");
 
@@ -1927,16 +1945,16 @@ mod tests {
         ];
         let mut rt = FakeRuntime::default();
         let mut st = state();
-        let mut r = Script {
-            results: [false, true].into(),
-            default: true,
-        };
+        let r = Script::new([false, true].into(), true);
 
         // Pass 1 starts the container; nothing is Running yet, so no status change.
-        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 0).is_empty());
+        assert!(pass(&mut pods, &mut rt, &mut st, &r, 0).is_empty());
         assert_eq!(rt.list().len(), 1);
-        // The readiness probe fails: Running but not ready (the old shortcut said ready).
-        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        // The readiness probe is dispatched and fails: Running but not
+        // ready (the old shortcut said ready). Probe results land on a
+        // later pass (fleetr-agent#33), so readiness flips one pass after
+        // the dispatch that earned it.
+        let w = pass(&mut pods, &mut rt, &mut st, &r, 100);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].metadata.name, "a");
         assert_eq!(
@@ -1948,8 +1966,11 @@ mod tests {
                 pod_ip: Some("10.244.0.2".into()),
             }
         );
+        // The failure lands and the next probe is dispatched; still not
+        // ready, and the unchanged status is not written again.
+        assert!(pass(&mut pods, &mut rt, &mut st, &r, 200).is_empty());
         // It passes: ready.
-        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 200);
+        let w = pass(&mut pods, &mut rt, &mut st, &r, 300);
         assert_eq!(
             w[0].status,
             PodStatus {
@@ -1960,13 +1981,13 @@ mod tests {
             }
         );
         // Unchanged status is not written again; Pods of other nodes are never touched.
-        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 300).is_empty());
+        assert!(pass(&mut pods, &mut rt, &mut st, &r, 350).is_empty());
         assert_eq!(pods[1].status, PodStatus::default());
 
         // First crash: within budget, restarted after the backoff, not ready meanwhile.
         // No container is running, so no Pod IP is reported until the restart.
         rt.exit(&key(), 1);
-        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 400);
+        let w = pass(&mut pods, &mut rt, &mut st, &r, 400);
         assert_eq!(
             w[0].status,
             PodStatus {
@@ -1976,11 +1997,11 @@ mod tests {
                 pod_ip: None,
             }
         );
-        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 1_500).is_empty());
+        assert!(pass(&mut pods, &mut rt, &mut st, &r, 1_500).is_empty());
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         // Second crash: budget (1) is spent, the Pod fails and the container is removed.
         rt.exit(&key(), 1);
-        let w = pass(&mut pods, &mut rt, &mut st, &mut r, 1_600);
+        let w = pass(&mut pods, &mut rt, &mut st, &r, 1_600);
         assert_eq!(w.len(), 1);
         assert_eq!(
             w[0].status,
@@ -1993,7 +2014,7 @@ mod tests {
         );
         assert!(rt.list().is_empty(), "Failed Pod's containers are stopped");
         // Stays failed and is never started again, even long after the backoff.
-        assert!(pass(&mut pods, &mut rt, &mut st, &mut r, 100_000).is_empty());
+        assert!(pass(&mut pods, &mut rt, &mut st, &r, 100_000).is_empty());
         assert!(rt.list().is_empty());
         assert_eq!(pods[0].status.phase, PodPhase::Failed);
     }
@@ -2004,25 +2025,22 @@ mod tests {
         pods[0].spec.containers[0].readiness = None;
         let mut rt = FakeRuntime::default();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
-        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
-        pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        let r = Script::new(VecDeque::new(), true);
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
+        pass(&mut pods, &mut rt, &mut st, &r, 100);
         rt.exit(&key(), 1);
-        pass(&mut pods, &mut rt, &mut st, &mut r, 200);
-        pass(&mut pods, &mut rt, &mut st, &mut r, 1_300);
+        pass(&mut pods, &mut rt, &mut st, &r, 200);
+        pass(&mut pods, &mut rt, &mut st, &r, 1_300);
         rt.exit(&key(), 1);
         // decide says Failed, but the API write is lost: later lists still say Running.
         let listed = pods.clone();
         let mut tick = listed.clone();
-        let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, true, 1_400);
+        let w = decide(NODE, &mut tick, &mut rt, &mut st, &r.arc(), true, 1_400);
         assert_eq!(w[0].status.phase, PodPhase::Failed);
         assert!(rt.list().is_empty());
         for t in [1_500u64, 1_600, 5_000, 100_000] {
             let mut tick = listed.clone();
-            let w = decide(NODE, &mut tick, &mut rt, &mut st, &mut r, true, t);
+            let w = decide(NODE, &mut tick, &mut rt, &mut st, &r.arc(), true, t);
             assert!(rt.list().is_empty(), "restarted at {t}: {w:?}");
             // The Failed write is re-emitted, exactly once per Pod.
             assert_eq!(w.len(), 1, "at {t}: {w:?}");
@@ -2031,13 +2049,13 @@ mod tests {
         // Once the API lists it Failed the memory is dropped and nothing is written.
         let mut landed = listed.clone();
         landed[0].status.phase = PodPhase::Failed;
-        assert!(decide(NODE, &mut landed, &mut rt, &mut st, &mut r, true, 100_100).is_empty());
+        assert!(decide(NODE, &mut landed, &mut rt, &mut st, &r.arc(), true, 100_100).is_empty());
         assert!(st.failed.is_empty());
         // A replaced spec is a new Pod: the old decision does not apply and it starts.
         let mut again = listed.clone();
         again[0].spec.containers[0].image = "img2".into();
         st.failed.insert("a".into(), listed[0].spec.clone());
-        let w = decide(NODE, &mut again, &mut rt, &mut st, &mut r, true, 200_000);
+        let w = decide(NODE, &mut again, &mut rt, &mut st, &r.arc(), true, 200_000);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(rt.list().len(), 1);
     }
@@ -2066,15 +2084,12 @@ mod tests {
             PodLogs::new(root.clone(), LOG_CAPS),
             LogStore::new(root),
         );
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: false,
-        };
+        let r = Script::new(VecDeque::new(), false);
         let mut now = 0;
         let mut last = Vec::new();
         let mut max_restarts = 0;
         for _ in 0..40 {
-            last = pass(&mut pods, &mut rt, &mut st, &mut r, now);
+            last = pass(&mut pods, &mut rt, &mut st, &r, now);
             now += 100;
             max_restarts = max_restarts.max(st.restarts.restart_count(&key()));
             if pods[0].status.phase == PodPhase::Failed {
@@ -2155,10 +2170,7 @@ mod tests {
             PodLogs::new(root.clone(), LOG_CAPS),
             LogStore::new(root),
         );
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         // (tick time, starts expected after that tick). The first start is at 0 and
         // exits at once; the exit is observed at 200, so the restart is due at
         // 1_200. That run also exits at once, is observed at 1_400, and the next
@@ -2181,7 +2193,7 @@ mod tests {
             (2_399, 2),
             (2_400, 3),
         ] {
-            decide(NODE, &mut pods, &mut rt, &mut st, &mut r, true, now);
+            decide(NODE, &mut pods, &mut rt, &mut st, &r.arc(), true, now);
             assert_eq!(rt.starts, starts, "wrong start count after tick at {now}");
         }
         assert_eq!(st.restarts.restart_count(&key()), 2);
@@ -2191,7 +2203,7 @@ mod tests {
         pods: &mut [Pod],
         rt: &mut FakeRuntime,
         st: &mut SyncState,
-        r: &mut Script,
+        r: &Script,
         lease: &LeaseRenewer,
         now: u64,
     ) -> Vec<Pod> {
@@ -2199,7 +2211,7 @@ mod tests {
             &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
         ))
         .unwrap();
-        let writes = decide_tick(NODE, pods, rt, st, r, lease, true, now);
+        let writes = decide_tick(NODE, pods, rt, st, &r.arc(), lease, true, now);
         for w in &writes {
             let p = pods.iter_mut().find(|p| p.metadata.name == w.metadata.name);
             p.unwrap().status = w.status.clone();
@@ -2213,14 +2225,11 @@ mod tests {
         pods[0].spec.containers[0].readiness = None;
         let mut rt = FakeRuntime::default();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         // No renewal ever succeeded: fenced from boot, at any time.
         let lease = LeaseRenewer::new(3_000);
         for now in [0u64, 1_000, 100_000] {
-            assert!(tick(&mut pods, &mut rt, &mut st, &mut r, &lease, now).is_empty());
+            assert!(tick(&mut pods, &mut rt, &mut st, &r, &lease, now).is_empty());
             assert!(
                 rt.list().is_empty(),
                 "started a container at {now} with no lease"
@@ -2234,38 +2243,35 @@ mod tests {
         pods[0].spec.containers[0].readiness = None;
         let mut rt = FakeRuntime::default();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         // ttl 3000, default margin ttl/3 = 1000: fenced from 0 + 3000 - 1000 = 2000.
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
-        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 0);
+        tick(&mut pods, &mut rt, &mut st, &r, &lease, 0);
         assert_eq!(
             rt.list().len(),
             1,
             "wanted container runs while the lease is fresh"
         );
-        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 1_999);
+        tick(&mut pods, &mut rt, &mut st, &r, &lease, 1_999);
         assert_eq!(
             rt.list().len(),
             1,
             "still unfenced just before ttl - margin"
         );
         // At the deadline every listed container is stopped and no status is written.
-        let w = tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 2_000);
+        let w = tick(&mut pods, &mut rt, &mut st, &r, &lease, 2_000);
         assert!(w.is_empty(), "no Pod-status writes while fenced: {w:?}");
         assert!(
             rt.list().is_empty(),
             "fenced agent kept a container running"
         );
         // It stays fenced and starts nothing on later ticks.
-        assert!(tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 10_000).is_empty());
+        assert!(tick(&mut pods, &mut rt, &mut st, &r, &lease, 10_000).is_empty());
         assert!(rt.list().is_empty());
         // A later renewal unfences it and the wanted container starts again.
         lease.renewed(10_000);
-        tick(&mut pods, &mut rt, &mut st, &mut r, &lease, 10_000);
+        tick(&mut pods, &mut rt, &mut st, &r, &lease, 10_000);
         assert_eq!(
             rt.list().len(),
             1,
@@ -2308,10 +2314,7 @@ mod tests {
             .unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
 
         // Unfenced, the same unreachable API is an error and nothing is stopped:
         // only the early-fence branch makes the fenced call below succeed.
@@ -2323,7 +2326,7 @@ mod tests {
             &[],
             &mut rt,
             &mut st,
-            &mut r,
+            &r.arc(),
             &lease,
             true,
             &mut ServiceProxy::new(),
@@ -2344,7 +2347,7 @@ mod tests {
             &[],
             &mut rt,
             &mut st,
-            &mut r,
+            &r.arc(),
             &lease,
             true,
             &mut ServiceProxy::new(),
@@ -2363,10 +2366,7 @@ mod tests {
     }
 
     fn script() -> Script {
-        Script {
-            results: VecDeque::new(),
-            default: true,
-        }
+        Script::new(VecDeque::new(), true)
     }
 
     fn dir_bytes(dir: &std::path::Path) -> u64 {
@@ -2397,10 +2397,10 @@ mod tests {
         p.spec.containers[0].readiness = None;
         let mut pods = vec![p];
         let mut rt = FakeRuntime::default();
-        let mut r = script();
-        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        let r = script();
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
         rt.emit(&key(), b"hello\n");
-        pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        pass(&mut pods, &mut rt, &mut st, &r, 100);
         assert_eq!(
             st.logs.read(&key(), 0).unwrap(),
             vec![(0, b"started img\nhello\n".to_vec())],
@@ -2410,7 +2410,7 @@ mod tests {
         // instead of growing the Pod's log directory without bound.
         for round in 0..10 {
             rt.emit(&key(), &vec![b'x'; 1_000]);
-            pass(&mut pods, &mut rt, &mut st, &mut r, 200 + round * 100);
+            pass(&mut pods, &mut rt, &mut st, &r, 200 + round * 100);
             let total = dir_bytes(&root.join("a"));
             assert!(total <= caps.total_bytes, "total {total} in round {round}");
         }
@@ -2426,14 +2426,14 @@ mod tests {
         let root = log_root("delete");
         let mut st = state_with_logs(root.clone(), LOG_CAPS);
         let mut rt = FakeRuntime::default();
-        let mut r = script();
+        let r = script();
         for cycle in 0..3 {
             let mut p = pod("a", Some(NODE));
             p.spec.containers[0].readiness = None;
             let mut pods = vec![p];
-            pass(&mut pods, &mut rt, &mut st, &mut r, cycle * 1_000);
+            pass(&mut pods, &mut rt, &mut st, &r, cycle * 1_000);
             rt.emit(&key(), format!("cycle {cycle}\n").as_bytes());
-            pass(&mut pods, &mut rt, &mut st, &mut r, cycle * 1_000 + 100);
+            pass(&mut pods, &mut rt, &mut st, &r, cycle * 1_000 + 100);
             assert!(root.join("a").is_dir(), "cycle {cycle}: logs captured");
             assert_eq!(
                 st.logs.read(&key(), 0).unwrap(),
@@ -2443,7 +2443,7 @@ mod tests {
             // The Pod is deleted: its container stops and, in the same pass,
             // its log directory is removed. No orphan dirs accumulate.
             let mut none: Vec<Pod> = Vec::new();
-            pass(&mut none, &mut rt, &mut st, &mut r, cycle * 1_000 + 200);
+            pass(&mut none, &mut rt, &mut st, &r, cycle * 1_000 + 200);
             assert!(rt.list().is_empty());
             assert!(!root.join("a").exists(), "cycle {cycle}: logs reclaimed");
             // Only the log store remains under the root, and the deleted
@@ -2483,23 +2483,23 @@ mod tests {
             },
         );
         let mut rt = FakeRuntime::default();
-        let mut r = script();
+        let r = script();
         let mut p = pod("a", Some(NODE));
         p.spec.containers[0].readiness = None;
         let mut pods = vec![p];
-        pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
         rt.emit(&key(), &[b'x'; 200]);
-        pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+        pass(&mut pods, &mut rt, &mut st, &r, 100);
         // Delete the Pod: backlog keeps the source directory alive
         // across ticks, then reclaim proceeds once drained.
         let mut none: Vec<Pod> = Vec::new();
-        pass(&mut none, &mut rt, &mut st, &mut r, 200);
+        pass(&mut none, &mut rt, &mut st, &r, 200);
         assert!(
             root.join("a").is_dir(),
             "backlog source must survive reclaim"
         );
         for t in 0..20 {
-            pass(&mut none, &mut rt, &mut st, &mut r, 300 + t * 100);
+            pass(&mut none, &mut rt, &mut st, &r, 300 + t * 100);
             if !root.join("a").exists() {
                 break;
             }
@@ -2517,15 +2517,15 @@ mod tests {
     fn agent_restart_resumes_segments_and_reclaims_orphans() {
         let root = log_root("restart");
         let mut rt = FakeRuntime::default();
-        let mut r = script();
+        let r = script();
         let mut p = pod("a", Some(NODE));
         p.spec.containers[0].readiness = None;
         {
             let mut st = state_with_logs(root.clone(), LOG_CAPS);
             let mut pods = vec![p.clone()];
-            pass(&mut pods, &mut rt, &mut st, &mut r, 0);
+            pass(&mut pods, &mut rt, &mut st, &r, 0);
             rt.emit(&key(), b"before restart\n");
-            pass(&mut pods, &mut rt, &mut st, &mut r, 100);
+            pass(&mut pods, &mut rt, &mut st, &r, 100);
             assert_eq!(st.logs.read(&key(), 0).unwrap().len(), 1);
         }
         // Agent restart: fresh sync state and runtime over the same log
@@ -2535,9 +2535,9 @@ mod tests {
         let mut rt = FakeRuntime::default();
         let mut st = state_with_logs(root.clone(), LOG_CAPS);
         let mut pods = vec![p];
-        pass(&mut pods, &mut rt, &mut st, &mut r, 200);
+        pass(&mut pods, &mut rt, &mut st, &r, 200);
         rt.emit(&key(), b"after restart\n");
-        pass(&mut pods, &mut rt, &mut st, &mut r, 300);
+        pass(&mut pods, &mut rt, &mut st, &r, 300);
         assert_eq!(
             st.logs.read(&key(), 0).unwrap(),
             vec![
@@ -2551,7 +2551,7 @@ mod tests {
         let mut st = state_with_logs(root.clone(), LOG_CAPS);
         let mut rt = FakeRuntime::default();
         let mut none: Vec<Pod> = Vec::new();
-        pass(&mut none, &mut rt, &mut st, &mut r, 400);
+        pass(&mut none, &mut rt, &mut st, &r, 400);
         assert!(!root.join("a").exists(), "orphan log dir must be reclaimed");
     }
 
@@ -2986,16 +2986,16 @@ mod tests {
         ))
         .unwrap();
         let mut st = state();
-        let mut r = script();
+        let r = script();
         // Slice not ready: the hostNetwork Pod starts, the other waits --
         // it is not started on the host network as a fallback.
-        decide(NODE, &mut pods, &mut rt, &mut st, &mut r, false, 0);
+        decide(NODE, &mut pods, &mut rt, &mut st, &r.arc(), false, 0);
         let listed = rt.list();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].key.pod, "h");
         assert!(listed[0].host_network && listed[0].pod_ip.is_none());
         // Once ready, the waiting Pod starts in its own netns with an IP.
-        decide(NODE, &mut pods, &mut rt, &mut st, &mut r, true, 100);
+        decide(NODE, &mut pods, &mut rt, &mut st, &r.arc(), true, 100);
         let listed = rt.list();
         assert_eq!(listed.len(), 2, "{listed:?}");
         let a = listed.iter().find(|c| c.key.pod == "a").unwrap();
@@ -3185,10 +3185,7 @@ mod tests {
         .unwrap();
         fake.start(&key(), &p.spec.containers[0], false).unwrap();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(0);
         let mut proxy = ServiceProxy::new();
@@ -3202,7 +3199,7 @@ mod tests {
             &clients,
             &mut fake,
             &mut st,
-            &mut r,
+            &r.arc(),
             &lease,
             true,
             &mut proxy,
@@ -3297,7 +3294,7 @@ mod tests {
                     ingress: &mut IngressController,
                     fake: &mut FakeRuntime,
                     st: &mut SyncState,
-                    r: &mut Script,
+                    r: &Script,
                     conditions: &mut ConditionPublisher<ProcHostSampler>,
                     now_ms: u64| {
             rt.block_on(sync_once(
@@ -3305,7 +3302,7 @@ mod tests {
                 &clients,
                 fake,
                 st,
-                r,
+                &r.arc(),
                 &lease,
                 true,
                 proxy,
@@ -3326,7 +3323,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
             200,
         );
@@ -3353,7 +3350,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
             400,
         );
@@ -3372,7 +3369,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
             600,
         );
@@ -3620,10 +3617,7 @@ mod tests {
         ))
         .unwrap();
         let mut st = state();
-        let mut r = Script {
-            results: VecDeque::new(),
-            default: true,
-        };
+        let r = Script::new(VecDeque::new(), true);
         let mut lease = LeaseRenewer::new(3_000);
         lease.renewed(crate::proxy::now_ms());
         let activity = Arc::new(ActivityTracker::new());
@@ -3636,14 +3630,14 @@ mod tests {
                     ingress: &mut IngressController,
                     fake: &mut FakeRuntime,
                     st: &mut SyncState,
-                    r: &mut Script,
+                    r: &Script,
                     conditions: &mut ConditionPublisher<ProcHostSampler>| {
             rt.block_on(sync_once(
                 &cfg,
                 &clients,
                 fake,
                 st,
-                r,
+                &r.arc(),
                 &lease,
                 true,
                 proxy,
@@ -3661,7 +3655,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
         );
 
@@ -3699,7 +3693,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
         );
         let stored_node = rt
@@ -3734,7 +3728,7 @@ mod tests {
             &mut ingress,
             &mut fake,
             &mut st,
-            &mut r,
+            &r,
             &mut conditions,
         );
         let mut got = Vec::new();
