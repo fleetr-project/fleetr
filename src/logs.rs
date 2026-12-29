@@ -97,11 +97,24 @@ fn frame(body: &[u8]) -> Vec<u8> {
 /// The server side: dials the agent at the address its Node registered.
 pub struct AgentLogFetcher {
     tls: Arc<ClientConfig>,
+    timeout: Duration,
 }
 
 impl AgentLogFetcher {
     pub fn new(tls: Arc<ClientConfig>) -> AgentLogFetcher {
-        AgentLogFetcher { tls }
+        AgentLogFetcher {
+            tls,
+            timeout: FETCH_TIMEOUT,
+        }
+    }
+
+    /// A fetcher with a caller-chosen bound instead of [`FETCH_TIMEOUT`].
+    /// Tests that move frame-cap-sized payloads use a generous bound so
+    /// CPU contention from parallel test binaries cannot trip the
+    /// production timeout (fleetr#226); production keeps the default.
+    #[cfg(test)]
+    fn with_timeout(tls: Arc<ClientConfig>, timeout: Duration) -> AgentLogFetcher {
+        AgentLogFetcher { tls, timeout }
     }
 
     async fn fetch_inner(
@@ -189,9 +202,9 @@ impl LogFetcher for AgentLogFetcher {
         query: &'a LogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
-            tokio::time::timeout(FETCH_TIMEOUT, self.fetch_inner(node, address, pod, query))
+            tokio::time::timeout(self.timeout, self.fetch_inner(node, address, pod, query))
                 .await
-                .map_err(|_| format!("agent did not answer within {FETCH_TIMEOUT:?}"))?
+                .map_err(|_| format!("agent did not answer within {:?}", self.timeout))?
         })
     }
 }
@@ -568,14 +581,19 @@ mod tests {
         }
     }
 
-    /// End to end: two containers each near the 10 MiB retention cap, output
-    /// dominated by control characters, fetch through the real listener and
-    /// fetcher instead of failing with a frame-too-large error.
+    /// End to end: two containers whose combined control-character output
+    /// (2 x 6 MiB raw, ~72 MiB JSON-escaped) exceeds the 64 MiB peer frame
+    /// cap, so without the escaped cap the fetch would fail with a
+    /// frame-too-large error; through the real listener and fetcher it
+    /// returns the truncated tail instead. The payload is only as large
+    /// as that proof needs, and the fetcher gets a generous test timeout:
+    /// at 2 x 9 MiB under the production 10 s bound this timed out under
+    /// parallel compile load (fleetr#226).
     #[tokio::test]
     async fn fetcher_returns_control_character_heavy_multi_container_logs() {
         use std::time::SystemTime;
         let root = tmp("ctrl");
-        let chunk = vec![1u8; 9 << 20];
+        let chunk = vec![1u8; 6 << 20];
         capture(&root, "web-0", "main", &chunk);
         capture(&root, "web-0", "sidecar", &chunk);
 
@@ -594,9 +612,10 @@ mod tests {
             Arc::new(Mutex::new(MetricsCollector::new())),
         ));
         let leaf = ca.issue("node-1", now, validity).unwrap();
-        let fetcher = AgentLogFetcher::new(Arc::new(
-            fleetr_pki::client_config(ca.cert(), &leaf).unwrap(),
-        ));
+        let fetcher = AgentLogFetcher::with_timeout(
+            Arc::new(fleetr_pki::client_config(ca.cert(), &leaf).unwrap()),
+            Duration::from_secs(120),
+        );
         let got = fetcher
             .fetch("agent-a", &addr.to_string(), "web-0", &LogQuery::default())
             .await
@@ -730,5 +749,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not a socket address"), "{err}");
+    }
+
+    /// The injected timeout is the bound that fires: against a listener
+    /// that accepts and then never speaks, a 50 ms fetcher fails with the
+    /// timeout error instead of hanging for the production bound. This
+    /// fails if `with_timeout` is ignored and `FETCH_TIMEOUT` always used.
+    #[tokio::test]
+    async fn fetcher_honours_the_injected_timeout() {
+        use std::time::SystemTime;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept and hold the connection open without a TLS hello.
+        tokio::spawn(async move {
+            let _held = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let leaf = ca.issue("node-1", now, validity).unwrap();
+        let fetcher = AgentLogFetcher::with_timeout(
+            Arc::new(fleetr_pki::client_config(ca.cert(), &leaf).unwrap()),
+            Duration::from_millis(50),
+        );
+        let err = fetcher
+            .fetch("agent-a", &addr.to_string(), "web-0", &LogQuery::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not answer within 50ms"), "{err}");
+        // Production construction keeps the production bound.
+        assert_eq!(
+            AgentLogFetcher::new(fetcher.tls.clone()).timeout,
+            FETCH_TIMEOUT
+        );
     }
 }
