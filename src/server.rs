@@ -9,7 +9,9 @@
 //! startup (docs/rbac.md): the leader seeds the default policy into a fresh store, and
 //! `admin` is the break-glass identity that can always repair policy.
 
-use crate::controller::{self, Evacuation, LeaseTracker, PodCidrConfig, ServiceCidrConfig};
+use crate::controller::{
+    self, Evacuation, LeaseTracker, NoIndicators, PodCidrConfig, RolloutAnalysis, ServiceCidrConfig,
+};
 use crate::peer::{self, node_identity};
 use fleetr_api::api::Audit;
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
@@ -876,6 +878,11 @@ async fn control_loop(
     // here, resets with the lease clock on leadership loss, and a
     // new leader re-derives it from fresh condition reports.
     let mut evacuation = evacuate.then(Evacuation::default);
+    // Rollout-analysis state (fleetr#233) likewise lives here and
+    // resets on leadership loss; the indicator source is
+    // NoIndicators until indicator series are ingested (see its
+    // shortcut note in controller.rs).
+    let mut rollout = RolloutAnalysis::default();
     let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_leader = false;
@@ -894,6 +901,7 @@ async fn control_loop(
         }
         if !is_leader {
             tracker.reset();
+            rollout.reset();
             if let Some(evacuation) = &mut evacuation {
                 evacuation.reset();
             }
@@ -908,6 +916,8 @@ async fn control_loop(
             &pod_network,
             &service_network,
             evacuation.as_mut(),
+            &mut rollout,
+            &NoIndicators,
         )
         .await
         {
