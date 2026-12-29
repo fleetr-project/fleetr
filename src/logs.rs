@@ -21,7 +21,12 @@
 //! a `{"metrics": {...}}` request frame answers this Node's
 //! [`MetricsReport`] from the agent's collector, under the same
 //! member-certificate rule, so `ctl top` has the same one
-//! authorization door (`GET /v1/metrics`) as `ctl logs`.
+//! authorization door (`GET /v1/metrics`) as `ctl logs`. It also
+//! serves the leader's indicator snapshot fetch (fleetr#236): a
+//! `{"indicators": {}}` request frame answers the agent's cumulative
+//! per-Deployment counters ([`crate::indicators`]) under the same
+//! member-certificate rule; only the leader dials it, for rollout
+//! analysis.
 //!
 //! shortcut: whole-log fetch only, capped at [`MAX_LOG_BYTES`] keeping the
 //! tail; `ctl logs -f` polls this snapshot from fleetr-ctl. Add tail/limit
@@ -29,6 +34,7 @@
 //! cost (re-fetching the capped snapshot) starts to matter.
 
 use crate::agent::LOG_CAPS;
+use crate::indicators::{DeploymentIndicators, IndicatorTracker};
 use crate::log_store::LogStore;
 use crate::metrics::MetricsCollector;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
@@ -73,6 +79,9 @@ enum Request {
     Metrics {
         metrics: MetricsQuery,
     },
+    Indicators {
+        indicators: IndicatorQuery,
+    },
     Logs {
         pod: String,
         #[serde(default)]
@@ -80,12 +89,26 @@ enum Request {
     },
 }
 
+/// The indicator snapshot request: no parameters, the whole
+/// cumulative snapshot answers (fleetr#236).
+#[derive(Debug, Serialize, Deserialize)]
+struct IndicatorQuery {}
+
 /// One response frame from the agent's log listener.
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
-    Logs { logs: String },
-    Metrics { report: MetricsReport },
-    Error { error: String },
+    Logs {
+        logs: String,
+    },
+    Metrics {
+        report: MetricsReport,
+    },
+    Indicators {
+        indicators: Vec<DeploymentIndicators>,
+    },
+    Error {
+        error: String,
+    },
 }
 
 fn frame(body: &[u8]) -> Vec<u8> {
@@ -132,6 +155,9 @@ impl AgentLogFetcher {
             Response::Logs { logs } => Ok(logs),
             Response::Error { error } => Err(error),
             Response::Metrics { .. } => Err("agent answered a log request with metrics".into()),
+            Response::Indicators { .. } => {
+                Err("agent answered a log request with indicators".into())
+            }
         }
     }
 }
@@ -190,6 +216,31 @@ pub(crate) async fn fetch_metrics(
         Response::Metrics { report } => Ok(report),
         Response::Error { error } => Err(error),
         Response::Logs { .. } => Err("agent answered a metrics request with logs".into()),
+        Response::Indicators { .. } => {
+            Err("agent answered a metrics request with indicators".into())
+        }
+    }
+}
+
+/// Fetch one Node's cumulative indicator snapshot from its agent
+/// (fleetr#236), bounded by [`FETCH_TIMEOUT`] like a log fetch.
+pub(crate) async fn fetch_indicators(
+    tls: &Arc<ClientConfig>,
+    node: &str,
+    address: &str,
+) -> Result<Vec<DeploymentIndicators>, String> {
+    let request = Request::Indicators {
+        indicators: IndicatorQuery {},
+    };
+    let response = tokio::time::timeout(FETCH_TIMEOUT, dial_agent(tls, node, address, &request))
+        .await
+        .map_err(|_| format!("agent did not answer within {FETCH_TIMEOUT:?}"))??;
+    match response {
+        Response::Indicators { indicators } => Ok(indicators),
+        Response::Error { error } => Err(error),
+        Response::Logs { .. } | Response::Metrics { .. } => {
+            Err("agent answered an indicators request with something else".into())
+        }
     }
 }
 
@@ -219,6 +270,7 @@ pub async fn serve(
     log_dir: PathBuf,
     node: String,
     metrics: Arc<Mutex<MetricsCollector>>,
+    indicators: Arc<IndicatorTracker>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
     loop {
@@ -226,11 +278,12 @@ pub async fn serve(
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let (acceptor, log_dir, node, metrics) = (
+        let (acceptor, log_dir, node, metrics, indicators) = (
             acceptor.clone(),
             log_dir.clone(),
             node.clone(),
             metrics.clone(),
+            indicators.clone(),
         );
         tokio::spawn(async move {
             let Ok(Ok(mut stream)) =
@@ -290,6 +343,9 @@ pub async fn serve(
                             other => format!("{other:?}"),
                         },
                     },
+                },
+                Ok(Request::Indicators { .. }) => Response::Indicators {
+                    indicators: indicators.snapshot(),
                 },
                 Err(error) => Response::Error { error },
             };
@@ -610,6 +666,7 @@ mod tests {
             root,
             "agent-a".into(),
             Arc::new(Mutex::new(MetricsCollector::new())),
+            Arc::new(IndicatorTracker::new()),
         ));
         let leaf = ca.issue("node-1", now, validity).unwrap();
         let fetcher = AgentLogFetcher::with_timeout(
@@ -663,6 +720,10 @@ mod tests {
             },
             &[sample],
         );
+        // Seed the indicator tracker so the snapshot fetch has data.
+        let tracker = Arc::new(IndicatorTracker::new());
+        tracker.record("web", false, 12);
+        tracker.record("web", true, 900);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(
@@ -671,6 +732,7 @@ mod tests {
             root,
             "agent-a".into(),
             Arc::new(Mutex::new(collector)),
+            tracker,
         ));
 
         let client = |identity: &str| {
@@ -723,6 +785,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("window"), "{err}");
+        // Indicator snapshot over the same listener (fleetr#236):
+        // the seeded cumulative counters come back.
+        let indicators = fetch_indicators(&client("node-1"), "agent-a", &addr.to_string())
+            .await
+            .unwrap();
+        assert_eq!(indicators.len(), 1);
+        assert_eq!(indicators[0].deployment, "web");
+        assert_eq!(
+            (indicators[0].requests_total, indicators[0].errors_total),
+            (2, 1)
+        );
         // Admin may not fetch directly from the agent.
         let admin = AgentLogFetcher::new(client("admin"));
         let err = admin

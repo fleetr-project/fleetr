@@ -67,7 +67,15 @@
 //! (activity in either direction resets
 //! it), so a backend or client that stalls mid-transfer cannot hold
 //! the other side indefinitely.
+//!
+//! Indicators (fleetr#236): a request that matches a rule is also
+//! recorded into the shared [`crate::indicators::IndicatorTracker`]
+//! under its backend Deployment -- outcome (answered status >= 500,
+//! including the `502`/`503` answered here) and first-response-byte
+//! latency -- which the leader fetches for rollout analysis.
+//! Unmatched requests record nothing, like activity.
 
+use crate::indicators::IndicatorTracker;
 use crate::proxy::{now_ms, wake_hold_services, ActivityTracker, WAKE_HOLD_CAP};
 use fleetr_api::types::{Deployment, Ingress, IngressRule, Protocol, Service};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -480,6 +488,9 @@ struct Snapshot {
     /// Shared with the Service proxy; survives snapshot swaps and
     /// clears (the proxy owns forgetting activity on a fence).
     activity: Arc<ActivityTracker>,
+    /// Shared with the log listener; survives snapshot swaps and
+    /// clears like `activity` (counters are cumulative).
+    indicators: Arc<IndicatorTracker>,
 }
 
 /// The agent's Ingress listener. Owned by the agent loop; reconciled
@@ -517,11 +528,25 @@ impl IngressController {
         tls: Option<TlsListener>,
         activity: Arc<ActivityTracker>,
     ) -> Self {
+        Self::with_shared(bind, tls, activity, Arc::new(IndicatorTracker::new()))
+    }
+
+    /// A controller recording routed-request activity and indicator
+    /// outcomes into the shared trackers (the agent shares both:
+    /// activity with the Service proxy, indicators with the log
+    /// listener the leader fetches snapshots from).
+    pub fn with_shared(
+        bind: Option<SocketAddr>,
+        tls: Option<TlsListener>,
+        activity: Arc<ActivityTracker>,
+        indicators: Arc<IndicatorTracker>,
+    ) -> Self {
         IngressController {
             bind,
             tls,
             state: Arc::new(RwLock::new(Snapshot {
                 activity,
+                indicators,
                 wake_hold_cap: WAKE_HOLD_CAP,
                 idle_timeout: IDLE_TIMEOUT,
                 ..Snapshot::default()
@@ -571,8 +596,10 @@ impl IngressController {
         self.tls_bound = None;
         let mut state = self.state.write().unwrap();
         let activity = state.activity.clone();
+        let indicators = state.indicators.clone();
         *state = Snapshot {
             activity,
+            indicators,
             wake_hold_cap: self.wake_hold_cap,
             idle_timeout: self.idle_timeout,
             ..Snapshot::default()
@@ -599,6 +626,7 @@ impl IngressController {
         {
             let mut state = self.state.write().unwrap();
             let activity = state.activity.clone();
+            let indicators = state.indicators.clone();
             *state = Snapshot {
                 ingresses: ingresses.to_vec(),
                 services: services.to_vec(),
@@ -606,6 +634,7 @@ impl IngressController {
                 wake_hold_cap: self.wake_hold_cap,
                 idle_timeout: self.idle_timeout,
                 activity,
+                indicators,
             };
         }
         if self.task.is_none() {
@@ -1029,6 +1058,53 @@ async fn respond_error(
     let _ = client.shutdown().await;
 }
 
+/// The Deployment a backend Service serves, for indicator
+/// recording (fleetr#236): the unique Deployment whose selector
+/// equals the Service's selector, else the Deployment named by
+/// the selector's `app` label (the metrics collector's convention)
+/// when it exists. `None` when neither identifies one Deployment:
+/// recording under a guessed name would attribute another
+/// Deployment's errors to this rule. Pure.
+fn deployment_for_service(
+    services: &[Service],
+    deployments: &[Deployment],
+    service: &str,
+) -> Option<String> {
+    let svc = services.iter().find(|s| s.metadata.name == service)?;
+    if !svc.spec.selector.is_empty() {
+        let mut matching = deployments
+            .iter()
+            .filter(|d| d.spec.selector == svc.spec.selector);
+        if let Some(only) = matching.next() {
+            if matching.next().is_none() {
+                return Some(only.metadata.name.clone());
+            }
+        }
+    }
+    let app = svc.spec.selector.get("app")?;
+    deployments
+        .iter()
+        .any(|d| &d.metadata.name == app)
+        .then(|| app.clone())
+}
+
+/// The status code of an HTTP response head's first line, when the
+/// first chunk holds one (`HTTP/1.1 503 ...`). `None` for a
+/// malformed or truncated status line. Pure.
+fn response_status(first: &[u8]) -> Option<u16> {
+    let line = first.split(|b| *b == b'\r' || *b == b'\n').next()?;
+    let mut parts = line.split(|b| *b == b' ');
+    let version = parts.next()?;
+    if !version.starts_with(b"HTTP/") {
+        return None;
+    }
+    let code = parts.next()?;
+    if code.len() != 3 || !code.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(code).ok()?.parse().ok()
+}
+
 /// Handle one connection (plain HTTP, or HTTPS after TLS termination;
 /// `sni` is the handshake's server name on the TLS listener): read the
 /// head, route it, and proxy to the backend cluster IP. The request
@@ -1120,6 +1196,23 @@ where
     snapshot
         .activity
         .record_connection(&rule.backend_service, now_ms());
+    // Indicator recording (fleetr#236) starts at the matched rule;
+    // every exit below records exactly one outcome.
+    let indicator_deployment = deployment_for_service(
+        &snapshot.services,
+        &snapshot.deployments,
+        &rule.backend_service,
+    );
+    let indicator_start = std::time::Instant::now();
+    let record_indicator = |error: bool| {
+        if let Some(deployment) = &indicator_deployment {
+            snapshot.indicators.record(
+                deployment,
+                error,
+                indicator_start.elapsed().as_millis() as u64,
+            );
+        }
+    };
     let (addr, wake_hold) = match backend(&snapshot.services, &snapshot.deployments, rule) {
         Ok(backend) => backend,
         Err(why) => {
@@ -1131,6 +1224,7 @@ where
                 rule.backend_service,
                 rule.backend_port
             );
+            record_indicator(true);
             respond_error(&mut client, 503, "Service Unavailable", &why).await;
             return;
         }
@@ -1153,6 +1247,7 @@ where
     let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
+            record_indicator(true);
             respond_error(
                 &mut client,
                 fail_status,
@@ -1163,6 +1258,7 @@ where
             return;
         }
         Err(_) => {
+            record_indicator(true);
             respond_error(
                 &mut client,
                 fail_status,
@@ -1195,6 +1291,7 @@ where
     if upstream.write_all(head.as_bytes()).await.is_err()
         || upstream.write_all(&buf[head_end..]).await.is_err()
     {
+        record_indicator(true);
         respond_error(
             &mut client,
             fail_status,
@@ -1243,6 +1340,9 @@ where
     let mut first = [0u8; 8192];
     match tokio::time::timeout(first_byte_timeout, upstream_read.read(&mut first)).await {
         Ok(Ok(n)) if n > 0 => {
+            // A malformed status line counts as an error: the
+            // backend answered, but not with a usable response.
+            record_indicator(response_status(&first[..n]).is_none_or(|status| status >= 500));
             *last_activity.lock().unwrap() = Some(tokio::time::Instant::now());
             // The first chunk is written under the same idle bound:
             // a client that never reads must not pin the connection
@@ -1269,6 +1369,7 @@ where
             } else {
                 format!("backend {} closed without answering", rule.backend_service)
             };
+            record_indicator(true);
             respond_error(&mut client_write, fail_status, fail_reason, &detail).await;
             let _ = client_write.shutdown().await;
             upload.abort();
@@ -1424,6 +1525,58 @@ mod tests {
             ip: "10.244.0.2".into(),
             node: node.map(String::from),
         }
+    }
+
+    /// Indicator attribution (fleetr#236): a Service identifies its
+    /// Deployment by equal selector, falling back to the `app`
+    /// label naming an existing Deployment; ambiguous or unknown
+    /// attribution records nothing. The status parser reads the
+    /// code and rejects malformed status lines.
+    #[test]
+    fn deployment_for_service_and_response_status() {
+        let deployment = |name: &str, app: &str| Deployment {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                selector: [("app".into(), app.into())].into_iter().collect(),
+                ..Default::default()
+            },
+            status: DeploymentStatus::default(),
+        };
+        let services = vec![service("web-svc", Some("10.96.0.1"), 80, vec![])];
+        // Equal selector wins even though the name differs.
+        let deployments = vec![deployment("web", "web-svc")];
+        assert_eq!(
+            deployment_for_service(&services, &deployments, "web-svc").as_deref(),
+            Some("web")
+        );
+        // Selector matches nothing, but `app` names a Deployment.
+        let deployments = vec![deployment("web-svc", "other")];
+        assert_eq!(
+            deployment_for_service(&services, &deployments, "web-svc").as_deref(),
+            Some("web-svc")
+        );
+        // Neither: no attribution, and a missing Service neither.
+        let deployments = vec![deployment("api", "api")];
+        assert_eq!(
+            deployment_for_service(&services, &deployments, "web-svc"),
+            None
+        );
+        assert_eq!(
+            deployment_for_service(&services, &deployments, "nope"),
+            None
+        );
+
+        assert_eq!(response_status(b"HTTP/1.1 200 OK\r\n\r\n"), Some(200));
+        assert_eq!(
+            response_status(b"HTTP/1.0 503 Service Unavailable\r\n"),
+            Some(503)
+        );
+        assert_eq!(response_status(b"garbage\r\n"), None);
+        assert_eq!(response_status(b"HTTP/1.1 20\r\n"), None);
+        assert_eq!(response_status(b""), None);
     }
 
     #[test]
@@ -1682,6 +1835,66 @@ mod tests {
             .expect("response must not hang")
             .unwrap();
         out
+    }
+
+    /// Indicator recording (fleetr#236) through real requests: a
+    /// served request counts as a request, the Ingress's own 503
+    /// counts as an error, and an unmatched 404 records nothing.
+    /// Fails if recording is dropped from any exit path.
+    #[tokio::test]
+    async fn routed_requests_record_indicator_outcomes() {
+        let web_addr = backend_server("web").await;
+        let mut services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            web_addr.port(),
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", web_addr.port())],
+        )];
+        let deployments = vec![Deployment {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                selector: [("app".into(), "web".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            status: DeploymentStatus::default(),
+        }];
+        let indicators = Arc::new(IndicatorTracker::new());
+        let mut controller = IngressController::with_shared(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Arc::new(ActivityTracker::new()),
+            indicators.clone(),
+        );
+        controller
+            .reconcile(&ingresses, &services, &deployments)
+            .await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let get = |host: &str| {
+            let raw = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            async move { request(addr, &raw).await }
+        };
+        assert!(get("shop.example.com").await.contains("200 OK"));
+        assert!(get("other.example.com").await.contains("404"));
+        services[0].status.endpoints.clear();
+        controller
+            .reconcile(&ingresses, &services, &deployments)
+            .await;
+        assert!(get("shop.example.com").await.contains("503"));
+        let snapshot = indicators.snapshot();
+        assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot[0].deployment, "web");
+        assert_eq!(
+            (snapshot[0].requests_total, snapshot[0].errors_total),
+            (2, 1),
+            "{snapshot:?}"
+        );
     }
 
     #[tokio::test]

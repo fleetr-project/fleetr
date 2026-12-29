@@ -23,6 +23,7 @@ pub mod creds;
 pub mod ctl;
 pub mod dev;
 pub mod dns;
+pub mod indicators;
 pub mod ingress;
 pub mod log_store;
 pub mod logs;

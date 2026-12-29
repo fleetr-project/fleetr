@@ -10,8 +10,9 @@
 //! `admin` is the break-glass identity that can always repair policy.
 
 use crate::controller::{
-    self, Evacuation, LeaseTracker, NoIndicators, PodCidrConfig, RolloutAnalysis, ServiceCidrConfig,
+    self, Evacuation, LeaseTracker, PodCidrConfig, RolloutAnalysis, ServiceCidrConfig,
 };
+use crate::indicators::{IngestedIndicators, REFRESH_INTERVAL_MS};
 use crate::peer::{self, node_identity};
 use fleetr_api::api::Audit;
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
@@ -857,6 +858,48 @@ pub async fn start_with(
     })
 }
 
+/// Fetch every Node agent's cumulative indicator snapshot
+/// (fleetr#236) and ingest it at `now_ms`. A Node with no registered
+/// log address or an unreachable agent is skipped and logged: its
+/// series goes stale in [`IngestedIndicators`] and verdicts
+/// insufficient-data rather than measuring a partial sum, so a
+/// failed fetch is never silently treated as zero traffic.
+async fn refresh_indicators(
+    client: &Client,
+    tls: &Arc<ClientConfig>,
+    indicators: &mut IngestedIndicators,
+    now_ms: u64,
+) {
+    use fleetr_api::http::At;
+    use fleetr_api::types::Node;
+    let nodes = match client.list::<Node>(At::Latest).await {
+        Ok((nodes, _)) => nodes,
+        Err(e) => {
+            eprintln!("fleetr server: indicator refresh could not list Nodes: {e:?}");
+            return;
+        }
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for node in nodes {
+        if let Some(address) = node.status.log_address {
+            let (tls, name) = (tls.clone(), node.metadata.name);
+            set.spawn(async move {
+                let result = crate::logs::fetch_indicators(&tls, &name, &address).await;
+                (name, result)
+            });
+        }
+    }
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((node, Ok(snapshot))) => indicators.ingest(&node, &snapshot, now_ms),
+            Ok((node, Err(e))) => {
+                eprintln!("fleetr server: indicator fetch from Node {node} failed: {e}")
+            }
+            Err(e) => eprintln!("fleetr server: indicator fetch task failed: {e}"),
+        }
+    }
+}
+
 /// Run a controller pass every `lease_ttl / 6` while this node is the leader, through the
 /// node's own API (so the writes are audited as `node-<id>` and replicated like any other).
 #[allow(clippy::too_many_arguments)] // one flag per NodeConfig field it threads through
@@ -870,7 +913,7 @@ async fn control_loop(
     service_network: ServiceCidrConfig,
     evacuate: bool,
 ) {
-    let Ok(client) = Client::new(api_addr, &identity, tls) else {
+    let Ok(client) = Client::new(api_addr, &identity, tls.clone()) else {
         return;
     };
     let mut tracker = LeaseTracker::default();
@@ -879,10 +922,13 @@ async fn control_loop(
     // new leader re-derives it from fresh condition reports.
     let mut evacuation = evacuate.then(Evacuation::default);
     // Rollout-analysis state (fleetr#233) likewise lives here and
-    // resets on leadership loss; the indicator source is
-    // NoIndicators until indicator series are ingested (see its
-    // shortcut note in controller.rs).
+    // resets on leadership loss. Its indicator source
+    // (fleetr#236) is fed by fetching every agent's cumulative
+    // Ingress counters at most every REFRESH_INTERVAL_MS; see
+    // crate::indicators for where the series live and why.
     let mut rollout = RolloutAnalysis::default();
+    let mut indicators = IngestedIndicators::new();
+    let mut indicators_refreshed_ms: Option<u64> = None;
     let mut every = tokio::time::interval((lease_ttl / 6).max(Duration::from_millis(10)));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut was_leader = false;
@@ -902,22 +948,31 @@ async fn control_loop(
         if !is_leader {
             tracker.reset();
             rollout.reset();
+            indicators.reset();
+            indicators_refreshed_ms = None;
             if let Some(evacuation) = &mut evacuation {
                 evacuation.reset();
             }
             continue;
         }
+        let now = now_ms();
+        if indicators_refreshed_ms
+            .is_none_or(|last| now.saturating_sub(last) >= REFRESH_INTERVAL_MS)
+        {
+            indicators_refreshed_ms = Some(now);
+            refresh_indicators(&client, &tls, &mut indicators, now).await;
+        }
         let ttl = lease_ttl.as_millis() as u64;
         if let Err(e) = controller::run_pass(
             &client,
             &mut tracker,
-            now_ms(),
+            now,
             ttl,
             &pod_network,
             &service_network,
             evacuation.as_mut(),
             &mut rollout,
-            &NoIndicators,
+            &indicators,
         )
         .await
         {

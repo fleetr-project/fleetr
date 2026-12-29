@@ -121,6 +121,7 @@
 //! on a later tick, so a slow probe cannot delay lease renewal.
 
 use crate::dns::ClusterDns;
+use crate::indicators::IndicatorTracker;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
 use crate::log_store::{LogStore, STORE_DIR};
 use crate::metrics::{ContainerSample, MetricsCollector};
@@ -1410,6 +1411,9 @@ pub async fn run_until<R: ContainerRuntime>(
         LogStore::new(cfg.log_dir.clone()),
     );
     state.capacity = cfg.capacity;
+    // One indicator tracker for Ingress recording + the log
+    // listener's snapshot fetch (fleetr#236).
+    let indicators = std::sync::Arc::new(IndicatorTracker::new());
     // The Pod log listener: bind first so the registered address is the bound
     // one (port 0 is ephemeral). A bind failure is not fatal to the agent --
     // Pods still run -- but `ctl logs` then reports no registered address.
@@ -1422,6 +1426,7 @@ pub async fn run_until<R: ContainerRuntime>(
                 cfg.log_dir.clone(),
                 cfg.node.clone(),
                 state.metrics.clone(),
+                indicators.clone(),
             ));
             let registered = bound.and_then(|a| match registered_log_address(a) {
                 Ok(addr) => Some(addr),
@@ -1481,11 +1486,12 @@ pub async fn run_until<R: ContainerRuntime>(
             }
         }
     };
-    let mut ingress = IngressController::with_activity(
+    let mut ingress = IngressController::with_shared(
         (cfg.ingress_port != 0)
             .then(|| std::net::SocketAddr::from(([0, 0, 0, 0], cfg.ingress_port))),
         ingress_tls,
         activity.clone(),
+        indicators.clone(),
     );
     let mut every = tokio::time::interval(cfg.tick);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
