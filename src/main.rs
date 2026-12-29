@@ -607,16 +607,30 @@ async fn main() {
             }
         }
         Command::Ctl(mut a) => {
-            // Offline commands (`validate`, `render`) need no cluster: run them before
-            // any credential lookup, config resolution or connection, ignoring any
-            // --creds/--server that was passed. The KCL evaluator is stack-hungry, so
-            // use the same large-stack worker thread as the online path below.
+            // Offline commands (`validate`, `render`, `config`) need no cluster: run
+            // them before any credential lookup, config resolution or connection,
+            // ignoring any --creds/--server that was passed. The KCL evaluator is
+            // stack-hungry, so use the same large-stack worker thread as the online
+            // path below.
             if fleetr_ctl::is_offline(&a.cli) {
+                // `config view` / `use-context` need the resolved config path even
+                // when --config was not passed (--config, else FLEETR_CONFIG, else
+                // the XDG/HOME default); validate/render ignore it.
+                if a.cli.config.is_none() {
+                    let env = collect_env(std::env::vars_os());
+                    if let Some((path, _)) = fleetr_ctl::config::config_path(None, &env) {
+                        a.cli.config = Some(path.to_string_lossy().into_owned());
+                    }
+                }
                 let cli = a.cli;
                 let worker = std::thread::Builder::new()
                     .name("ctl".into())
                     .stack_size(256 << 20)
-                    .spawn(move || fleetr_ctl::run_offline(&cli, &mut read_manifest))
+                    .spawn(move || {
+                        fleetr_ctl::run_offline(&cli, &mut read_manifest, &mut |path, text| {
+                            std::fs::write(path, text)
+                        })
+                    })
                     .unwrap_or_else(|e| fail(e));
                 let out = worker
                     .join()
@@ -636,14 +650,14 @@ async fn main() {
             if settings.server.is_empty() {
                 fail(
                     "no server configured: pass --server ADDR=IDENTITY, set FLEETR_SERVER, \
-                     or add a context to the config file (only validate and render run offline)",
+                     or add a context to the config file (only validate, render and config run offline)",
                 );
             }
             let creds_dir = settings.creds.clone().unwrap_or_else(|| {
                 fail(
                     "no credentials directory configured: pass --creds DIR, set \
                      FLEETR_CREDS, or add creds to the config context \
-                     (only validate and render run offline)",
+                     (only validate, render and config run offline)",
                 )
             });
             settings.apply_to(&mut a.cli);
