@@ -2,9 +2,10 @@
 //!
 //! A container is identified to the runtime as `<pod>.<container>`. The image of a
 //! container is `rootfs:<dir>` (an unpacked root filesystem used read-only as
-//! the lower layer), `oci-layout:<dir>` (a local OCI image layout, unpacked
-//! per container under `<state_dir>/.images/` via
-//! `fleetr_runtime::oci::unpack_layout`, fleetr#115), or a registry
+//! the lower layer), `oci-layout:<dir>` (a local OCI image layout,
+//! unpacked once per manifest digest under `<state_dir>/.images/<hex>/`
+//! via `fleetr_runtime::oci::unpack_layout`, fleetr#115, and shared
+//! read-only by every container of the same layout content), or a registry
 //! reference (`ghcr.io/owner/app:1.2`, `nginx` for Docker Hub) pulled
 //! through the content-addressed cache in `<state_dir>/.image-cache/`
 //! (fleetr-runtime#23). For `rootfs:` the
@@ -66,8 +67,12 @@
 //! to host networking. `hostNetwork` starts are `Network::Host` and need
 //! no slice.
 //!
-//! shortcut: `oci-layout:` starts still re-unpack per container and the
-//! tree is removed on stop; only registry images go through the cache.
+//! Cached `oci-layout:` trees survive stop (another container may share
+//! the tree, and a restart of the same image must not re-unpack); a
+//! bounded prune keeps at most `MAX_CACHED_LAYOUT_IMAGES` of them,
+//! evicting least recently used first and never one a listed container
+//! uses. A tree whose inventory no longer matches its metadata
+//! (truncated or partially removed) is re-unpacked, never served.
 
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::sync::RuntimeError;
@@ -90,10 +95,19 @@ use std::time::Duration;
 const ROOTFS_PREFIX: &str = "rootfs:";
 const OCI_LAYOUT_PREFIX: &str = "oci-layout:";
 
-/// Unpacked `oci-layout:` images live under `<state_dir>/.images/<id>/`.
-/// The leading dot keeps the runtime's adoption scan (which skips ids
-/// starting with `.`) from mistaking the directory for a container.
+/// Unpacked `oci-layout:` images live under
+/// `<state_dir>/.images/<manifest-hex>/`, keyed by content. The leading
+/// dot keeps the runtime's adoption scan (which skips ids starting with
+/// `.`) from mistaking the directory for a container.
 const IMAGES_DIR: &str = ".images";
+
+/// Bound on cached `oci-layout:` trees kept under `.images/`; the prune
+/// never evicts a tree a listed container uses, so the bound can be
+/// exceeded only while that many layout containers are listed.
+const MAX_CACHED_LAYOUT_IMAGES: usize = 8;
+
+/// Metadata file inside a cached layout entry, beside its `rootfs/`.
+const LAYOUT_METADATA_FILE: &str = "metadata.json";
 
 /// The registry image cache lives under `<state_dir>/.image-cache/`
 /// (dot-prefixed like `.images`, so the adoption scan skips it).
@@ -211,6 +225,12 @@ pub struct OciRuntime<R = Runtime> {
     /// move after a container starts, and its rootfs is the digest it
     /// started with. Persisted with the spec table for adoption.
     digests: BTreeMap<ContainerKey, String>,
+    /// Manifest digest of the `oci-layout:` image each container started
+    /// with (absent for the other image forms). The layout prune
+    /// protects these trees; persisted with the spec table so an adopted
+    /// container's tree survives a restart prune even if the layout on
+    /// disk has since changed or vanished.
+    layout_digests: BTreeMap<ContainerKey, String>,
     /// How much of each container's log file `take_output` already returned.
     read: BTreeMap<ContainerKey, u64>,
     /// Where `specs` is persisted for restart adoption; `None` in tests
@@ -313,7 +333,8 @@ fn other(e: impl std::fmt::Display) -> RuntimeError {
 enum Image {
     /// `rootfs:<dir>`: an unpacked root filesystem, used as-is.
     Rootfs(PathBuf),
-    /// `oci-layout:<dir>`: a local OCI image layout, unpacked per start.
+    /// `oci-layout:<dir>`: a local OCI image layout, unpacked once per
+    /// manifest digest into the shared cache.
     OciLayout(PathBuf),
     /// A registry reference (`ghcr.io/owner/app:1.2`, `nginx`), pulled
     /// through the image cache.
@@ -339,14 +360,350 @@ fn parse_image(image: &str) -> Result<Image, String> {
         })
 }
 
+/// Metadata stored beside a cached `oci-layout:` tree, written after a
+/// complete unpack and before the tree is renamed into place, so its
+/// presence plus a matching tree inventory is what makes a cache entry
+/// servable. The image config is stored because a cache hit must apply
+/// Entrypoint/Cmd/Env/WorkingDir without re-reading the layout blobs.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedLayoutMetadata {
+    manifest_digest: String,
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    working_dir: String,
+    skipped_special_files: usize,
+    /// Entry count and total bytes of the unpacked tree at unpack time;
+    /// a later walk that disagrees means the tree was truncated or
+    /// partially removed and must be re-unpacked, never served.
+    entries: u64,
+    bytes: u64,
+    /// Last start that used this tree (unix nanos), for prune order.
+    last_used_unix_nanos: u64,
+}
+
+impl CachedLayoutMetadata {
+    fn config(&self) -> ImageConfig {
+        ImageConfig {
+            entrypoint: self.entrypoint.clone(),
+            cmd: self.cmd.clone(),
+            env: self.env.clone(),
+            working_dir: self.working_dir.clone(),
+        }
+    }
+}
+
+/// Whether `name` is a cache entry directory name: the hex half of a
+/// `sha256:<hex>` manifest digest.
+fn is_manifest_hex(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn now_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// The manifest digest a layout resolves to for this host: the same
+/// selection `fleetr_runtime::oci::unpack_layout` makes (exact
+/// linux/host-arch descriptor wins, platform-less otherwise, nested
+/// indexes followed and digest-verified), so the cache key is the
+/// identity of the tree an unpack would produce. The manifest blob
+/// itself is not read here: on a cache miss `unpack_layout` verifies
+/// it, and on a hit the tree was unpacked from a verified blob with
+/// this digest, so a layout corrupted after the fact cannot poison it.
+fn layout_manifest_digest(layout: &Path) -> Result<String, String> {
+    const MAX_INDEX_DEPTH: usize = 8;
+    let host = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let select = |index: &serde_json::Value, what: &str| -> Result<serde_json::Value, String> {
+        let manifests = index["manifests"]
+            .as_array()
+            .ok_or_else(|| format!("{what} has no manifests array"))?;
+        let mut platformless = None;
+        let mut available = Vec::new();
+        for m in manifests {
+            match m.get("platform") {
+                None => platformless = platformless.or_else(|| Some(m.clone())),
+                Some(p) => {
+                    let arch = p["architecture"].as_str().unwrap_or("?");
+                    let os = p["os"].as_str().unwrap_or("linux");
+                    available.push(format!("{os}/{arch}"));
+                    if arch == host && os == "linux" {
+                        return Ok(m.clone());
+                    }
+                }
+            }
+        }
+        platformless.ok_or_else(|| {
+            format!(
+                "no manifest for linux/{host} in {what} (available: {})",
+                available.join(", ")
+            )
+        })
+    };
+    let index_bytes = std::fs::read(layout.join("index.json"))
+        .map_err(|e| format!("cannot read index.json: {e}"))?;
+    let index: serde_json::Value = serde_json::from_slice(&index_bytes)
+        .map_err(|e| format!("index.json is not valid JSON: {e}"))?;
+    let mut descriptor = select(&index, "index.json")?;
+    for depth in 0..=MAX_INDEX_DEPTH {
+        let digest = descriptor["digest"]
+            .as_str()
+            .ok_or_else(|| "manifest descriptor has no digest".to_string())?
+            .to_string();
+        let hex = digest
+            .strip_prefix("sha256:")
+            .filter(|h| is_manifest_hex(h))
+            .ok_or_else(|| format!("manifest digest {digest:?} is not sha256:<hex>"))?
+            .to_string();
+        match descriptor["mediaType"].as_str() {
+            None
+            | Some(fleetr_runtime::oci::MANIFEST_MEDIA_TYPE)
+            | Some("application/vnd.docker.distribution.manifest.v2+json") => {
+                return Ok(digest);
+            }
+            Some(fleetr_runtime::oci::INDEX_MEDIA_TYPE)
+            | Some("application/vnd.docker.distribution.manifest.list.v2+json") => {
+                if depth == MAX_INDEX_DEPTH {
+                    return Err(format!(
+                        "image index nested deeper than {MAX_INDEX_DEPTH} levels"
+                    ));
+                }
+                let data = std::fs::read(layout.join("blobs/sha256").join(&hex))
+                    .map_err(|e| format!("cannot read nested index blob {digest}: {e}"))?;
+                if fleetr_runtime::oci::digest(&data) != digest {
+                    return Err(format!("nested index blob digest mismatch: {digest}"));
+                }
+                let nested: serde_json::Value = serde_json::from_slice(&data)
+                    .map_err(|e| format!("nested index is not valid JSON: {e}"))?;
+                descriptor = select(&nested, "nested index")?;
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported descriptor media type {other:?} in image index \
+                     (want a manifest or a nested index)"
+                ));
+            }
+        }
+    }
+    unreachable!("the depth bound returns inside the loop")
+}
+
+/// Entry count and total bytes under `root`, not following symlinks.
+/// A directory the agent cannot read (mode 000 in a layer, non-root
+/// agent) counts as one entry and its subtree is skipped, the same way
+/// at unpack and at validation time, so such an image still caches;
+/// truncation inside it is then undetectable, which is the accepted
+/// degradation for a tree the agent cannot inspect anyway.
+fn tree_inventory(root: &Path) -> std::io::Result<(u64, u64)> {
+    let mut entries = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = match std::fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && dir != root => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in read {
+            let entry = entry?;
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            entries = entries.saturating_add(1);
+            bytes = bytes.saturating_add(metadata.len());
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok((entries, bytes))
+}
+
+/// Remove a cached tree, first making its directories writable: layer
+/// modes can leave read-only directories a non-root agent could not
+/// otherwise delete, which would wedge repair and prune forever.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+                if let Ok(read) = std::fs::read_dir(&dir) {
+                    for entry in read.flatten() {
+                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    std::fs::remove_dir_all(path)
+}
+
+fn write_layout_metadata(entry: &Path, metadata: &CachedLayoutMetadata) -> std::io::Result<()> {
+    let text = serde_json::to_string(metadata).map_err(std::io::Error::other)?;
+    std::fs::write(entry.join(LAYOUT_METADATA_FILE), text)
+}
+
+/// The cached tree for `digest`, if a complete one is present: metadata
+/// naming this digest and a tree whose inventory still matches it. A
+/// partial tree (interrupted unpack never renames into place, so this
+/// means later truncation or removal) returns `None` and is repaired
+/// by re-unpacking. A hit refreshes the last-used stamp for pruning.
+fn cached_layout(images_dir: &Path, digest: &str) -> Option<(PathBuf, ImageConfig, usize)> {
+    let hex = digest.strip_prefix("sha256:")?;
+    let entry = images_dir.join(hex);
+    let text = std::fs::read_to_string(entry.join(LAYOUT_METADATA_FILE)).ok()?;
+    let mut metadata: CachedLayoutMetadata = serde_json::from_str(&text).ok()?;
+    if metadata.manifest_digest != digest {
+        return None;
+    }
+    let rootfs = entry.join("rootfs");
+    match std::fs::symlink_metadata(&rootfs) {
+        Ok(m) if m.is_dir() => {}
+        _ => return None,
+    }
+    if tree_inventory(&rootfs).ok()? != (metadata.entries, metadata.bytes) {
+        return None;
+    }
+    metadata.last_used_unix_nanos = now_unix_nanos();
+    // Best effort: a failed stamp only skews prune order. A crash
+    // mid-rewrite corrupts the metadata, which the next start treats
+    // as a miss and repairs by re-unpacking.
+    let _ = write_layout_metadata(&entry, &metadata);
+    Some((rootfs, metadata.config(), metadata.skipped_special_files))
+}
+
+/// Keep at most [`MAX_CACHED_LAYOUT_IMAGES`] cached layout trees,
+/// evicting least recently used first and never one in `referenced`
+/// (a listed container's rootfs lower layer). Best effort: a tree
+/// that cannot be removed stays and is retried on the next prune.
+fn prune_layout_cache(images_dir: &Path, referenced: &BTreeSet<String>) {
+    let Ok(read) = std::fs::read_dir(images_dir) else {
+        return;
+    };
+    let mut entries: Vec<(u64, String, PathBuf)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_manifest_hex(&name) || !entry.path().is_dir() {
+                return None;
+            }
+            let last_used = std::fs::read_to_string(entry.path().join(LAYOUT_METADATA_FILE))
+                .ok()
+                .and_then(|text| serde_json::from_str::<CachedLayoutMetadata>(&text).ok())
+                .map(|m| m.last_used_unix_nanos)
+                .unwrap_or(0);
+            Some((last_used, name, entry.path()))
+        })
+        .collect();
+    entries.sort();
+    let mut count = entries.len();
+    for (_, hex, path) in entries {
+        if count <= MAX_CACHED_LAYOUT_IMAGES {
+            break;
+        }
+        if referenced.contains(&format!("sha256:{hex}")) {
+            continue;
+        }
+        if remove_tree(&path).is_ok() {
+            count -= 1;
+        }
+    }
+}
+
+/// Resolve an `oci-layout:` image to its cached unpacked tree, unpacking
+/// only on a cache miss: keyed by manifest digest under
+/// `<state_dir>/.images/<hex>/`, shared read-only by every container of
+/// the same layout content, and kept after stop until the bounded prune
+/// evicts it. Returns the rootfs, image config, skipped-special count
+/// and manifest digest. Every failure keeps the visible
+/// `unpack oci-layout <dir>: ...` form the caller records.
+fn ensure_layout_image(
+    state_dir: &Path,
+    layout: &Path,
+    referenced: &BTreeSet<String>,
+) -> Result<(PathBuf, ImageConfig, usize, String), String> {
+    let digest = layout_manifest_digest(layout)
+        .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .expect("layout_manifest_digest validates the form")
+        .to_string();
+    let images_dir = state_dir.join(IMAGES_DIR);
+    std::fs::create_dir_all(&images_dir)
+        .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    let mut keep = referenced.clone();
+    keep.insert(digest.clone());
+    if let Some((rootfs, config, skipped)) = cached_layout(&images_dir, &digest) {
+        prune_layout_cache(&images_dir, &keep);
+        return Ok((rootfs, config, skipped, digest));
+    }
+    // Miss or damaged entry: unpack beside the final name and rename
+    // into place, so no start ever observes a partial tree.
+    let tmp = images_dir.join(format!(".tmp-{hex}-{}", std::process::id()));
+    let _ = remove_tree(&tmp);
+    let unpacked = fleetr_runtime::oci::unpack_layout(layout, &tmp.join("rootfs"))
+        .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    let (entries, bytes) = tree_inventory(&tmp.join("rootfs"))
+        .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    let metadata = CachedLayoutMetadata {
+        manifest_digest: digest.clone(),
+        entrypoint: unpacked.config.entrypoint.clone(),
+        cmd: unpacked.config.cmd.clone(),
+        env: unpacked.config.env.clone(),
+        working_dir: unpacked.config.working_dir.clone(),
+        skipped_special_files: unpacked.skipped_special_files,
+        entries,
+        bytes,
+        last_used_unix_nanos: now_unix_nanos(),
+    };
+    write_layout_metadata(&tmp, &metadata)
+        .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    let entry = images_dir.join(&hex);
+    if entry.exists() {
+        // The damaged entry the cache check rejected.
+        remove_tree(&entry).map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &entry) {
+        let _ = remove_tree(&tmp);
+        // Another agent may have installed the same tree meanwhile.
+        if let Some((rootfs, config, skipped)) = cached_layout(&images_dir, &digest) {
+            prune_layout_cache(&images_dir, &keep);
+            return Ok((rootfs, config, skipped, digest));
+        }
+        return Err(format!("unpack oci-layout {}: {e}", layout.display()));
+    }
+    prune_layout_cache(&images_dir, &keep);
+    Ok((
+        entry.join("rootfs"),
+        unpacked.config,
+        unpacked.skipped_special_files,
+        digest,
+    ))
+}
+
 /// Resolve a container spec to the runtime [`Spec`] to start, plus the
-/// manifest digest of the registry image it resolved to (`None` for
-/// the local image forms): parse the
-/// image form and, for `oci-layout:`, unpack the layout into
-/// `<state_dir>/.images/<id>/rootfs` (fresh every start, so a fixed layout
-/// or a changed spec never runs a stale tree) and apply the image config
-/// the spec omits. Every error is an image-preparation failure the caller
-/// records as a visible exited container.
+/// manifest digest of the registry image it resolved to and of the
+/// `oci-layout:` image it resolved to (each `None` for the other image
+/// forms): parse the image form and, for `oci-layout:`, resolve the
+/// layout through the content-keyed cache under
+/// `<state_dir>/.images/<hex>/` (a changed layout digest unpacks fresh;
+/// an unchanged one reuses the shared tree) and apply the image config
+/// the spec omits. `referenced_layouts` are the layout digests listed
+/// containers use, which the cache prune must not evict. Every error is
+/// an image-preparation failure the caller records as a visible exited
+/// container.
 fn resolve_spec(
     state_dir: Option<&Path>,
     key: &ContainerKey,
@@ -354,7 +711,8 @@ fn resolve_spec(
     transport: &dyn Transport,
     pull: Option<&PullSettings>,
     referenced: &BTreeSet<String>,
-) -> Result<(Spec, Option<String>), String> {
+    referenced_layouts: &BTreeSet<String>,
+) -> Result<(Spec, Option<String>, Option<String>), String> {
     let limits = limits_of(spec.resources);
     match parse_image(&spec.image)? {
         Image::Rootfs(rootfs) => Ok((
@@ -368,30 +726,25 @@ fn resolve_spec(
                 ..Spec::default()
             },
             None,
+            None,
         )),
         Image::OciLayout(layout) => {
             let state_dir = state_dir.ok_or_else(|| {
                 "oci-layout: image needs an agent state dir to unpack into".to_string()
             })?;
-            let dir = state_dir.join(IMAGES_DIR).join(id(key));
-            // Fresh unpack: drop whatever a previous start of this key left.
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("clear unpacked image {}: {e}", dir.display())),
-            }
-            let unpacked = fleetr_runtime::oci::unpack_layout(&layout, &dir.join("rootfs"))
-                .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
-            if unpacked.skipped_special_files > 0 {
+            let (rootfs, config, skipped, digest) =
+                ensure_layout_image(state_dir, &layout, referenced_layouts)?;
+            if skipped > 0 {
                 eprintln!(
                     "fleetr agent: {}: skipped {} device/fifo entries in the image layers",
                     id(key),
-                    unpacked.skipped_special_files
+                    skipped
                 );
             }
             Ok((
-                spec_from_image_config(spec, unpacked.rootfs, unpacked.config, limits)?,
+                spec_from_image_config(spec, rootfs, config, limits)?,
                 None,
+                Some(digest),
             ))
         }
         Image::Registry(reference) => {
@@ -428,6 +781,7 @@ fn resolve_spec(
             Ok((
                 spec_from_image_config(spec, image.rootfs, image.config, limits)?,
                 Some(digest),
+                None,
             ))
         }
     }
@@ -534,26 +888,39 @@ impl<R> OciRuntime<R> {
     {
         let listed: std::collections::BTreeSet<String> =
             rt.list().into_iter().map(|info| info.id).collect();
-        let (mut specs, mut digests) = load_specs(&path);
+        let (mut specs, mut digests, mut layout_digests) = load_specs(&path);
         specs.retain(|key, _| listed.contains(&id(key)));
         digests.retain(|key, _| specs.contains_key(key));
+        layout_digests.retain(|key, _| specs.contains_key(key));
         let state_dir = path.parent().map(Path::to_path_buf);
-        // Prune unpacked images of containers the runtime no longer lists
-        // (stopped while the agent was down, or a crash before start); an
-        // adopted container's tree must stay, it is its rootfs lower layer.
+        // Prune what a previous agent left under `.images/`: stale
+        // unpack temporaries, and legacy per-container trees of
+        // containers the runtime no longer lists (stopped while the
+        // agent was down, or a crash before start). Content-keyed cache
+        // entries stay for reuse, subject to the bounded prune, which
+        // protects every adopted container's tree: it is its rootfs
+        // lower layer.
         if let Some(dir) = &state_dir {
-            if let Ok(entries) = std::fs::read_dir(dir.join(IMAGES_DIR)) {
+            let images_dir = dir.join(IMAGES_DIR);
+            if let Ok(entries) = std::fs::read_dir(&images_dir) {
                 for entry in entries.flatten() {
-                    if !listed.contains(&entry.file_name().to_string_lossy().into_owned()) {
-                        let _ = std::fs::remove_dir_all(entry.path());
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_manifest_hex(&name) {
+                        continue;
+                    }
+                    if name.starts_with(".tmp-") || !listed.contains(&name) {
+                        let _ = remove_tree(&entry.path());
                     }
                 }
             }
+            let referenced: BTreeSet<String> = layout_digests.values().cloned().collect();
+            prune_layout_cache(&images_dir, &referenced);
         }
         OciRuntime {
             rt,
             specs,
             digests,
+            layout_digests,
             read: BTreeMap::new(),
             specs_path: Some(path),
             state_dir,
@@ -565,17 +932,28 @@ impl<R> OciRuntime<R> {
         }
     }
 
-    /// Persist the spec table atomically (write-then-rename), so a crash
-    /// mid-write leaves the previous table, never a torn one.
-    /// Best-effort removal of a key's unpacked `oci-layout:` tree. The
-    /// container is already stopped (or never started), so a leftover is
-    /// pruned on the next startup or cleared by the next start.
+    /// Best-effort removal of a key's legacy per-container unpacked
+    /// tree (pre-cache agents unpacked under `.images/<id>/`). The
+    /// content-keyed cached tree is deliberately not removed here:
+    /// another container may share it and a restart must not re-unpack;
+    /// the bounded prune owns its lifetime.
     fn remove_unpacked(&self, key: &ContainerKey) {
         if let Some(dir) = &self.state_dir {
-            let _ = std::fs::remove_dir_all(dir.join(IMAGES_DIR).join(id(key)));
+            let _ = remove_tree(&dir.join(IMAGES_DIR).join(id(key)));
         }
     }
 
+    /// Bounded prune of cached layout trees after a container stopped,
+    /// protecting the trees listed containers still use.
+    fn prune_layouts(&self) {
+        if let Some(dir) = &self.state_dir {
+            let referenced: BTreeSet<String> = self.layout_digests.values().cloned().collect();
+            prune_layout_cache(&dir.join(IMAGES_DIR), &referenced);
+        }
+    }
+
+    /// Persist the spec table atomically (write-then-rename), so a crash
+    /// mid-write leaves the previous table, never a torn one.
     fn persist_specs(&self) -> std::io::Result<()> {
         let Some(path) = &self.specs_path else {
             return Ok(());
@@ -589,6 +967,7 @@ impl<R> OciRuntime<R> {
                     PersistedSpec {
                         spec,
                         manifest_digest: self.digests.get(key).map(String::as_str),
+                        layout_manifest_digest: self.layout_digests.get(key).map(String::as_str),
                     },
                 )
             })
@@ -609,6 +988,7 @@ impl<R> OciRuntime<R> {
             rt,
             specs: BTreeMap::new(),
             digests: BTreeMap::new(),
+            layout_digests: BTreeMap::new(),
             read: BTreeMap::new(),
             specs_path: None,
             state_dir: None,
@@ -621,17 +1001,20 @@ impl<R> OciRuntime<R> {
     }
 }
 
-/// One spec-table entry on disk: the container spec plus, for registry
-/// images, the manifest digest it started with.
+/// One spec-table entry on disk: the container spec plus the manifest
+/// digest it started with, for registry and `oci-layout:` images.
 #[derive(serde::Serialize)]
 struct PersistedSpec<'a> {
     spec: &'a Container,
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout_manifest_digest: Option<&'a str>,
 }
 
 /// Read a persisted spec table, returning the specs and the started-with
-/// manifest digests. Entries written before digests were recorded are
+/// manifest digests (registry and `oci-layout:`). Entries written before
+/// digests were recorded are
 /// bare container specs and load with no digest. Any failure (missing,
 /// corrupt, an id that does not parse back into a key) yields what
 /// could be recovered, down to an empty table; the placeholder path in
@@ -642,8 +1025,9 @@ fn load_specs(
 ) -> (
     BTreeMap<ContainerKey, Container>,
     BTreeMap<ContainerKey, String>,
+    BTreeMap<ContainerKey, String>,
 ) {
-    let empty = (BTreeMap::new(), BTreeMap::new());
+    let empty = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let Ok(text) = std::fs::read_to_string(path) else {
         return empty;
     };
@@ -659,6 +1043,7 @@ fn load_specs(
     };
     let mut specs = BTreeMap::new();
     let mut digests = BTreeMap::new();
+    let mut layout_digests = BTreeMap::new();
     for (cid, entry) in by_id {
         let Some((pod, container)) = cid.rsplit_once('.') else {
             continue;
@@ -671,15 +1056,19 @@ fn load_specs(
             container: container.to_string(),
         };
         // New entries wrap the spec; old entries are the spec itself.
-        let (spec_value, digest) = match entry.get("spec") {
+        let (spec_value, digest, layout_digest) = match entry.get("spec") {
             Some(spec) => (
                 spec.clone(),
                 entry
                     .get("manifest_digest")
                     .and_then(|d| d.as_str())
                     .map(str::to_string),
+                entry
+                    .get("layout_manifest_digest")
+                    .and_then(|d| d.as_str())
+                    .map(str::to_string),
             ),
-            None => (entry, None),
+            None => (entry, None, None),
         };
         let Ok(spec) = serde_json::from_value::<Container>(spec_value) else {
             continue;
@@ -687,9 +1076,12 @@ fn load_specs(
         if let Some(digest) = digest {
             digests.insert(key.clone(), digest);
         }
+        if let Some(digest) = layout_digest {
+            layout_digests.insert(key.clone(), digest);
+        }
         specs.insert(key, spec);
     }
-    (specs, digests)
+    (specs, digests, layout_digests)
 }
 
 /// Decide how a start joins the network, from the record snapshot.
@@ -896,13 +1288,15 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         };
         let referenced =
             referenced_manifests(self.state_dir.as_deref(), &self.specs, &self.digests);
-        let (mut run, digest) = match resolve_spec(
+        let referenced_layouts: BTreeSet<String> = self.layout_digests.values().cloned().collect();
+        let (mut run, digest, layout_digest) = match resolve_spec(
             self.state_dir.as_deref(),
             key,
             spec,
             &*self.transport,
             self.pull.as_ref(),
             &referenced,
+            &referenced_layouts,
         ) {
             Ok(run) => run,
             Err(error) => return fail(self, error),
@@ -954,9 +1348,13 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         if let Some(digest) = digest {
             self.digests.insert(key.clone(), digest);
         }
+        if let Some(digest) = layout_digest {
+            self.layout_digests.insert(key.clone(), digest);
+        }
         if let Err(e) = self.persist_specs() {
             self.specs.remove(key);
             self.digests.remove(key);
+            self.layout_digests.remove(key);
             self.reservations.remove(&key.pod);
             return fail(self, format!("persist spec table: {e}"));
         }
@@ -972,6 +1370,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             }
             self.specs.remove(key);
             self.digests.remove(key);
+            self.layout_digests.remove(key);
             // Best effort: a stale entry is pruned on the next startup
             // because the runtime does not list the container.
             if let Err(e) = self.persist_specs() {
@@ -1010,8 +1409,10 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
         self.specs.remove(key);
         self.digests.remove(key);
+        self.layout_digests.remove(key);
         self.read.remove(key);
         self.remove_unpacked(key);
+        self.prune_layouts();
         // Best effort: the container is already stopped, and a stale
         // entry is pruned on the next startup because the runtime no
         // longer lists it.
@@ -1677,19 +2078,182 @@ mod tests {
         assert_eq!(started.env["GREETING"], "from-spec", "spec env wins");
         assert_eq!(started.env["PATH"], "/usr/bin", "config env is the base");
         assert_eq!(started.working_dir, PathBuf::from("/srv"));
-        // Unpacked per container under the state dir, layer content present.
+        // Unpacked once under the state dir, keyed by manifest digest,
+        // layer content present.
+        let digest = layout_manifest_digest(&layout).unwrap();
         assert_eq!(
             started.rootfs,
-            dir.join(IMAGES_DIR).join(id(&key())).join("rootfs")
+            dir.join(IMAGES_DIR)
+                .join(&digest["sha256:".len()..])
+                .join("rootfs")
         );
         assert_eq!(
             std::fs::read(started.rootfs.join("w")).unwrap(),
             b"binary-bytes"
         );
 
-        // Stop removes the unpacked tree.
+        // Stop keeps the cached tree for the next start of the same
+        // image; no per-container tree exists.
         rt.stop(&key()).unwrap();
+        assert!(started.rootfs.join("w").exists());
         assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn key2() -> ContainerKey {
+        ContainerKey {
+            pod: "web-1".into(),
+            container: "main".into(),
+        }
+    }
+
+    #[test]
+    fn oci_layout_second_start_reuses_the_cached_tree() {
+        let dir = specs_dir("oci-cache-hit");
+        let layout = layout_fixture(
+            &dir,
+            serde_json::json!({ "Entrypoint": ["/w"], "Cmd": ["serve"] }),
+        );
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        let wanted = oci_spec(&layout);
+        rt.start(&key(), &wanted, true).unwrap();
+        let first_rootfs = rt.rt.started[0].rootfs.clone();
+
+        // A second container from the same layout shares the one tree.
+        rt.start(&key2(), &wanted, true).unwrap();
+        assert_eq!(rt.rt.started[1].rootfs, first_rootfs);
+        assert_eq!(rt.rt.started[1].args, ["/w", "serve"]);
+
+        // Stopping one sharer leaves the tree and the other container.
+        rt.stop(&key()).unwrap();
+        assert_eq!(
+            std::fs::read(first_rootfs.join("w")).unwrap(),
+            b"binary-bytes"
+        );
+        rt.stop(&key2()).unwrap();
+
+        // Corrupt the layout's layer blob: a restart must be a cache
+        // hit (a re-unpack would fail digest verification), and the
+        // image config still applies from the cache metadata.
+        let blobs = layout.join("blobs/sha256");
+        for entry in std::fs::read_dir(&blobs).unwrap() {
+            let path = entry.unwrap().path();
+            let mut data = std::fs::read(&path).unwrap();
+            if data.windows(12).any(|w| w == b"binary-bytes") {
+                let pos = data.windows(12).position(|w| w == b"binary-bytes").unwrap();
+                data[pos] ^= 0xff;
+                std::fs::write(&path, data).unwrap();
+            }
+        }
+        rt.start(&key(), &wanted, true).unwrap();
+        assert_eq!(rt.rt.started[2].rootfs, first_rootfs);
+        assert_eq!(rt.rt.started[2].args, ["/w", "serve"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_changed_digest_unpacks_fresh() {
+        let dir = specs_dir("oci-cache-changed");
+        let layout = layout_fixture(
+            &dir,
+            serde_json::json!({ "Entrypoint": ["/w"], "Cmd": ["v1"] }),
+        );
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        rt.start(&key(), &oci_spec(&layout), true).unwrap();
+        let first_rootfs = rt.rt.started[0].rootfs.clone();
+        rt.stop(&key()).unwrap();
+
+        // Same layout path, new content (config changed, so the manifest
+        // digest changed): a fresh tree and the new config, never the
+        // stale cached one.
+        let changed_dir = dir.join("changed");
+        std::fs::create_dir_all(&changed_dir).unwrap();
+        let changed = layout_fixture(
+            &changed_dir,
+            serde_json::json!({ "Entrypoint": ["/w"], "Cmd": ["v2"] }),
+        );
+        std::fs::remove_dir_all(&layout).unwrap();
+        std::fs::rename(&changed, &layout).unwrap();
+        rt.start(&key(), &oci_spec(&layout), true).unwrap();
+        assert_ne!(rt.rt.started[1].rootfs, first_rootfs);
+        assert_eq!(rt.rt.started[1].args, ["/w", "v2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_truncated_cached_tree_is_repaired_by_reunpack() {
+        let dir = specs_dir("oci-cache-truncated");
+        let layout = layout_fixture(&dir, serde_json::json!({ "Entrypoint": ["/w"] }));
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        let wanted = oci_spec(&layout);
+        rt.start(&key(), &wanted, true).unwrap();
+        let rootfs = rt.rt.started[0].rootfs.clone();
+        rt.stop(&key()).unwrap();
+
+        // Truncate a file in the cached tree (interrupted unpack or
+        // partial removal): the next start detects the inventory
+        // mismatch and re-unpacks instead of serving the damaged tree.
+        std::fs::write(rootfs.join("w"), b"bin").unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
+        assert_eq!(rt.rt.started[1].rootfs, rootfs);
+        assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
+        rt.stop(&key()).unwrap();
+
+        // A missing metadata file (crash before it was written) is
+        // likewise a miss, not a servable entry.
+        std::fs::remove_file(rootfs.parent().unwrap().join(LAYOUT_METADATA_FILE)).unwrap();
+        rt.start(&key(), &wanted, true).unwrap();
+        assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_cache_prune_is_bounded_and_protects_in_use_trees() {
+        let dir = specs_dir("oci-cache-prune");
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        // Start more distinct layouts than the bound, all at once: every
+        // in-use tree must survive pruning.
+        let total = MAX_CACHED_LAYOUT_IMAGES + 2;
+        let mut keys = Vec::new();
+        for i in 0..total {
+            let sub = dir.join(format!("img{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let layout = layout_fixture(
+                &sub,
+                serde_json::json!({ "Entrypoint": ["/w"], "Cmd": [format!("v{i}")] }),
+            );
+            let k = ContainerKey {
+                pod: format!("web-{i}"),
+                container: "main".into(),
+            };
+            rt.start(&k, &oci_spec(&layout), true).unwrap();
+            keys.push(k);
+        }
+        for started in &rt.rt.started {
+            assert!(started.rootfs.join("w").exists(), "in-use tree evicted");
+        }
+        // Stop them all, then one more start prunes back to the bound,
+        // evicting the least recently used (the first) trees.
+        let first_rootfs = rt.rt.started[0].rootfs.clone();
+        let last_rootfs = rt.rt.started[total - 1].rootfs.clone();
+        for k in &keys {
+            rt.stop(k).unwrap();
+        }
+        let sub = dir.join("img-final");
+        std::fs::create_dir_all(&sub).unwrap();
+        let layout = layout_fixture(
+            &sub,
+            serde_json::json!({ "Entrypoint": ["/w"], "Cmd": ["final"] }),
+        );
+        rt.start(&key(), &oci_spec(&layout), true).unwrap();
+        let cached = std::fs::read_dir(dir.join(IMAGES_DIR))
+            .unwrap()
+            .flatten()
+            .filter(|e| is_manifest_hex(&e.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(cached, MAX_CACHED_LAYOUT_IMAGES);
+        assert!(!first_rootfs.exists(), "oldest tree should be evicted");
+        assert!(last_rootfs.join("w").exists(), "recent tree kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1791,8 +2355,8 @@ mod tests {
             Err(RuntimeError::AlreadyExists(_))
         ));
 
-        // The plan's stop clears the failure (and the unpacked tree);
-        // the backoff-delayed retry then succeeds.
+        // The plan's stop clears the failure; the cached tree stays for
+        // the backoff-delayed retry, which then succeeds.
         rt.stop(&key()).unwrap();
         assert!(rt.list().is_empty());
         assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
