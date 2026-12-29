@@ -1002,7 +1002,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#5714094de9885b7685c62eb5c1f560debe747861"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#63543b7404c2dc706e38478229ee8b6171094e71"
 dependencies = [
  "bytes",
  "fleetr-pki",

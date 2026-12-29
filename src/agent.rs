@@ -616,6 +616,18 @@ fn slice_mismatch(slice: &PodNetwork, running: &[RunningContainer]) -> Option<St
         })
 }
 
+/// Whether a failed call should fail over to the next server: the server
+/// never answered (`Transport`, `Timeout`) or could not serve it
+/// (`Unavailable`). An API refusal is an answer and does not fail over.
+/// `Timeout` used to arrive as `Transport` (fleetr-api#104), so it must
+/// fail over to keep the pre-#104 behavior.
+fn fails_over(e: &ClientError) -> bool {
+    matches!(
+        e,
+        ClientError::Transport(_) | ClientError::Unavailable(_) | ClientError::Timeout(_)
+    )
+}
+
 struct Servers(Vec<Client>);
 
 impl Servers {
@@ -628,7 +640,7 @@ impl Servers {
         let mut last = ClientError::Transport("no API server configured".into());
         for c in &self.0 {
             match f(c.clone()).await {
-                Err(e @ (ClientError::Transport(_) | ClientError::Unavailable(_))) => last = e,
+                Err(e) if fails_over(&e) => last = e,
                 other => return other,
             }
         }
@@ -2553,6 +2565,18 @@ mod tests {
         let mut none: Vec<Pod> = Vec::new();
         pass(&mut none, &mut rt, &mut st, &r, 400);
         assert!(!root.join("a").exists(), "orphan log dir must be reclaimed");
+    }
+
+    /// A request timeout fails over to the next server like the transport
+    /// error it used to be (fleetr-api#104); an API refusal does not.
+    /// Fails if `Timeout` is dropped from `fails_over`.
+    #[test]
+    fn timeout_fails_over_to_the_next_server() {
+        assert!(fails_over(&ClientError::Timeout(Duration::from_secs(5))));
+        assert!(fails_over(&ClientError::Transport("x".into())));
+        assert!(fails_over(&ClientError::Unavailable("x".into())));
+        assert!(!fails_over(&ClientError::Api(ApiError::NotFound)));
+        assert!(!fails_over(&ClientError::Forbidden("x".into())));
     }
 
     /// A lease renewal that loses the resourceVersion race to a concurrent
