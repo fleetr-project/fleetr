@@ -750,17 +750,10 @@ pub trait IndicatorSource: Send + Sync {
     ) -> Option<IndicatorMeasurement>;
 }
 
-/// The indicator source the server runs today: none. No
-/// application indicator series (error ratio, latency quantile,
-/// ...) is ingested anywhere yet -- agent metrics are node
-/// CPU/memory `top` data only -- so every measurement is a gap
-/// and no rollback can fire until a real source exists. The
-/// tracker, verdict mapping and exactly-once persistence around
-/// this seam are live; only the measurement is missing.
-// shortcut: no indicator series is ingested yet, so the server
-// passes NoIndicators and rollout analysis never verdicts; wire a
-// real IndicatorSource (agent/service metrics into fleetr-metrics
-// series keyed by Deployment) to make rollback fire end to end.
+/// An indicator source with no data: every measurement is a gap.
+/// The server runs [`crate::indicators::IngestedIndicators`]
+/// (fleetr#236); this stays as the empty source for tests and
+/// callers with no ingestion wired.
 pub struct NoIndicators;
 
 impl IndicatorSource for NoIndicators {
@@ -1651,6 +1644,74 @@ mod tests {
         let restored = deployment_with_analysis("img", 10);
         let steps = rollout_pass(&mut tracker, &breach, &[restored], owned_pods(), 60);
         assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+    }
+
+    /// fleetr#236: a breaching series measured through the real
+    /// ingested source (agent cumulative counters diffed over the
+    /// rule window) produces a rollback through the existing
+    /// tracker; the same source with no ingested data produces no
+    /// analysis input at all.
+    #[test]
+    fn breaching_ingested_series_rolls_back_and_no_data_is_a_gap() {
+        use crate::indicators::{DeploymentIndicators, IngestedIndicators, LATENCY_BOUNDS_MS};
+        let entry = |requests: u64, errors: u64| DeploymentIndicators {
+            deployment: "web".into(),
+            requests_total: requests,
+            errors_total: errors,
+            latency_buckets: vec![0; LATENCY_BOUNDS_MS.len() + 1],
+        };
+        let before = deployment_with_analysis("img", 1);
+        let after = deployment_with_analysis("img2", 2);
+
+        // No ingested data: no input, so no verdict is fabricated.
+        let empty = IngestedIndicators::new();
+        let mut tracker = RolloutAnalysis::default();
+        rollout_pass(
+            &mut tracker,
+            &empty,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        tracker.observe(std::slice::from_ref(&after));
+        assert!(
+            tracker
+                .inputs(std::slice::from_ref(&after), &empty, 10)
+                .is_empty(),
+            "no data must produce no analysis input"
+        );
+
+        // Breaching series: baseline counters, then 200 requests
+        // at a 50% error ratio inside the 60s window each pass.
+        // Three sustained breaches roll back exactly once.
+        let mut source = IngestedIndicators::new();
+        source.ingest("n1", &[entry(0, 0)], 0);
+        let mut tracker = RolloutAnalysis::default();
+        rollout_pass(
+            &mut tracker,
+            &source,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        let mut rolled_back = Vec::new();
+        for (i, now) in [10u64, 20, 30].into_iter().enumerate() {
+            let requests = 200 * (i as u64 + 1);
+            source.ingest("n1", &[entry(requests, requests / 2)], now);
+            let steps = rollout_pass(
+                &mut tracker,
+                &source,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            rolled_back.extend(rollbacks(&steps).into_iter().cloned());
+        }
+        assert_eq!(rolled_back.len(), 1, "{rolled_back:?}");
+        assert!(
+            matches!(&rolled_back[0], Step::RollbackDeployment { name, .. } if name == "web"),
+            "{rolled_back:?}"
+        );
     }
 
     /// fleetr#233: healthy verdicts and missing data never roll
