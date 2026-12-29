@@ -50,7 +50,7 @@ identity = "admin"
 
 A missing file at the default path is fine; a missing file at an explicit
 `--config` / `FLEETR_CONFIG` path is an error. Every command except the
-offline `validate` and `render` needs at least one server and a credentials
+offline `validate`, `render` and `config` needs at least one server and a credentials
 directory, from flags, environment, or config.
 
 ## Kinds
@@ -300,3 +300,20 @@ identity), and reason. `--from-rev` shows only writes after that revision.
 widths as the initial table (a longer object or actor arriving later widens
 its column from that row on). Lease renewals are
 writes too; `--exclude-reason lease` hides them.
+
+### `config` — inspect or switch connection contexts
+
+```
+fleetr ctl config view
+fleetr ctl config use-context <NAME>
+```
+
+Offline: no cluster or credentials needed. The file is `--config`, else
+`FLEETR_CONFIG`, else `$XDG_CONFIG_HOME/fleetr/config.toml` (or
+`~/.config/fleetr/config.toml`). `view` prints the file path, the current
+context (marked `*`) and each context's server/creds/identity — known fields
+only, never secrets; a missing file is reported with its path.
+`use-context` rewrites only the `current-context` line (inserting it at the
+top when absent) and preserves the rest of the file, comments included,
+byte-for-byte. An unknown `<NAME>`, or no config file at all, is an error
+naming the known contexts and leaves the file unchanged.
