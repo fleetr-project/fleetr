@@ -30,15 +30,29 @@
 //! from fresh reports (a Node still over the evacuate threshold
 //! re-latches on the first pass; one only inside the hysteresis band
 //! does not, which is the accepted cost of not persisting it).
+//!
+//! Rollout analysis (fleetr#233): each pass, [`RolloutAnalysis`]
+//! turns a Deployment's declared `spec.rollout.analysis` rule plus
+//! an [`IndicatorSource`] measurement into the verdict input
+//! reconcile rule 9 consumes, and persists the returned
+//! `RollbackState` across passes so a decided rollback emits
+//! exactly one action per rollout. Like the evacuation latch it is
+//! in-memory only and resets on leadership loss: a new leader has
+//! no previous template recorded, so it cannot roll back a rollout
+//! that started under the old leader (it records the current
+//! template as the baseline for the next change). Persisting it
+//! would need a status field on the Deployment, which is a
+//! fleetr-api change, not this wiring.
 
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
-    lowest_free_cluster_ip, parse_ipv4_cidr, Deployment, DeploymentStatus, Endpoint, Ingress, Kind,
-    Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
+    lowest_free_cluster_ip, parse_ipv4_cidr, AnalysisSpec, Deployment, DeploymentStatus, Endpoint,
+    Ingress, Kind, Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
 };
 use fleetr_ctrl::{
-    plan_evacuation, reconcile, risk_score, Action, EvacuateConfig, EvacuateInput, EvacuateState,
-    EvacuationPlan, NodeRiskInput, PodPlacement, ScaleToZeroInput, State,
+    plan_evacuation, reconcile_with_analysis, risk_score, Action, AnalysisVerdict, EvacuateConfig,
+    EvacuateInput, EvacuateState, EvacuationPlan, NodeRiskInput, PodPlacement, RollbackConfig,
+    RollbackState, RolloutAnalysisInput, ScaleToZeroInput, State,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -366,6 +380,22 @@ pub fn plan_pass(
     service_network: &ServiceCidrConfig,
     evacuation: Option<&mut Evacuation>,
 ) -> Vec<Step> {
+    plan_pass_with_rollout(s, pod_network, service_network, evacuation, None)
+}
+
+/// [`plan_pass`] plus rollout-analysis persistence: the next
+/// `RollbackState`s reconcile returns are absorbed into `rollout`,
+/// which is what keeps a decided rollback exactly-once across
+/// passes (fleetr-ctrl rule 9). `plan_pass` itself drops them, so
+/// only callers that never feed analysis inputs (or accept
+/// re-emission) may use it; `run_pass` uses this entry point.
+fn plan_pass_with_rollout(
+    s: &State,
+    pod_network: &PodCidrConfig,
+    service_network: &ServiceCidrConfig,
+    evacuation: Option<&mut Evacuation>,
+    rollout: Option<&mut RolloutAnalysis>,
+) -> Vec<Step> {
     // Slice assignment rides along with every pass, ahead of reconcile:
     // a Node without a slice stays NotReady and unschedulable, so letting
     // reconcile's early return starve assignment would wedge a fresh Node
@@ -379,7 +409,11 @@ pub fn plan_pass(
     steps.extend(service_status_steps(s, service_network));
     let mut reconcile_steps = Vec::new();
     let mut status_steps = Vec::new();
-    for a in reconcile(s) {
+    let (actions, next_analysis) = reconcile_with_analysis(s);
+    if let Some(rollout) = rollout {
+        rollout.absorb(next_analysis);
+    }
+    for a in actions {
         match a {
             Action::MarkNodeNotReady { node } => reconcile_steps.push(Step::MarkNodeNotReady(node)),
             Action::DeletePod { name } => reconcile_steps.push(Step::DeletePod(name)),
@@ -688,6 +722,236 @@ fn aggregate_activity(
     out
 }
 
+/// One indicator measurement for a Deployment's analysis rule: the
+/// measured value over the rule's window (`None` when the source
+/// has the series but no usable value in the window) and how many
+/// samples back it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndicatorMeasurement {
+    pub value: Option<f64>,
+    pub samples: u64,
+}
+
+/// Where rollout-analysis measurements come from. `None` means the
+/// source has no data for this Deployment's indicator at all: a
+/// gap, which produces no analysis input, so the Deployment
+/// reconciles exactly as if it had no rule -- missing data is
+/// never turned into a verdict. A source that has the series but
+/// too few samples returns a measurement with a low `samples`
+/// count instead; that verdicts insufficient-data and parks the
+/// rollout (fleetr-ctrl rule 9), which is the declared rule doing
+/// its job, not a gap.
+pub trait IndicatorSource: Send + Sync {
+    fn measure(
+        &self,
+        deployment: &str,
+        rule: &AnalysisSpec,
+        now_ms: u64,
+    ) -> Option<IndicatorMeasurement>;
+}
+
+/// The indicator source the server runs today: none. No
+/// application indicator series (error ratio, latency quantile,
+/// ...) is ingested anywhere yet -- agent metrics are node
+/// CPU/memory `top` data only -- so every measurement is a gap
+/// and no rollback can fire until a real source exists. The
+/// tracker, verdict mapping and exactly-once persistence around
+/// this seam are live; only the measurement is missing.
+// shortcut: no indicator series is ingested yet, so the server
+// passes NoIndicators and rollout analysis never verdicts; wire a
+// real IndicatorSource (agent/service metrics into fleetr-metrics
+// series keyed by Deployment) to make rollback fire end to end.
+pub struct NoIndicators;
+
+impl IndicatorSource for NoIndicators {
+    fn measure(
+        &self,
+        _deployment: &str,
+        _rule: &AnalysisSpec,
+        _now_ms: u64,
+    ) -> Option<IndicatorMeasurement> {
+        None
+    }
+}
+
+/// What the tracker remembers about one Deployment's current
+/// template: when this template was first observed (its rollout
+/// revision), what it replaced, and the rollback decision state.
+#[derive(Debug, Clone)]
+struct TrackedRollout {
+    /// Incarnation this record belongs to; a same-name recreate
+    /// starts over. `0` (unknown, not read from the store) never
+    /// resets the record.
+    create_revision: u64,
+    /// Template as last observed.
+    template: PodTemplate,
+    /// Rollout revision: the Deployment's `resource_version` when
+    /// `template` was first observed. Stable for the whole
+    /// rollout because later status writes only move the listed
+    /// `resource_version`, not this record; a template change
+    /// starts a new revision.
+    revision: u64,
+    /// Revision `previous_template` was first observed at, when a
+    /// previous template is recorded.
+    previous_revision: Option<u64>,
+    /// Template `template` replaced, recorded before the rollout
+    /// started. `None` on first sight (nothing to roll back to).
+    previous_template: Option<PodTemplate>,
+    /// This template is the one a rollback restored (or a manual
+    /// revert to it): analysis stays off for it, so the rollback
+    /// landing cannot itself accumulate breaches and roll back to
+    /// the template that just failed, and the revert rollout is
+    /// not parked by insufficient data. The next template change
+    /// clears it.
+    rolled_back: bool,
+    state: RollbackState,
+}
+
+/// The rollout-analysis wiring's across-pass state (fleetr#233):
+/// per-Deployment rollout revision, previous template and
+/// `RollbackState`. In-memory only (see the module docs); the
+/// control loop owns one while this server leads and resets it on
+/// leadership loss.
+#[derive(Debug, Default)]
+pub struct RolloutAnalysis {
+    config: RollbackConfig,
+    tracked: BTreeMap<String, TrackedRollout>,
+}
+
+impl RolloutAnalysis {
+    /// Forget everything; call when this server stops being leader.
+    pub fn reset(&mut self) {
+        self.tracked.clear();
+    }
+
+    /// Record this pass's Deployment templates. Every Deployment
+    /// is tracked, opted in or not, so the previous template is
+    /// already recorded if a rule is declared later. A template
+    /// change starts a new rollout revision and records the
+    /// replaced template; a change back to the recorded previous
+    /// template is a rollback (or manual revert) landing.
+    fn observe(&mut self, deployments: &[Deployment]) {
+        let names: BTreeSet<&str> = deployments
+            .iter()
+            .map(|d| d.metadata.name.as_str())
+            .collect();
+        self.tracked.retain(|k, _| names.contains(k.as_str()));
+        for d in deployments {
+            let name = &d.metadata.name;
+            match self.tracked.get_mut(name) {
+                Some(t)
+                    if t.create_revision == 0
+                        || d.metadata.create_revision == 0
+                        || t.create_revision == d.metadata.create_revision =>
+                {
+                    if t.template != d.spec.template {
+                        let rolled_back = t.previous_template.as_ref() == Some(&d.spec.template);
+                        t.previous_template =
+                            Some(std::mem::replace(&mut t.template, d.spec.template.clone()));
+                        t.previous_revision = Some(t.revision);
+                        t.revision = d.metadata.resource_version;
+                        t.rolled_back = rolled_back;
+                        t.state = RollbackState::default();
+                    }
+                }
+                _ => {
+                    self.tracked.insert(
+                        name.clone(),
+                        TrackedRollout {
+                            create_revision: d.metadata.create_revision,
+                            template: d.spec.template.clone(),
+                            revision: d.metadata.resource_version,
+                            previous_revision: None,
+                            previous_template: None,
+                            rolled_back: false,
+                            state: RollbackState::default(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// This pass's analysis inputs: one per Deployment that
+    /// declares a rule, is not sitting on a rolled-back template,
+    /// and whose indicator the source actually measured. The
+    /// verdict is `fleetr_metrics::evaluate` over the declared
+    /// rule, mapped one-to-one onto `AnalysisVerdict` (the mapping
+    /// fleetr-ctrl's rollback module documents).
+    fn inputs(
+        &self,
+        deployments: &[Deployment],
+        source: &dyn IndicatorSource,
+        now_ms: u64,
+    ) -> BTreeMap<String, RolloutAnalysisInput> {
+        let mut out = BTreeMap::new();
+        for d in deployments {
+            let Some(rule) = d.spec.rollout.as_ref().and_then(|r| r.analysis.as_ref()) else {
+                continue;
+            };
+            let Some(t) = self.tracked.get(&d.metadata.name) else {
+                continue;
+            };
+            if t.rolled_back {
+                continue;
+            }
+            let Some(m) = source.measure(&d.metadata.name, rule, now_ms) else {
+                continue; // no data: a gap, never a verdict
+            };
+            // Validation bounds window_ms > 0 and min_samples >= 1;
+            // clamp defensively so a hand-built object cannot wrap
+            // a negative into an enormous sample requirement.
+            let verdict = fleetr_metrics::evaluate(
+                m.value,
+                m.samples,
+                &fleetr_metrics::AnalysisRule {
+                    threshold: rule.threshold,
+                    window_ms: rule.window_ms.max(0),
+                    min_samples: rule.min_samples.max(1) as u64,
+                },
+            );
+            out.insert(
+                d.metadata.name.clone(),
+                RolloutAnalysisInput {
+                    revision: t.revision,
+                    previous_revision: t.previous_revision,
+                    previous_template: t.previous_template.clone(),
+                    verdict: match verdict {
+                        fleetr_metrics::Verdict::Healthy { .. } => AnalysisVerdict::Healthy,
+                        fleetr_metrics::Verdict::Breach { .. } => AnalysisVerdict::Breach,
+                        fleetr_metrics::Verdict::InsufficientData { .. } => {
+                            AnalysisVerdict::InsufficientData
+                        }
+                    },
+                    config: self.config,
+                    state: t.state.clone(),
+                },
+            );
+        }
+        out
+    }
+
+    /// Persist the next states reconcile returned. Names no
+    /// longer tracked (Deployment deleted mid-pass) are dropped.
+    fn absorb(&mut self, next: BTreeMap<String, RollbackState>) {
+        for (name, state) in next {
+            if let Some(t) = self.tracked.get_mut(&name) {
+                t.state = state;
+            }
+        }
+    }
+
+    /// The rollback write for `name` lost its CAS race, so the
+    /// action reconcile emitted was never applied: clear the
+    /// exactly-once latch so the next pass re-emits it instead of
+    /// parking the rollout forever on a decision nobody executed.
+    fn rearm(&mut self, name: &str) {
+        if let Some(t) = self.tracked.get_mut(name) {
+            t.state.rollback_action_emitted = false;
+        }
+    }
+}
+
 /// Node lease times on the leader's clock. See the module docs.
 #[derive(Debug, Default)]
 pub struct LeaseTracker {
@@ -758,6 +1022,7 @@ fn created_revs(deployments: &[Deployment]) -> BTreeMap<String, u64> {
 }
 
 /// Read the cluster, decide, and write. Fails only when the reads fail.
+#[allow(clippy::too_many_arguments)] // one parameter per control-loop concern it threads through
 pub async fn run_pass(
     client: &Client,
     tracker: &mut LeaseTracker,
@@ -766,6 +1031,8 @@ pub async fn run_pass(
     pod_network: &PodCidrConfig,
     service_network: &ServiceCidrConfig,
     evacuation: Option<&mut Evacuation>,
+    rollout: &mut RolloutAnalysis,
+    indicators: &dyn IndicatorSource,
 ) -> Result<PassReport, ClientError> {
     use fleetr_api::http::At;
     let (deployments, _) = client.list::<Deployment>(At::Latest).await?;
@@ -778,6 +1045,8 @@ pub async fn run_pass(
     let (ingresses, _) = client.list::<Ingress>(At::Latest).await?;
     tracker.observe(&nodes, &leases, now_ms);
     let activity = aggregate_activity(&deployments, &services, &nodes, now_ms);
+    rollout.observe(&deployments);
+    let analysis = rollout.inputs(&deployments, indicators, now_ms);
     let state = State {
         created_revs: created_revs(&deployments),
         deployments,
@@ -795,22 +1064,24 @@ pub async fn run_pass(
         // fails awake and never wakes (docs/scale-to-zero.md
         // section 2).
         activity,
-        // shortcut: no rollout-analysis verdicts are produced yet
-        // (fleetr-ctrl#41 companion); a Deployment without an entry
-        // reconciles exactly as before, so no rollback can fire.
-        // The follow-up wires verdict production and persists the
-        // RollbackState (switching plan_pass to
-        // reconcile_with_analysis, or the exactly-once emission is
-        // lost); applying Action::RollbackDeployment is done
-        // (fleetr#198).
-        analysis: BTreeMap::new(),
+        // Verdicts for Deployments declaring `spec.rollout.analysis`
+        // whose indicator was measured this pass (fleetr#233); a
+        // Deployment without an entry -- no rule, or no metrics
+        // data -- reconciles exactly as before.
+        analysis,
     };
     let reason = Some("controller");
     let mut report = PassReport::default();
     // Node revisions this pass's binds landed at: a second bind to the same Node
     // must expect the revision the first bind returned, not the listed one.
     let mut bound_node_versions: BTreeMap<String, u64> = BTreeMap::new();
-    for step in plan_pass(&state, pod_network, service_network, evacuation) {
+    for step in plan_pass_with_rollout(
+        &state,
+        pod_network,
+        service_network,
+        evacuation,
+        Some(rollout),
+    ) {
         let res: Result<(), ClientError> = match &step {
             Step::AssignPodCidr { name, cidr } => {
                 let Some(node) = state.nodes.iter().find(|n| &n.metadata.name == name) else {
@@ -962,7 +1233,15 @@ pub async fn run_pass(
         };
         match res {
             Ok(()) => report.written += 1,
-            Err(ClientError::Api(_)) => report.lost_races += 1,
+            Err(ClientError::Api(_)) => {
+                report.lost_races += 1;
+                // A rollback write that lost its race was never
+                // applied; re-arm the exactly-once latch so the
+                // next pass re-emits it (see RolloutAnalysis::rearm).
+                if let Step::RollbackDeployment { name, .. } = &step {
+                    rollout.rearm(name);
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1047,7 +1326,7 @@ mod tests {
             now_ms: now,
             lease_ttl_ms: 3000,
             activity: BTreeMap::new(),
-            analysis: BTreeMap::new(),
+            analysis: Default::default(),
         }
     }
 
@@ -1230,6 +1509,237 @@ mod tests {
                 template: previous_template,
             }]
         );
+    }
+
+    /// A fixed indicator measurement, or a gap (`None`).
+    struct Fixed(Option<IndicatorMeasurement>);
+
+    impl IndicatorSource for Fixed {
+        fn measure(
+            &self,
+            _deployment: &str,
+            _rule: &AnalysisSpec,
+            _now_ms: u64,
+        ) -> Option<IndicatorMeasurement> {
+            self.0
+        }
+    }
+
+    fn deployment_with_analysis(image: &str, rv: u64) -> Deployment {
+        let mut d = deployment(2);
+        d.metadata.resource_version = rv;
+        d.spec.template.spec.containers[0].image = image.into();
+        d.spec.rollout = Some(fleetr_api::types::RolloutSpec {
+            analysis: Some(AnalysisSpec {
+                indicator: "errorRatio".into(),
+                threshold: 0.05,
+                window_ms: 60_000,
+                min_samples: 100,
+            }),
+        });
+        d
+    }
+
+    /// One controller pass over `deployments`/`pods` with the
+    /// rollout tracker and indicator source wired as `run_pass`
+    /// wires them.
+    fn rollout_pass(
+        tracker: &mut RolloutAnalysis,
+        source: &dyn IndicatorSource,
+        deployments: &[Deployment],
+        pods: Vec<Pod>,
+        now_ms: u64,
+    ) -> Vec<Step> {
+        tracker.observe(deployments);
+        let mut s = state(vec![node("n1", 5)], pods, &[("n1", 0)], now_ms);
+        s.created_revs = created_revs(deployments);
+        s.deployments = deployments.to_vec();
+        s.analysis = tracker.inputs(deployments, source, now_ms);
+        plan_pass_with_rollout(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+            Some(tracker),
+        )
+    }
+
+    fn rollbacks(steps: &[Step]) -> Vec<&Step> {
+        steps
+            .iter()
+            .filter(|st| matches!(st, Step::RollbackDeployment { .. }))
+            .collect()
+    }
+
+    /// fleetr#233: a sustained breach rolls back exactly once.
+    /// The tracker records the previous template before the
+    /// rollout, verdicts come from the declared rule, the
+    /// persisted RollbackState makes emission exactly-once across
+    /// passes, a lost rollback write re-arms it, and the rollback
+    /// landing does not itself roll back. If `analysis` were
+    /// hard-coded empty again, no pass here would ever roll back.
+    #[test]
+    fn sustained_breach_rolls_back_exactly_once_across_passes() {
+        let breach = Fixed(Some(IndicatorMeasurement {
+            value: Some(0.5),
+            samples: 1_000,
+        }));
+        let mut tracker = RolloutAnalysis::default();
+        // Baseline: `web` on image `img` at revision 1, Pods Ready.
+        let before = deployment_with_analysis("img", 1);
+        let previous_template = before.spec.template.clone();
+        rollout_pass(&mut tracker, &breach, &[before], owned_pods(), 0);
+        // Rollout to `img2` at revision 2; Pods still run `img`.
+        // RollbackConfig::default needs 3 breaches: the first two
+        // passes emit nothing, and a status-write revision bump
+        // (rv 9) does not reset the rollout revision.
+        let mut after = deployment_with_analysis("img2", 2);
+        for now in [10, 20] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &breach,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            assert!(rollbacks(&steps).is_empty(), "now={now}: {steps:?}");
+            after.metadata.resource_version = 9;
+        }
+        // Third breach: exactly one rollback, to the recorded
+        // previous template, from rollout revision 2 (not rv 9).
+        let steps = rollout_pass(
+            &mut tracker,
+            &breach,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            30,
+        );
+        assert_eq!(
+            rollbacks(&steps),
+            vec![&Step::RollbackDeployment {
+                name: "web".into(),
+                from_revision: 2,
+                to_revision: Some(1),
+                template: previous_template.clone(),
+            }],
+            "{steps:?}"
+        );
+        // Further breaches neither re-emit nor advance the parked
+        // rollout.
+        let steps = rollout_pass(
+            &mut tracker,
+            &breach,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            40,
+        );
+        assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+        assert!(
+            !steps
+                .iter()
+                .any(|st| matches!(st, Step::CreatePod(_) | Step::DeletePod(_))),
+            "decided rollback parks the rollout: {steps:?}"
+        );
+        // The rollback write lost its race: re-arming re-emits it
+        // on the next pass instead of parking forever.
+        tracker.rearm("web");
+        let steps = rollout_pass(&mut tracker, &breach, &[after], owned_pods(), 50);
+        assert_eq!(rollbacks(&steps).len(), 1, "{steps:?}");
+        // The rollback lands (template back to `img`): analysis
+        // switches off for the restored template, so still-
+        // breaching metrics cannot roll back to `img2`.
+        let restored = deployment_with_analysis("img", 10);
+        let steps = rollout_pass(&mut tracker, &breach, &[restored], owned_pods(), 60);
+        assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+    }
+
+    /// fleetr#233: healthy verdicts and missing data never roll
+    /// back; missing data is a gap (no input, rollout advances
+    /// exactly as without a rule), while measured-but-too-few
+    /// samples verdict insufficient-data and park the rollout.
+    #[test]
+    fn healthy_missing_and_insufficient_data_never_roll_back() {
+        let before = deployment_with_analysis("img", 1);
+        let after = deployment_with_analysis("img2", 2);
+
+        let healthy = Fixed(Some(IndicatorMeasurement {
+            value: Some(0.01),
+            samples: 1_000,
+        }));
+        let mut tracker = RolloutAnalysis::default();
+        rollout_pass(
+            &mut tracker,
+            &healthy,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        for now in [10, 20, 30, 40] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &healthy,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            assert!(rollbacks(&steps).is_empty(), "healthy now={now}: {steps:?}");
+        }
+
+        // No measurement at all: no analysis input is produced
+        // and the rollout advances (a surge Pod is created).
+        let mut tracker = RolloutAnalysis::default();
+        rollout_pass(
+            &mut tracker,
+            &NoIndicators,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        tracker.observe(std::slice::from_ref(&after));
+        assert!(
+            tracker
+                .inputs(std::slice::from_ref(&after), &NoIndicators, 10)
+                .is_empty(),
+            "missing data must not fabricate a verdict"
+        );
+        let steps = rollout_pass(
+            &mut tracker,
+            &NoIndicators,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            10,
+        );
+        assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+        assert!(
+            steps.iter().any(|st| matches!(st, Step::CreatePod(_))),
+            "missing data reconciles as before: {steps:?}"
+        );
+
+        // Measured, but below minSamples: insufficient-data parks
+        // the rollout -- no creates, no deletes, no rollback --
+        // however bad the value looks.
+        let thin = Fixed(Some(IndicatorMeasurement {
+            value: Some(0.9),
+            samples: 10,
+        }));
+        let mut tracker = RolloutAnalysis::default();
+        rollout_pass(&mut tracker, &thin, &[before], owned_pods(), 0);
+        for now in [10, 20, 30] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &thin,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            assert!(rollbacks(&steps).is_empty(), "thin now={now}: {steps:?}");
+            assert!(
+                !steps
+                    .iter()
+                    .any(|st| matches!(st, Step::CreatePod(_) | Step::DeletePod(_))),
+                "insufficient data parks the rollout: {steps:?}"
+            );
+        }
     }
 
     /// The Deployment's two Pods as a pass creates them (owner recorded), then
@@ -1817,6 +2327,8 @@ mod tests {
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
                 None,
+                &mut RolloutAnalysis::default(),
+                &NoIndicators,
             ))
             .unwrap();
         assert_eq!(report.written, 2, "{report:?}");
@@ -1832,6 +2344,8 @@ mod tests {
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
                 None,
+                &mut RolloutAnalysis::default(),
+                &NoIndicators,
             ))
             .unwrap();
         assert_eq!(
@@ -1858,6 +2372,8 @@ mod tests {
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
             None,
+            &mut RolloutAnalysis::default(),
+            &NoIndicators,
         ))
         .unwrap();
         assert_eq!(
@@ -1887,6 +2403,8 @@ mod tests {
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
             None,
+            &mut RolloutAnalysis::default(),
+            &NoIndicators,
         ))
         .unwrap();
         assert_eq!(tracker.leases()["n1"], 2_100, "Lease write renews");
@@ -1900,6 +2418,8 @@ mod tests {
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
             None,
+            &mut RolloutAnalysis::default(),
+            &NoIndicators,
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -1915,6 +2435,8 @@ mod tests {
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
             None,
+            &mut RolloutAnalysis::default(),
+            &NoIndicators,
         ))
         .unwrap();
         let node = rt.block_on(client.get::<Node>("n1", At::Latest)).unwrap();
@@ -1994,6 +2516,8 @@ mod tests {
             &PodCidrConfig::default(),
             &ServiceCidrConfig::default(),
             None,
+            &mut RolloutAnalysis::default(),
+            &NoIndicators,
         ))
         .unwrap();
         let (pods, _) = rt.block_on(client.list::<Pod>(At::Latest)).unwrap();
@@ -2103,6 +2627,8 @@ mod tests {
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
                 None,
+                &mut RolloutAnalysis::default(),
+                &NoIndicators,
             ))
             .unwrap()
         };
@@ -2221,6 +2747,8 @@ mod tests {
                 &PodCidrConfig::default(),
                 &ServiceCidrConfig::default(),
                 None,
+                &mut RolloutAnalysis::default(),
+                &NoIndicators,
             ))
             .unwrap()
         };
