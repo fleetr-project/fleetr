@@ -77,20 +77,20 @@ Runs only when no `todo`, `in-progress` or `review` Issue is open.
 2. Find the next smallest steps toward the Phase 1 acceptance test in `GOAL.md`. Do not start Phase 2 until the Phase 1 end-to-end Issue is closed; then Phase 2 items may be planned, one feature area at a time. Phase 3 items need a `phase:3` approval comment from a human on a tracking Issue.
 3. Create at most 5 new Issues, taking items from `docs/ROADMAP.md` whose phase is open (update the table through a PR in the same run), each with all sections, an executable acceptance criterion, `status:todo`, a phase label, and `source:planner`. Prefer Issues that can run in parallel in different repos. Put a hypothesis and how to verify it in the Issue when uncertain.
 4. Also create an Issue when a PoC result changes the plan (for example the KCL or runtime decision).
-5. If nothing useful remains, comment "queue empty and goal reached or blocked" on the `Runner status` Issue and stop.
+5. If nothing useful remains, comment "queue empty and goal reached or blocked" on the `Runner status` Issue (fleetr-project/fleetr#231) and stop.
 6. Do not implement in a planning run.
 
 ## Heartbeat and circuit breaker (unattended operation)
-A single tracking Issue titled `Runner status` in `fleetr-project/fleetr` (label `phase:0`, never closed) is the human's dashboard.
+A single tracking Issue titled `Runner status` in `fleetr-project/fleetr` (fleetr-project/fleetr#231, label `phase:0`, never closed) is the human's dashboard. It succeeds the previous `Runner status` Issue, which reached GitHub's 2500-comment limit and no longer accepts comments; the previous Issue is kept as the historical dashboard.
 - **Heartbeat**: at the end of EVERY run, including runs that stop early, comment one line on it: `<UTC time> | reviewed=<repo#pr:merged|fix|-, ...> | implemented=<repo#n:pr-opened|pr-updated|blocked|-> | planned=<count|-> | result=<progress|blocked|queue-empty|halted|error> | <short note>`. A run that cannot reach GitHub at all cannot comment; that silence is itself the signal.
-- **Circuit breaker**: before any work, read the last 3 heartbeats. If all 3 have result `blocked` or `error`, add the `halt` label to the `Runner status` Issue, comment why, and stop.
+- **Circuit breaker**: before any work, read the last 3 heartbeats. If all 3 have result `blocked` or `error`, add the `halt` label to the `Runner status` Issue (fleetr-project/fleetr#231), comment why, and stop.
 - **Sanity stop**: before touching a repo, run `scripts/check.sh` on its fresh `main` (only the repos this run touches, not all of them). If it fails, do not build on it: fix it directly on `main` if the fix is trivial (formatting, a toolchain lint), otherwise open one `status:todo` Issue "Fix broken main in <repo>" (`phase:0`, `source:review`) unless one exists, and skip that repo for this run.
 - **Quality floor for review**: the reviewer asks for changes when new logic has no test that would fail on a wrong implementation, or when acceptance criteria only run the check script for a non-trivial feature.
 
 ## Bounds
 - Per run: at most 2 reviews (3 in `mode=reviewer`), 1 implementation, and 1 planning batch; the schedule provides the loop.
 - Never create more than 5 Issues per run.
-- A repo that does not exist yet is created by a human. Do not plan work into it; list the needed repo on the `Runner status` Issue. Do not start work that needs a new GitHub repo, secrets, or paid services; mark `status:blocked` and say what the human must do.
+- A repo that does not exist yet is created by a human. Do not plan work into it; list the needed repo on the `Runner status` Issue (fleetr-project/fleetr#231). Do not start work that needs a new GitHub repo, secrets, or paid services; mark `status:blocked` and say what the human must do.
 - Destructive or outward-facing actions (force-push, deleting repos or branches, publishing releases, changing org or repo settings) are never done by the runner. Merged `runner/*` branches are left for a human to clean up.
 - Unverified claims are written as "hypothesis" with a verification method (RULES.md #7).
 - If the same Issue is blocked twice, stop retrying it and let the human decide.
