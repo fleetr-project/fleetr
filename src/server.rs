@@ -128,10 +128,10 @@ impl Tls {
     }
 
     /// Present `leaf` from the next handshake on, in both directions.
-    /// In-flight handshakes keep the leaf they started with.
-    // shortcut: no automatic renewal timer yet; a renewed leaf is issued with
-    // `fleetr pki issue` and swapped in by whoever owns this `Tls`. Revisit
-    // when leaf lifetimes get short enough that manual renewal is a burden.
+    /// In-flight handshakes keep the leaf they started with. Renewal is an
+    /// operator action (`fleetr pki issue` rewrites the leaf file); the
+    /// server and agent entry points poll that file with
+    /// `creds::LeafReloader` and call this when it changes (fleetr#219).
     pub fn swap_leaf(&self, leaf: &Leaf) -> Result<(), fleetr_pki::Error> {
         self.leaf.swap(leaf)
     }

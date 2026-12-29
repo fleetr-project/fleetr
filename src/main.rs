@@ -7,7 +7,7 @@ use fleetr::{agent, backup, controller, creds, ctl, dev, peer, server};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 // Link every crate repo so a broken dependency fails this build.
 use fleetr_ctl as _;
@@ -449,6 +449,22 @@ async fn shutdown_signal() {
     }
 }
 
+/// One leaf-reload poll for a long-running server/agent (fleetr#219): a
+/// leaf renewed on disk by `fleetr pki issue` is hot-swapped into the live
+/// TLS configs; a bad replacement keeps the current leaf and is logged
+/// once per distinct bad content.
+fn poll_leaf(reloader: &mut creds::LeafReloader, tls: &server::Tls, who: &str) {
+    match reloader.poll(SystemTime::now(), |leaf| tls.swap_leaf(leaf)) {
+        creds::LeafReload::Swapped { serial } => {
+            eprintln!("fleetr {who}: renewed leaf swapped in (serial {serial})");
+        }
+        creds::LeafReload::Rejected(why) => {
+            eprintln!("fleetr {who}: keeping current leaf, renewed leaf rejected: {why}");
+        }
+        creds::LeafReload::Unchanged | creds::LeafReload::AlreadyRejected => {}
+    }
+}
+
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("fleetr: {msg}");
     std::process::exit(1);
@@ -526,6 +542,9 @@ async fn main() {
             cfg.service_network = service_network;
             cfg.raft_heal = a.raft_heal;
             cfg.evacuate = a.evacuate;
+            // Shares the leaf resolver with the running node, so the
+            // reload poll below swaps into its live configs.
+            let tls_reload = tls.clone();
             let mut running = server::start(cfg, tls, a.api_addr, a.peer_addr)
                 .await
                 .unwrap_or_else(|e| fail(format!("start: {e}")));
@@ -536,12 +555,24 @@ async fn main() {
             // SIGINT/SIGTERM stop gracefully so the shutdown flush
             // records the last window's coalesced RBAC denials
             // (docs/rbac.md section 4, fleetr#168); a task ending on
-            // its own takes the same path.
-            tokio::select! {
-                _ = shutdown_signal() => {
-                    eprintln!("fleetr server {}: stopping", running.id);
+            // its own takes the same path. Between those, poll the leaf
+            // file so a renewal written by `fleetr pki issue` is
+            // hot-swapped without a restart (fleetr#219); `wait` is
+            // cancellation-safe, so racing it again each poll is fine.
+            let mut reloader = creds::LeafReloader::new(&a.creds, &identity);
+            let mut reload = tokio::time::interval(creds::LEAF_RELOAD_INTERVAL);
+            reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let shutdown = shutdown_signal();
+            tokio::pin!(shutdown);
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        eprintln!("fleetr server {}: stopping", running.id);
+                        break;
+                    }
+                    _ = running.wait() => break,
+                    _ = reload.tick() => poll_leaf(&mut reloader, &tls_reload, "server"),
                 }
-                _ = running.wait() => {}
             }
             running.shutdown().await;
         }
@@ -566,6 +597,7 @@ async fn main() {
             let leaf = creds::read_leaf(&a.creds, &a.node)
                 .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.node)));
             let tls = server::Tls::new(&ca, &leaf).unwrap_or_else(|e| fail(e));
+            let mut reloader = creds::LeafReloader::new(&a.creds, &a.node);
             let cfg = agent::AgentConfig {
                 node: a.node,
                 servers: a.servers,
@@ -586,23 +618,39 @@ async fn main() {
                 service_cidr: a.service_cidr,
                 nat_egress: !a.no_nat_egress,
             };
-            match a.runtime {
-                RuntimeKind::Fake => {
-                    let rt = fleetr_agent::sync::fake::FakeRuntime::default();
-                    agent::run(cfg, tls, rt, server::now_ms).await;
-                }
-                RuntimeKind::Oci => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let rt = oci_runtime::OciRuntime::new(&a.state_dir)
-                            .unwrap_or_else(|e| fail(format!("runtime: {e}")));
+            // Poll the leaf file alongside the agent loop so a renewal
+            // written by `fleetr pki issue` is hot-swapped without a
+            // restart (fleetr#219). The agent handles its own stop
+            // signals inside `run`; this loop only adds the poll.
+            let tls_reload = tls.clone();
+            let run = async move {
+                match a.runtime {
+                    RuntimeKind::Fake => {
+                        let rt = fleetr_agent::sync::fake::FakeRuntime::default();
                         agent::run(cfg, tls, rt, server::now_ms).await;
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = &a.state_dir;
-                        unreachable!("oci_unsupported_error rejected --runtime oci above");
+                    RuntimeKind::Oci => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let rt = oci_runtime::OciRuntime::new(&a.state_dir)
+                                .unwrap_or_else(|e| fail(format!("runtime: {e}")));
+                            agent::run(cfg, tls, rt, server::now_ms).await;
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = &a.state_dir;
+                            unreachable!("oci_unsupported_error rejected --runtime oci above");
+                        }
                     }
+                }
+            };
+            tokio::pin!(run);
+            let mut reload = tokio::time::interval(creds::LEAF_RELOAD_INTERVAL);
+            reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = &mut run => break,
+                    _ = reload.tick() => poll_leaf(&mut reloader, &tls_reload, "agent"),
                 }
             }
         }

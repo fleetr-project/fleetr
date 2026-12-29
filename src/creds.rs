@@ -5,8 +5,12 @@
 //! certificate `ca.der`, and writes one leaf per identity (`<identity>.leaf`,
 //! [`Leaf::to_pem`], mode 0600). Because the CA is stored, `fleetr pki issue`
 //! can add or renew a leaf later from `ca.pem` without touching existing leaves
-//! or restarting every process; a running process picks a renewed leaf up
-//! through its [`fleetr_pki::LeafResolver`] (see `server::Tls`).
+//! or restarting every process; a running server or agent polls its own leaf
+//! file ([`LeafReloader`], every [`LEAF_RELOAD_INTERVAL`]) and hot-swaps a
+//! renewed leaf into its live TLS configs through
+//! [`fleetr_pki::LeafResolver`] (see `server::Tls`). Renewal stays an
+//! operator action that writes the file: nothing here re-issues from the CA,
+//! so a node holding only its leaf and `ca.der` keeps working.
 //!
 //! The CA key at rest is unencrypted (the decision documented on
 //! [`fleetr_pki::Ca`]): keep `ca.pem` on a trusted host only, and do not copy
@@ -14,8 +18,9 @@
 
 use fleetr_pki::{Ca, Leaf, Usage};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use sha2::{Digest, Sha256};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn bad(msg: &str) -> io::Error {
@@ -125,16 +130,138 @@ pub fn read_ca_key(dir: &Path) -> io::Result<Ca> {
     Ca::from_pem(&text).map_err(other)
 }
 
-pub fn read_leaf(dir: &Path, identity: &str) -> io::Result<Leaf> {
-    let bytes = std::fs::read(leaf_path(dir, identity)?)?;
+fn parse_leaf(bytes: &[u8]) -> io::Result<Leaf> {
     // Current format is PEM text; fall back to the pre-PEM binary bundle so
     // older credential directories keep working (see `encode_leaf`).
-    if let Ok(text) = std::str::from_utf8(&bytes) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
         if let Ok(leaf) = Leaf::from_pem(text) {
             return Ok(leaf);
         }
     }
-    decode_leaf(&bytes)
+    decode_leaf(bytes)
+}
+
+pub fn read_leaf(dir: &Path, identity: &str) -> io::Result<Leaf> {
+    parse_leaf(&std::fs::read(leaf_path(dir, identity)?)?)
+}
+
+/// How often a long-running process re-reads its leaf file for a renewal
+/// written by `fleetr pki issue`. Renewal is an operator action taken well
+/// before expiry, so a coarse poll is plenty; the file is small.
+pub const LEAF_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Outcome of one [`LeafReloader::poll`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeafReload {
+    /// The file still holds the leaf already in use; nothing was swapped.
+    Unchanged,
+    /// A renewed leaf was swapped in; carries its serial.
+    Swapped { serial: u128 },
+    /// The file changed but was not usable (unreadable, unparsable, wrong
+    /// identity, expired, or the swap itself failed). The current leaf
+    /// stays in use. Returned once per distinct bad content, so the caller
+    /// can log it without spamming once per poll.
+    Rejected(String),
+    /// The same bad content as the previous poll; already reported.
+    AlreadyRejected,
+}
+
+/// What was last rejected, so an identical failure is reported once.
+/// Unreadable is keyed by the error kind: a file that stays missing is one
+/// failure, while a later permission error is a new one.
+#[derive(PartialEq, Eq)]
+enum Rejected {
+    Unreadable(io::ErrorKind),
+    Content([u8; 32]),
+}
+
+/// Polls `<identity>.leaf` in a credentials directory and swaps a renewed
+/// leaf into the caller's live TLS configs (fleetr#219). Change detection
+/// compares a SHA-256 of the file content, not mtime, so a same-mtime
+/// rewrite is still picked up. A bad replacement never takes TLS down: the
+/// current leaf keeps being presented and the next distinct content is
+/// retried.
+pub struct LeafReloader {
+    dir: PathBuf,
+    identity: String,
+    /// Hash of the content currently in use, seeded from the file at
+    /// construction (the leaf the process started with).
+    in_use: Option<[u8; 32]>,
+    rejected: Option<Rejected>,
+}
+
+impl LeafReloader {
+    pub fn new(dir: &Path, identity: &str) -> LeafReloader {
+        let in_use = leaf_path(dir, identity)
+            .and_then(std::fs::read)
+            .ok()
+            .map(|bytes| Sha256::digest(&bytes).into());
+        LeafReloader {
+            dir: dir.to_path_buf(),
+            identity: identity.to_string(),
+            in_use,
+            rejected: None,
+        }
+    }
+
+    /// Re-read the leaf file once. On a usable change, `swap` installs the
+    /// new leaf (in production `server::Tls::swap_leaf`); only a successful
+    /// swap marks the content in use.
+    pub fn poll<E: std::fmt::Display>(
+        &mut self,
+        now: SystemTime,
+        swap: impl FnOnce(&Leaf) -> Result<(), E>,
+    ) -> LeafReload {
+        let bytes = match leaf_path(&self.dir, &self.identity).and_then(std::fs::read) {
+            Ok(bytes) => bytes,
+            Err(e) => return self.reject(Rejected::Unreadable(e.kind()), e.to_string()),
+        };
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        if self.in_use == Some(hash) {
+            // Back to (or still on) the leaf in use: a later bad write,
+            // even one identical to an earlier rejection, reports afresh.
+            self.rejected = None;
+            return LeafReload::Unchanged;
+        }
+        let leaf = match parse_leaf(&bytes) {
+            Ok(leaf) => leaf,
+            Err(e) => return self.reject(Rejected::Content(hash), e.to_string()),
+        };
+        if leaf.identity != self.identity {
+            return self.reject(
+                Rejected::Content(hash),
+                format!(
+                    "leaf is for identity {:?}, not {:?}",
+                    leaf.identity, self.identity
+                ),
+            );
+        }
+        if leaf.not_after <= now {
+            return self.reject(
+                Rejected::Content(hash),
+                format!("leaf for {:?} is already expired", self.identity),
+            );
+        }
+        match swap(&leaf) {
+            Ok(()) => {
+                self.in_use = Some(hash);
+                self.rejected = None;
+                LeafReload::Swapped {
+                    serial: leaf.serial,
+                }
+            }
+            Err(e) => self.reject(Rejected::Content(hash), e.to_string()),
+        }
+    }
+
+    fn reject(&mut self, key: Rejected, why: String) -> LeafReload {
+        if self.rejected.as_ref() == Some(&key) {
+            LeafReload::AlreadyRejected
+        } else {
+            self.rejected = Some(key);
+            LeafReload::Rejected(why)
+        }
+    }
 }
 
 /// Write a file only its owner can read: it holds a private key.
@@ -309,6 +436,128 @@ mod tests {
         assert_eq!(back.cert, leaf.cert);
         assert_eq!(back.key.secret_pkcs8_der(), leaf.key.secret_pkcs8_der());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reloader wired to a real `Tls` the way `main` wires it, recording
+    /// every serial actually swapped in. If the poll/reload wiring stopped
+    /// calling the swap, `swapped` would stay empty and these tests fail.
+    struct Harness {
+        dir: std::path::PathBuf,
+        tls: crate::server::Tls,
+        reloader: LeafReloader,
+        swapped: Vec<u128>,
+    }
+
+    impl Harness {
+        fn new(tag: &str) -> Harness {
+            let dir = temp_dir(tag);
+            init(
+                &dir,
+                &["node-1".into(), "node-2".into()],
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+            let leaf = read_leaf(&dir, "node-1").unwrap();
+            let tls = crate::server::Tls::new(&read_ca(&dir).unwrap(), &leaf).unwrap();
+            let reloader = LeafReloader::new(&dir, "node-1");
+            Harness {
+                dir,
+                tls,
+                reloader,
+                swapped: Vec::new(),
+            }
+        }
+
+        fn poll(&mut self) -> LeafReload {
+            let tls = &self.tls;
+            let swapped = &mut self.swapped;
+            self.reloader.poll(SystemTime::now(), |leaf| {
+                tls.swap_leaf(leaf)?;
+                swapped.push(leaf.serial);
+                Ok::<(), fleetr_pki::Error>(())
+            })
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn reloader_swaps_a_renewed_leaf_and_ignores_an_unchanged_file() {
+        let mut h = Harness::new("reload-swap");
+        // Unchanged since startup: no swap.
+        assert_eq!(h.poll(), LeafReload::Unchanged);
+        assert!(h.swapped.is_empty());
+
+        let renewed = issue(&h.dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        assert_eq!(
+            h.poll(),
+            LeafReload::Swapped {
+                serial: renewed.serial
+            }
+        );
+        assert_eq!(h.swapped, [renewed.serial], "new leaf presented");
+        // The same content again does not re-swap.
+        assert_eq!(h.poll(), LeafReload::Unchanged);
+        assert_eq!(h.swapped, [renewed.serial]);
+    }
+
+    #[test]
+    fn reloader_keeps_the_old_leaf_on_an_invalid_replacement_and_reports_it_once() {
+        let mut h = Harness::new("reload-invalid");
+        std::fs::write(h.dir.join("node-1.leaf"), b"truncated write").unwrap();
+        assert!(
+            matches!(h.poll(), LeafReload::Rejected(_)),
+            "invalid leaf rejected, loop not errored"
+        );
+        assert!(h.swapped.is_empty(), "old leaf stays in use");
+        assert_eq!(h.poll(), LeafReload::AlreadyRejected, "logged once");
+        // Different bad content is a new report.
+        std::fs::write(h.dir.join("node-1.leaf"), b"still bad, differently").unwrap();
+        assert!(matches!(h.poll(), LeafReload::Rejected(_)));
+        // A later valid renewal is picked up.
+        let renewed = issue(&h.dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        assert_eq!(
+            h.poll(),
+            LeafReload::Swapped {
+                serial: renewed.serial
+            }
+        );
+    }
+
+    #[test]
+    fn reloader_rejects_wrong_identity_expired_and_missing_leaves() {
+        let mut h = Harness::new("reload-reject");
+        // Another identity's leaf in this process's file.
+        std::fs::copy(h.dir.join("node-2.leaf"), h.dir.join("node-1.leaf")).unwrap();
+        match h.poll() {
+            LeafReload::Rejected(why) => assert!(why.contains("node-2"), "{why}"),
+            other => panic!("wrong identity must be rejected, got {other:?}"),
+        }
+        // An already-expired leaf for the right identity.
+        let ca = read_ca_key(&h.dir).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(7200);
+        let expired = ca.issue("node-1", past, Duration::from_secs(3600)).unwrap();
+        std::fs::write(h.dir.join("node-1.leaf"), expired.to_pem()).unwrap();
+        match h.poll() {
+            LeafReload::Rejected(why) => assert!(why.contains("expired"), "{why}"),
+            other => panic!("expired leaf must be rejected, got {other:?}"),
+        }
+        // Missing file: reported once, then quiet, and recovery swaps.
+        std::fs::remove_file(h.dir.join("node-1.leaf")).unwrap();
+        assert!(matches!(h.poll(), LeafReload::Rejected(_)));
+        assert_eq!(h.poll(), LeafReload::AlreadyRejected);
+        assert!(h.swapped.is_empty(), "old leaf kept throughout");
+        let renewed = issue(&h.dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        assert_eq!(
+            h.poll(),
+            LeafReload::Swapped {
+                serial: renewed.serial
+            }
+        );
     }
 
     #[test]
