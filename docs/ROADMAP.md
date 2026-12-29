@@ -61,6 +61,7 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Registry client, OCI layout unpack | fleetr-runtime | runtime#15 |
 | Packaging/templating, release distribution | fleetr | f#34 |
 | Pod-to-Pod mTLS | fleetr-pki | pki#6, pki#7 |
+| Shortcut follow-ups: poison log writer on failed truncate, percent-decoded Ingress path matching, accept-error backoff, linear log-overlap alignment, GNU.sparse 1.0 unpack | fleetr-agent/fleetr/fleetr-api/fleetr-ctl/fleetr-runtime | agent#35, f#210, api#102, ctl#67, runtime#55 |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |
