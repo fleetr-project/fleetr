@@ -50,7 +50,7 @@ impl NetClient {
         let mut last = ClientError::Transport("no API server configured".into());
         for c in &self.servers {
             match self.handle.block_on(f(c.clone())) {
-                Err(e @ (ClientError::Transport(_) | ClientError::Unavailable(_))) => last = e,
+                Err(e) if fails_over(&e) => last = e,
                 Err(e) => return Err(convert(e)),
                 Ok(v) => return Ok(v),
             }
@@ -59,11 +59,31 @@ impl NetClient {
     }
 }
 
+/// Whether a failed call should fail over to the next server: the server
+/// never answered (`Transport`, `Timeout`) or could not serve it
+/// (`Unavailable`). An API refusal is an answer and does not fail over.
+/// `Timeout` used to arrive as `Transport` (fleetr-api#104), so it must
+/// fail over to keep the pre-#104 behavior.
+fn fails_over(e: &ClientError) -> bool {
+    matches!(
+        e,
+        ClientError::Transport(_) | ClientError::Unavailable(_) | ClientError::Timeout(_)
+    )
+}
+
+/// Whether the server never answered at all (`Transport`, `Timeout`).
+/// `logs` and `top` fail over only then: an `Unavailable` there is the
+/// route's answer, not a reason to retry the next server.
+fn no_answer(e: &ClientError) -> bool {
+    matches!(e, ClientError::Transport(_) | ClientError::Timeout(_))
+}
+
 fn convert(e: ClientError) -> Error {
     match e {
         ClientError::Api(e) => Error::Api(e),
         ClientError::BadRequest(m) => Error::Manifest(format!("bad request: {m}")),
         ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
+        ClientError::Timeout(d) => Error::Manifest(format!("request timed out after {d:?}")),
         ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
         ClientError::Forbidden(m) => Error::Manifest(match denial_hint(&m) {
             Some(hint) => format!("permission denied: {m}\n{hint}"),
@@ -398,8 +418,9 @@ impl Client for NetClient {
     fn logs(&self, pod: &str, query: &LogQuery) -> Result<String, Error> {
         // Not `try_each`: an `Unavailable` here is the route's answer (Pod not
         // scheduled, agent unreachable, logs reclaimed), and retrying it on the
-        // next server would only repeat the same agent fetch. Only a transport
-        // failure (this server never answered) fails over.
+        // next server would only repeat the same agent fetch. Only a
+        // no-answer failure (transport or timeout: this server never
+        // answered) fails over.
         let mut last = ClientError::Transport("no API server configured".into());
         for c in &self.servers {
             let pod = pod.to_string();
@@ -408,7 +429,7 @@ impl Client for NetClient {
                 .handle
                 .block_on(async move { c.pod_logs_query(&pod, &query).await })
             {
-                Err(e @ ClientError::Transport(_)) => last = e,
+                Err(e) if no_answer(&e) => last = e,
                 Err(e) => return Err(convert(e)),
                 Ok(v) => return Ok(v),
             }
@@ -423,7 +444,7 @@ impl Client for NetClient {
         for c in &self.servers {
             let query = *query;
             match self.handle.block_on(async move { c.metrics(&query).await }) {
-                Err(e @ ClientError::Transport(_)) => last = e,
+                Err(e) if no_answer(&e) => last = e,
                 Err(e) => return Err(convert(e)),
                 Ok(v) => return Ok(v),
             }
@@ -448,7 +469,7 @@ impl Client for NetClient {
         let mut last = ClientError::Transport("no API server configured".into());
         for c in &self.servers {
             match self.handle.block_on(collect_watch(c.clone(), kind, after)) {
-                Err(e @ (ClientError::Transport(_) | ClientError::Unavailable(_))) => last = e,
+                Err(e) if fails_over(&e) => last = e,
                 Err(e) => return Err(convert(e)),
                 Ok(v) => return Ok(v),
             }
@@ -967,6 +988,27 @@ mod tests {
                 "message: {message}"
             );
         }
+    }
+
+    /// A request timeout fails over like the transport error it used to
+    /// be (fleetr-api#104): at the general sites and at the no-answer-only
+    /// `logs`/`top` sites, while an `Unavailable` still does not fail
+    /// over at the latter and an API refusal never does. `convert` names
+    /// the timeout duration. Fails if `Timeout` is dropped from either
+    /// predicate or mapped to a message without the duration.
+    #[test]
+    fn timeout_fails_over_and_convert_names_the_duration() {
+        let timeout = ClientError::Timeout(Duration::from_secs(5));
+        assert!(fails_over(&timeout));
+        assert!(no_answer(&timeout));
+        assert!(fails_over(&ClientError::Transport("x".into())));
+        assert!(no_answer(&ClientError::Transport("x".into())));
+        assert!(fails_over(&ClientError::Unavailable("x".into())));
+        assert!(!no_answer(&ClientError::Unavailable("x".into())));
+        assert!(!fails_over(&ClientError::Forbidden("x".into())));
+        assert!(!no_answer(&ClientError::BadRequest("x".into())));
+        let err = convert(timeout);
+        assert_eq!(err.to_string(), "manifest: request timed out after 5s");
     }
 
     #[test]
