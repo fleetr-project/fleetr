@@ -72,7 +72,11 @@
 //! bounded prune keeps at most `MAX_CACHED_LAYOUT_IMAGES` of them,
 //! evicting least recently used first and never one a listed container
 //! uses. A tree whose inventory no longer matches its metadata
-//! (truncated or partially removed) is re-unpacked, never served.
+//! (truncated or partially removed) is re-unpacked, never served;
+//! when a listed container still uses the damaged tree, repair renames
+//! it aside (preserving its inode for the mounted lower layer) instead
+//! of deleting it, and the prune removes the aside copy once no listed
+//! container references that digest.
 
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::sync::RuntimeError;
@@ -108,6 +112,13 @@ const MAX_CACHED_LAYOUT_IMAGES: usize = 8;
 
 /// Metadata file inside a cached layout entry, beside its `rootfs/`.
 const LAYOUT_METADATA_FILE: &str = "metadata.json";
+
+/// Prefix of a damaged cached layout entry renamed aside by repair
+/// while a listed container still uses its tree:
+/// `.aside-<manifest-hex>-<unique>` under `.images/`. The prune
+/// removes an aside copy once no listed container references its
+/// digest, so asides cannot outlive the containers they protect.
+const LAYOUT_ASIDE_PREFIX: &str = ".aside-";
 
 /// The registry image cache lives under `<state_dir>/.image-cache/`
 /// (dot-prefixed like `.images`, so the adoption scan skips it).
@@ -399,6 +410,14 @@ fn is_manifest_hex(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The manifest hex of a well-formed repair aside directory name
+/// (see [`LAYOUT_ASIDE_PREFIX`]), or `None` for any other name.
+fn aside_manifest_hex(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(LAYOUT_ASIDE_PREFIX)?;
+    let (hex, unique) = rest.split_at_checked(64)?;
+    (is_manifest_hex(hex) && unique.starts_with('-') && unique.len() > 1).then_some(hex)
+}
+
 fn now_unix_nanos() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -550,9 +569,27 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(path)
 }
 
+/// Write the entry metadata atomically (temp file in the same
+/// directory, then rename, like `persist_specs`): a crash mid-write
+/// leaves the previous metadata, never a torn file the next start
+/// would treat as damage and repair.
 fn write_layout_metadata(entry: &Path, metadata: &CachedLayoutMetadata) -> std::io::Result<()> {
     let text = serde_json::to_string(metadata).map_err(std::io::Error::other)?;
-    std::fs::write(entry.join(LAYOUT_METADATA_FILE), text)
+    let tmp = entry.join(format!(
+        ".{LAYOUT_METADATA_FILE}.tmp-{}-{}",
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, entry.join(LAYOUT_METADATA_FILE))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The cached tree for `digest`, if a complete one is present: metadata
@@ -577,17 +614,19 @@ fn cached_layout(images_dir: &Path, digest: &str) -> Option<(PathBuf, ImageConfi
         return None;
     }
     metadata.last_used_unix_nanos = now_unix_nanos();
-    // Best effort: a failed stamp only skews prune order. A crash
-    // mid-rewrite corrupts the metadata, which the next start treats
-    // as a miss and repairs by re-unpacking.
+    // Best effort: a failed stamp only skews prune order. The write
+    // is atomic, so a crash mid-rewrite keeps the previous metadata
+    // instead of corrupting it into a spurious repair.
     let _ = write_layout_metadata(&entry, &metadata);
     Some((rootfs, metadata.config(), metadata.skipped_special_files))
 }
 
 /// Keep at most [`MAX_CACHED_LAYOUT_IMAGES`] cached layout trees,
 /// evicting least recently used first and never one in `referenced`
-/// (a listed container's rootfs lower layer). Best effort: a tree
-/// that cannot be removed stays and is retried on the next prune.
+/// (a listed container's rootfs lower layer). Repair aside copies
+/// (see [`LAYOUT_ASIDE_PREFIX`]) are removed as soon as their digest
+/// is no longer referenced, regardless of the bound. Best effort: a
+/// tree that cannot be removed stays and is retried on the next prune.
 fn prune_layout_cache(images_dir: &Path, referenced: &BTreeSet<String>) {
     let Ok(read) = std::fs::read_dir(images_dir) else {
         return;
@@ -596,6 +635,12 @@ fn prune_layout_cache(images_dir: &Path, referenced: &BTreeSet<String>) {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(hex) = aside_manifest_hex(&name) {
+                if !referenced.contains(&format!("sha256:{hex}")) {
+                    let _ = remove_tree(&entry.path());
+                }
+                return None;
+            }
             if !is_manifest_hex(&name) || !entry.path().is_dir() {
                 return None;
             }
@@ -671,9 +716,30 @@ fn ensure_layout_image(
     write_layout_metadata(&tmp, &metadata)
         .map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
     let entry = images_dir.join(&hex);
+    // The damaged entry the cache check rejected, if any. When a
+    // listed container still uses its tree as a rootfs lower layer,
+    // deleting it in place would pull files out from under that
+    // container: rename it aside instead (the inode, and with it the
+    // mounted lower layer, survives) and let the prune remove the
+    // aside copy once the digest is unreferenced. Unreferenced, the
+    // damaged entry is simply deleted.
+    let mut aside: Option<PathBuf> = None;
     if entry.exists() {
-        // The damaged entry the cache check rejected.
-        remove_tree(&entry).map_err(|e| format!("unpack oci-layout {}: {e}", layout.display()))?;
+        if referenced.contains(&digest) {
+            let path = images_dir.join(format!(
+                "{LAYOUT_ASIDE_PREFIX}{hex}-{}-{}",
+                std::process::id(),
+                now_unix_nanos()
+            ));
+            if let Err(e) = std::fs::rename(&entry, &path) {
+                let _ = remove_tree(&tmp);
+                return Err(format!("unpack oci-layout {}: {e}", layout.display()));
+            }
+            aside = Some(path);
+        } else if let Err(e) = remove_tree(&entry) {
+            let _ = remove_tree(&tmp);
+            return Err(format!("unpack oci-layout {}: {e}", layout.display()));
+        }
     }
     if let Err(e) = std::fs::rename(&tmp, &entry) {
         let _ = remove_tree(&tmp);
@@ -681,6 +747,13 @@ fn ensure_layout_image(
         if let Some((rootfs, config, skipped)) = cached_layout(&images_dir, &digest) {
             prune_layout_cache(&images_dir, &keep);
             return Ok((rootfs, config, skipped, digest));
+        }
+        // Restore the damaged entry so the state is as it was found;
+        // the aside copy must not be orphaned by a failed repair.
+        if let Some(path) = &aside {
+            if !entry.exists() {
+                let _ = std::fs::rename(path, &entry);
+            }
         }
         return Err(format!("unpack oci-layout {}: {e}", layout.display()));
     }
@@ -905,7 +978,11 @@ impl<R> OciRuntime<R> {
             if let Ok(entries) = std::fs::read_dir(&images_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if is_manifest_hex(&name) {
+                    // Cache entries and repair aside copies stay: the
+                    // prune below removes asides no adopted container
+                    // references, and deleting one here would pull
+                    // the tree from under an adopted container.
+                    if is_manifest_hex(&name) || aside_manifest_hex(&name).is_some() {
                         continue;
                     }
                     if name.starts_with(".tmp-") || !listed.contains(&name) {
@@ -2204,6 +2281,87 @@ mod tests {
         std::fs::remove_file(rootfs.parent().unwrap().join(LAYOUT_METADATA_FILE)).unwrap();
         rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oci_layout_repair_preserves_the_tree_of_a_running_container() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = specs_dir("oci-cache-repair-in-use");
+        let layout = layout_fixture(&dir, serde_json::json!({ "Entrypoint": ["/w"] }));
+        let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
+        let wanted = oci_spec(&layout);
+        rt.start(&key(), &wanted, true).unwrap();
+        let rootfs = rt.rt.started[0].rootfs.clone();
+        let running_inode = std::fs::metadata(rootfs.join("w")).unwrap().ino();
+
+        // Damage the cache entry while the first container is still
+        // running on its tree (corrupt metadata, as a crash during a
+        // non-atomic stamp rewrite would leave). The second start
+        // must repair by re-unpacking without deleting or replacing
+        // the tree under the running container.
+        std::fs::write(
+            rootfs.parent().unwrap().join(LAYOUT_METADATA_FILE),
+            "not json",
+        )
+        .unwrap();
+        rt.start(&key2(), &wanted, true).unwrap();
+        assert_eq!(rt.rt.started[1].rootfs, rootfs, "fresh tree in place");
+        assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
+        // The damaged entry was renamed aside, inode preserved, not
+        // deleted: the running container's lower layer is intact.
+        let asides: Vec<PathBuf> = std::fs::read_dir(dir.join(IMAGES_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|path| {
+                aside_manifest_hex(&path.file_name().unwrap().to_string_lossy()).is_some()
+            })
+            .collect();
+        assert_eq!(asides.len(), 1, "one aside copy kept for the runner");
+        let aside_w = asides[0].join("rootfs").join("w");
+        assert_eq!(std::fs::metadata(&aside_w).unwrap().ino(), running_inode);
+        assert_eq!(std::fs::read(&aside_w).unwrap(), b"binary-bytes");
+
+        // Stopping the first container is not enough: the second
+        // still references the digest, so the aside copy stays. Once
+        // the last referrer stops, the prune removes it.
+        rt.stop(&key()).unwrap();
+        assert!(aside_w.exists(), "aside kept while digest referenced");
+        rt.stop(&key2()).unwrap();
+        assert!(!asides[0].exists(), "aside pruned once unreferenced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_metadata_write_is_atomic_and_leaves_no_temp() {
+        let dir = specs_dir("oci-metadata-atomic");
+        let entry = dir.join("entry");
+        std::fs::create_dir_all(&entry).unwrap();
+        let metadata = |last_used: u64| CachedLayoutMetadata {
+            manifest_digest: format!("sha256:{}", "a".repeat(64)),
+            entrypoint: vec!["/w".into()],
+            cmd: Vec::new(),
+            env: Vec::new(),
+            working_dir: String::new(),
+            skipped_special_files: 0,
+            entries: 1,
+            bytes: 2,
+            last_used_unix_nanos: last_used,
+        };
+        write_layout_metadata(&entry, &metadata(1)).unwrap();
+        // Overwriting (the last-used stamp refresh) replaces the file
+        // whole and leaves no temp file behind.
+        write_layout_metadata(&entry, &metadata(2)).unwrap();
+        let text = std::fs::read_to_string(entry.join(LAYOUT_METADATA_FILE)).unwrap();
+        let parsed: CachedLayoutMetadata = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.last_used_unix_nanos, 2);
+        let names: Vec<String> = std::fs::read_dir(&entry)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [LAYOUT_METADATA_FILE]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
