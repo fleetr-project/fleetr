@@ -1506,6 +1506,7 @@ mod tests {
                     idle_after_seconds: 60,
                     wake_replicas: 1,
                 }),
+                rollout: None,
             },
             status,
         }

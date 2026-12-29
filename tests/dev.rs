@@ -33,6 +33,7 @@ fn deployment() -> Deployment {
         spec: DeploymentSpec {
             replicas: 2,
             scale_to_zero: None,
+            rollout: None,
             selector: labels.clone(),
             template: PodTemplate {
                 labels,
