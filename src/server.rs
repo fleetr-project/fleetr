@@ -183,12 +183,16 @@ impl Tls {
 /// arrive just before this observation, so silence of exactly one
 /// window is still healthy).
 ///
-/// Signals the server cannot observe yet are fed as absent/false,
-/// never fabricated:
-/// shortcut: `latency_ticks` is `None` (Append round trips are not
-/// timed; silence is reported through `missed_heartbeats` instead),
-/// and `disk_error` / `snapshot_inconsistent` are `false` (peers do
-/// not report either; revisit when a peer health message exists).
+/// `latency_ticks` is the most recent measured Append round trip
+/// per peer (fleetr#224): the tick the latest Append was sent to the
+/// peer against the tick its `AppendResp` arrived. A peer with no
+/// completed round trip under this leader reports `None`, never a
+/// fabricated value; silence is reported through `missed_heartbeats`.
+/// Signals the server cannot observe yet are fed as false, never
+/// fabricated:
+/// shortcut: `disk_error` / `snapshot_inconsistent` are `false`
+/// (peers do not report either; revisit when a peer health message
+/// exists).
 ///
 /// Only the leader observes and proposes. Losing leadership resets
 /// the monitor and the response table, so a re-elected leader starts
@@ -205,6 +209,12 @@ struct HealDriver {
     /// Last `AppendResp` per peer: (tick it arrived, highest match
     /// index a successful response reported).
     last_resp: BTreeMap<NodeId, (u64, Index)>,
+    /// Tick the latest Append was sent to each peer, awaiting its
+    /// `AppendResp`. Consumed by the first response after the send,
+    /// so a response with no Append in flight measures nothing.
+    append_sent: BTreeMap<NodeId, u64>,
+    /// Most recent measured Append round trip per peer, in ticks.
+    latency: BTreeMap<NodeId, u64>,
 }
 
 impl HealDriver {
@@ -215,10 +225,22 @@ impl HealDriver {
             tick: 0,
             was_leader: false,
             last_resp: BTreeMap::new(),
+            append_sent: BTreeMap::new(),
+            latency: BTreeMap::new(),
         }
     }
 
+    /// Record an Append (heartbeat or entries) sent to `to` at the
+    /// current tick, replacing any earlier unanswered send: the next
+    /// response is timed against the latest send.
+    fn note_append(&mut self, to: NodeId) {
+        self.append_sent.insert(to, self.tick);
+    }
+
     fn note_response(&mut self, from: NodeId, success: bool, index: Index) {
+        if let Some(sent) = self.append_sent.remove(&from) {
+            self.latency.insert(from, self.tick.saturating_sub(sent));
+        }
         let entry = self.last_resp.entry(from).or_insert((self.tick, 0));
         entry.0 = self.tick;
         if success {
@@ -239,6 +261,11 @@ impl HealDriver {
     ) -> Option<(HealAction, Observation)> {
         self.tick += 1;
         if !is_leader {
+            // Timing only counts under this leader: drop it on every
+            // non-leader tick so a send noted while following (or by
+            // a previous leader) can never pair with a later response.
+            self.append_sent.clear();
+            self.latency.clear();
             if self.was_leader {
                 self.monitor = HealthMonitor::new(HealConfig::default());
                 self.last_resp.clear();
@@ -268,6 +295,8 @@ impl HealDriver {
         // same fresh baseline as at election time, once; members that
         // left are forgotten so the table stays membership-sized.
         self.last_resp.retain(|id, _| membership.contains(*id));
+        self.append_sent.retain(|id, _| membership.contains(*id));
+        self.latency.retain(|id, _| membership.contains(*id));
         for id in membership
             .all_voters()
             .into_iter()
@@ -277,6 +306,18 @@ impl HealDriver {
                 self.last_resp.entry(id).or_insert((self.tick, 0));
             }
         }
+        let obs = self.observation(self_id, membership, commit, last_index);
+        self.monitor.observe(&obs).map(|action| (action, obs))
+    }
+
+    /// The observation fed to the monitor at the current tick.
+    fn observation(
+        &self,
+        self_id: NodeId,
+        membership: &Membership,
+        commit: Index,
+        last_index: Index,
+    ) -> Observation {
         let members = membership
             .all_voters()
             .into_iter()
@@ -297,8 +338,7 @@ impl HealDriver {
                     let silent = self.tick.saturating_sub(seen);
                     MemberHealth {
                         id,
-                        // shortcut: see the type-level note.
-                        latency_ticks: None,
+                        latency_ticks: self.latency.get(&id).copied(),
                         missed_heartbeats: u32::try_from(
                             silent.saturating_sub(self.window) / self.window,
                         )
@@ -310,14 +350,13 @@ impl HealDriver {
                 }
             })
             .collect();
-        let obs = Observation {
+        Observation {
             now: self.tick,
             leader: self_id,
             leader_commit: commit,
             membership: membership.clone(),
             members,
-        };
-        self.monitor.observe(&obs).map(|action| (action, obs))
+        }
     }
 }
 
@@ -344,6 +383,22 @@ impl Tracked {
             return Err(io::Error::other("node stopped"));
         }
         Ok(())
+    }
+
+    /// Time every Append this call sends (fleetr#224): the heal
+    /// driver stamps the send tick per peer and pairs it with the
+    /// peer's next `AppendResp` in `receive`.
+    fn note_appends(&mut self, out: &Out) {
+        let Some(driver) = &mut self.heal else {
+            return;
+        };
+        for env in &out.messages {
+            if let Body::Raft(m) = &env.body {
+                if matches!(m.body, fleetr_raft::Body::Append { .. }) {
+                    driver.note_append(m.to);
+                }
+            }
+        }
     }
 
     fn publish(&self) {
@@ -453,19 +508,27 @@ fn merge_out(out: &mut Out, more: Out) {
 impl fleetr_api::cluster::Host for Tracked {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
         self.check()?;
-        self.member.submit(write)
+        let (req, out) = self.member.submit(write)?;
+        self.note_appends(&out);
+        Ok((req, out))
     }
     fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
         self.check()?;
-        self.member.submit_denial(record, at_ms)
+        let out = self.member.submit_denial(record, at_ms)?;
+        self.note_appends(&out);
+        Ok(out)
     }
     fn flush_denial_audit(&mut self) -> io::Result<Out> {
         self.check()?;
-        self.member.flush_denial_audit()
+        let out = self.member.flush_denial_audit()?;
+        self.note_appends(&out);
+        Ok(out)
     }
     fn read(&mut self) -> io::Result<(ReqId, Out)> {
         self.check()?;
-        self.member.read()
+        let (req, out) = self.member.read()?;
+        self.note_appends(&out);
+        Ok((req, out))
     }
     fn tick(&mut self) -> io::Result<Out> {
         self.check()?;
@@ -482,6 +545,7 @@ impl fleetr_api::cluster::Host for Tracked {
         merge_out(&mut out, seed);
         self.compact(&mut out);
         self.heal(&mut out)?;
+        self.note_appends(&out);
         self.publish();
         Ok(out)
     }
@@ -493,6 +557,9 @@ impl fleetr_api::cluster::Host for Tracked {
             }
         }
         let out = self.member.receive(env);
+        if let Ok(out) = &out {
+            self.note_appends(out);
+        }
         self.publish();
         out
     }
@@ -933,6 +1000,90 @@ mod tests {
             driver.note_response(3, true, 10);
             assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
         }
+    }
+
+    fn latency_of(driver: &HealDriver, m: &Membership, id: NodeId) -> Option<u64> {
+        driver
+            .observation(1, m, 10, 10)
+            .members
+            .iter()
+            .find(|member| member.id == id)
+            .and_then(|member| member.latency_ticks)
+    }
+
+    #[test]
+    fn heal_latency_is_the_measured_append_round_trip() {
+        // Window 20: observations at ticks 20, 40, ... Voter 2
+        // answers 15 ticks after each Append (slow but alive: its
+        // silence never reaches a missed heartbeat), voter 3 answers
+        // in the same tick, voter 4 never answers at all.
+        let mut driver = HealDriver::new(20);
+        let m = membership(&[1, 2, 3, 4], &[]);
+        let mut actions = Vec::new();
+        for _ in 0..3 {
+            driver.note_append(2);
+            driver.note_append(3);
+            driver.note_response(3, true, 10);
+            for _ in 0..15 {
+                assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+            }
+            driver.note_response(2, true, 10);
+            assert_eq!(latency_of(&driver, &m, 2), Some(15));
+            assert_eq!(latency_of(&driver, &m, 3), Some(0));
+            assert_eq!(
+                latency_of(&driver, &m, 4),
+                None,
+                "a peer with no completed round trip must stay None"
+            );
+            for _ in 0..5 {
+                if let Some((action, obs)) = driver.tick(true, 1, &m, 10, 10) {
+                    let slow = obs.members.iter().find(|member| member.id == 2).unwrap();
+                    assert_eq!(slow.latency_ticks, Some(15));
+                    assert_eq!(slow.missed_heartbeats, 0);
+                    actions.push(action);
+                }
+            }
+        }
+        // Three failing observations (latency 15 > max 10) demote the
+        // slow voter; with latency hard-coded to None nothing here
+        // would ever demote 2.
+        assert_eq!(actions, vec![HealAction::Demote(2)]);
+    }
+
+    #[test]
+    fn heal_latency_resets_with_leadership_and_needs_a_fresh_append() {
+        let mut driver = HealDriver::new(1);
+        let m = membership(&[1, 2, 3], &[]);
+        driver.note_append(2);
+        for _ in 0..4 {
+            driver.note_response(3, true, 10);
+            let _ = driver.tick(true, 1, &m, 10, 10);
+        }
+        driver.note_response(2, true, 10);
+        assert_eq!(latency_of(&driver, &m, 2), Some(4));
+
+        // Leadership loss drops the timing table: a response to an
+        // Append sent by the previous leader measures nothing, and
+        // the old latency is not carried over.
+        let _ = driver.tick(false, 1, &m, 10, 10);
+        driver.note_append(2);
+        let _ = driver.tick(false, 1, &m, 10, 10);
+        driver.note_response(2, true, 10);
+        assert_eq!(latency_of(&driver, &m, 2), None);
+
+        // A second response with no Append in flight does not
+        // overwrite the measured round trip either.
+        driver.note_append(2);
+        for _ in 0..2 {
+            let _ = driver.tick(true, 1, &m, 10, 10);
+        }
+        driver.note_response(2, true, 10);
+        assert_eq!(latency_of(&driver, &m, 2), Some(2));
+        for _ in 0..5 {
+            let _ = driver.tick(true, 1, &m, 10, 10);
+        }
+        driver.note_response(2, true, 10);
+        assert_eq!(latency_of(&driver, &m, 2), Some(2));
     }
 
     #[test]
