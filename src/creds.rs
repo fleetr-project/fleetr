@@ -158,7 +158,8 @@ pub enum LeafReload {
     /// A renewed leaf was swapped in; carries its serial.
     Swapped { serial: u128 },
     /// The file changed but was not usable (unreadable, unparsable, wrong
-    /// identity, expired, or the swap itself failed). The current leaf
+    /// identity, expired, not chaining to the process CA, or the swap
+    /// itself failed). The current leaf
     /// stays in use. Returned once per distinct bad content, so the caller
     /// can log it without spamming once per poll.
     Rejected(String),
@@ -594,6 +595,53 @@ mod tests {
                 serial: renewed.serial
             }
         );
+    }
+
+    #[test]
+    fn reloader_rejects_a_same_identity_leaf_from_a_foreign_ca() {
+        // fleetr#222: a leaf for the right identity issued by a different
+        // CA parses and is unexpired, but swapping it in would make every
+        // handshake fail at the peer. It must be rejected like any other
+        // bad replacement, with the current leaf kept.
+        let mut h = Harness::new("reload-foreign-ca");
+        let other = temp_dir("reload-foreign-ca-o");
+        init(&other, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        std::fs::copy(other.join("node-1.leaf"), h.dir.join("node-1.leaf")).unwrap();
+        assert!(
+            matches!(h.poll(), LeafReload::Rejected(_)),
+            "foreign-CA leaf rejected"
+        );
+        assert!(h.swapped.is_empty(), "old leaf stays in use");
+        assert_eq!(h.poll(), LeafReload::AlreadyRejected, "logged once");
+        // A renewal from this process's own CA still swaps in.
+        let renewed = issue(&h.dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        assert_eq!(
+            h.poll(),
+            LeafReload::Swapped {
+                serial: renewed.serial
+            }
+        );
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn tls_new_rejects_a_startup_leaf_from_a_foreign_ca() {
+        // The startup path has the same check as the reload path
+        // (fleetr#222): fail fast instead of presenting a leaf no peer
+        // will accept.
+        let dir = temp_dir("startup-foreign-ca");
+        init(&dir, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        let other = temp_dir("startup-foreign-ca-o");
+        init(&other, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        let foreign = read_leaf(&other, "node-1").unwrap();
+        assert!(
+            crate::server::Tls::new(&read_ca(&dir).unwrap(), &foreign).is_err(),
+            "foreign-CA startup leaf refused"
+        );
+        let own = read_leaf(&dir, "node-1").unwrap();
+        crate::server::Tls::new(&read_ca(&dir).unwrap(), &own).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]
