@@ -61,6 +61,7 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Registry client, OCI layout unpack | fleetr-runtime | runtime#15 |
 | Packaging/templating, release distribution | fleetr | f#34 |
 | Pod-to-Pod mTLS | fleetr-pki | pki#6, pki#7 |
+| Shortcut follow-ups: Ingress idle timeout, probes off the agent tick, streaming blob download | fleetr/agent/runtime | f#206, agent#33, runtime#53 |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |
