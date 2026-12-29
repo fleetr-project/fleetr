@@ -61,11 +61,10 @@
 //!
 //! shortcut: request paths are matched raw, without percent-decoding, and
 //! a rule path is a literal prefix; revisit if a workload routes on
-//! encoded paths. shortcut: the proxied connection has no idle timeout,
-//! so a backend that neither answers nor closes after the first byte
-//! holds the client until one side gives up; the connect and
-//! first-response waits are bounded, which covers the dead-backend cases
-//! the design names.
+//! encoded paths. After the first response byte the proxied connection
+//! is bounded by an idle timeout (activity in either direction resets
+//! it), so a backend or client that stalls mid-transfer cannot hold
+//! the other side indefinitely.
 
 use crate::proxy::{now_ms, wake_hold_services, ActivityTracker, WAKE_HOLD_CAP};
 use fleetr_api::types::{Deployment, Ingress, IngressRule, Protocol, Service};
@@ -77,7 +76,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -97,6 +96,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client may take to finish the TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a proxied connection may sit with no bytes moving in
+/// either direction, once the backend has produced its first byte,
+/// before both sides are closed. Generous next to the 10 s head and
+/// first-byte bounds -- a slow but progressing transfer resets the
+/// clock on every chunk and is never cut -- while still bounding how
+/// long a stalled backend or client can hold the other side (and the
+/// connection's task and sockets) hostage.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One `--ingress-tls-cert HOST=CERT_PEM,KEY_PEM`: the SNI host (exact,
 /// or `*.example.com` for one label under a domain) and the PEM files
@@ -465,6 +472,9 @@ struct Snapshot {
     /// The proxy's wake-up hold cap, so the first-response wait
     /// can extend past it; a field so tests can shrink it.
     wake_hold_cap: Duration,
+    /// Idle bound for a proxied connection after the first byte;
+    /// a field so tests can shrink it.
+    idle_timeout: Duration,
     /// Shared with the Service proxy; survives snapshot swaps and
     /// clears (the proxy owns forgetting activity on a fence).
     activity: Arc<ActivityTracker>,
@@ -487,6 +497,7 @@ pub struct IngressController {
     bind_error: Option<String>,
     tls_bind_error: Option<String>,
     wake_hold_cap: Duration,
+    idle_timeout: Duration,
 }
 
 impl IngressController {
@@ -510,6 +521,7 @@ impl IngressController {
             state: Arc::new(RwLock::new(Snapshot {
                 activity,
                 wake_hold_cap: WAKE_HOLD_CAP,
+                idle_timeout: IDLE_TIMEOUT,
                 ..Snapshot::default()
             })),
             task: None,
@@ -519,6 +531,7 @@ impl IngressController {
             bind_error: None,
             tls_bind_error: None,
             wake_hold_cap: WAKE_HOLD_CAP,
+            idle_timeout: IDLE_TIMEOUT,
         }
     }
 
@@ -559,6 +572,7 @@ impl IngressController {
         *state = Snapshot {
             activity,
             wake_hold_cap: self.wake_hold_cap,
+            idle_timeout: self.idle_timeout,
             ..Snapshot::default()
         };
     }
@@ -588,6 +602,7 @@ impl IngressController {
                 services: services.to_vec(),
                 deployments: deployments.to_vec(),
                 wake_hold_cap: self.wake_hold_cap,
+                idle_timeout: self.idle_timeout,
                 activity,
             };
         }
@@ -1152,8 +1167,23 @@ where
     // is a visible 502, not an empty reply.
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    // One idle clock for both directions, armed by the first backend
+    // byte below: before that, the first-byte wait (extended past
+    // the wake-up hold) is the bound, and a client that has sent its
+    // request and is simply waiting must not be cut. After arming,
+    // bytes moving in either direction reset the clock, so only a
+    // connection idle both ways expires.
+    let last_activity: LastActivity = Arc::new(Mutex::new(None));
+    let idle_timeout = snapshot.idle_timeout;
+    let upload_activity = last_activity.clone();
     let upload = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+        copy_idle(
+            &mut client_read,
+            &mut upstream_write,
+            idle_timeout,
+            &upload_activity,
+        )
+        .await;
         let _ = upstream_write.shutdown().await;
     });
     // While the proxy holds the connection for wake-up, the first
@@ -1169,8 +1199,21 @@ where
     let mut first = [0u8; 8192];
     match tokio::time::timeout(first_byte_timeout, upstream_read.read(&mut first)).await {
         Ok(Ok(n)) if n > 0 => {
-            if client_write.write_all(&first[..n]).await.is_ok() {
-                let _ = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+            *last_activity.lock().unwrap() = Some(tokio::time::Instant::now());
+            // The first chunk is written under the same idle bound:
+            // a client that never reads must not pin the connection
+            // before the copy loop (which enforces it) even starts.
+            if tokio::time::timeout(idle_timeout, client_write.write_all(&first[..n]))
+                .await
+                .is_ok_and(|written| written.is_ok())
+            {
+                copy_idle(
+                    &mut upstream_read,
+                    &mut client_write,
+                    idle_timeout,
+                    &last_activity,
+                )
+                .await;
             }
         }
         _ => {
@@ -1190,6 +1233,82 @@ where
     }
     let _ = client_write.shutdown().await;
     upload.abort();
+}
+
+/// When bytes last moved on a proxied connection, in either
+/// direction; `None` until the backend's first byte arms the idle
+/// clock (see `handle`).
+type LastActivity = Arc<Mutex<Option<tokio::time::Instant>>>;
+
+/// How long one direction of a proxied connection may wait for its
+/// next byte or write before re-checking the shared idle clock:
+/// `None` when the connection has been idle both ways for the whole
+/// bound and must be torn down. Before the clock is armed the wait
+/// is one bound long, purely to re-check for arming; an unarmed
+/// connection never expires here.
+fn idle_wait(last_activity: &LastActivity, idle_timeout: Duration) -> Option<Duration> {
+    let last = *last_activity.lock().unwrap();
+    match last {
+        None => Some(idle_timeout),
+        Some(last) => idle_timeout.checked_sub(last.elapsed()),
+    }
+}
+
+/// Record activity on the shared idle clock. A no-op before the
+/// clock is armed, so request-body bytes sent while the first
+/// response byte is still awaited (including a wake-up hold) do not
+/// start the idle bound early.
+fn touch(last_activity: &LastActivity) {
+    let mut last = last_activity.lock().unwrap();
+    if last.is_some() {
+        *last = Some(tokio::time::Instant::now());
+    }
+}
+
+/// Copy one direction of a proxied connection until EOF, an error,
+/// or the shared idle clock expires (no bytes in either direction
+/// for `idle_timeout` once armed). Every chunk read or written
+/// resets the clock, so a slow-but-active transfer is never cut.
+/// Returning drops this direction's halves; the caller closes the
+/// other side, so expiry tears the whole connection down promptly.
+async fn copy_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+    last_activity: &LastActivity,
+) where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
+    let mut buf = [0u8; 8192];
+    loop {
+        let Some(wait) = idle_wait(last_activity, idle_timeout) else {
+            return;
+        };
+        let n = match tokio::time::timeout(wait, reader.read(&mut buf)).await {
+            // Timed out: either the clock just expired (the next
+            // loop's `idle_wait` says so) or the other direction
+            // moved bytes meanwhile and pushed the deadline out.
+            Err(_) => continue,
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(n)) => n,
+        };
+        touch(last_activity);
+        let mut written = 0;
+        while written < n {
+            let Some(wait) = idle_wait(last_activity, idle_timeout) else {
+                return;
+            };
+            match tokio::time::timeout(wait, writer.write(&buf[written..n])).await {
+                Err(_) => continue,
+                Ok(Ok(0)) | Ok(Err(_)) => return,
+                Ok(Ok(m)) => {
+                    written += m;
+                    touch(last_activity);
+                }
+            }
+        }
+    }
 }
 
 /// First index of `needle` in `haystack`.
@@ -2207,6 +2326,135 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(400),
             "503 must come only after the hold, came after {:?}",
+            started.elapsed()
+        );
+        controller.clear();
+    }
+    /// A controller routing shop.example.com to a backend at
+    /// `backend_port`, with the idle bound shrunk for tests.
+    async fn idle_controller(backend_port: u16, idle: Duration) -> (IngressController, SocketAddr) {
+        let services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            backend_port,
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", backend_port)],
+        )];
+        let mut controller = IngressController::new(Some("127.0.0.1:0".parse().unwrap()), None);
+        controller.idle_timeout = idle;
+        controller.reconcile(&ingresses, &services, &[]).await;
+        let addr = controller.bound_addr().expect("listener bound");
+        (controller, addr)
+    }
+
+    /// Idle timeout (fleetr#206): a backend that sends part of a
+    /// response and then stalls -- neither sending nor closing --
+    /// is disconnected within a bounded multiple of the idle limit
+    /// instead of holding the client. Without the timeout this
+    /// hangs until the read deadline below fires.
+    #[tokio::test]
+    async fn stalled_backend_is_disconnected_after_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 4096];
+            let _ = stream.read(&mut chunk).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+                .await;
+            // Stall: hold the socket open, send nothing more.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let idle = Duration::from_millis(200);
+        let (mut controller, addr) = idle_controller(backend_port, idle).await;
+        let started = std::time::Instant::now();
+        let out = request(addr, "GET / HTTP/1.1\r\nHost: shop.example.com\r\n\r\n").await;
+        assert!(out.contains("200 OK") && out.ends_with("ab"), "{out:?}");
+        assert!(
+            started.elapsed() < idle * 10,
+            "stalled backend must be cut near the idle bound, took {:?}",
+            started.elapsed()
+        );
+        controller.clear();
+    }
+
+    /// Idle timeout, other direction (fleetr#206): a client that
+    /// stops sending mid-body after the backend's first byte (here
+    /// a 100-continue) is disconnected within a bounded multiple
+    /// of the idle limit instead of holding the backend.
+    #[tokio::test]
+    async fn stalled_client_is_disconnected_after_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 4096];
+            let _ = stream.read(&mut chunk).await;
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+            // Wait for the rest of the body, which never comes.
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink).await;
+        });
+        let idle = Duration::from_millis(200);
+        let (mut controller, addr) = idle_controller(backend_port, idle).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST / HTTP/1.1\r\nHost: shop.example.com\r\n\
+                  Content-Length: 10\r\nExpect: 100-continue\r\n\r\nabc",
+            )
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut out = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut out))
+            .await
+            .expect("stalled client connection must be closed, not hang")
+            .unwrap();
+        assert!(out.contains("100 Continue"), "{out:?}");
+        assert!(
+            started.elapsed() < idle * 10,
+            "stalled client must be cut near the idle bound, took {:?}",
+            started.elapsed()
+        );
+        controller.clear();
+    }
+
+    /// Idle timeout is not a total-duration cap (fleetr#206): a
+    /// backend trickling one byte well inside the idle limit, for
+    /// several times the limit in total, delivers its whole
+    /// response. Fails if activity does not reset the clock.
+    #[tokio::test]
+    async fn trickling_backend_is_not_cut_by_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 4096];
+            let _ = stream.read(&mut chunk).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
+                .await;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if stream.write_all(b"x").await.is_err() {
+                    return;
+                }
+            }
+            let _ = stream.shutdown().await;
+        });
+        let idle = Duration::from_millis(300);
+        let (mut controller, addr) = idle_controller(backend_port, idle).await;
+        let started = std::time::Instant::now();
+        let out = request(addr, "GET / HTTP/1.1\r\nHost: shop.example.com\r\n\r\n").await;
+        assert!(out.ends_with("xxxxxxxxxx"), "{out:?}");
+        assert!(
+            started.elapsed() > idle * 3,
+            "transfer must outlast several idle limits, took {:?}",
             started.elapsed()
         );
         controller.clear();
