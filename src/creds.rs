@@ -185,7 +185,10 @@ pub struct LeafReloader {
     dir: PathBuf,
     identity: String,
     /// Hash of the content currently in use, seeded from the file at
-    /// construction (the leaf the process started with).
+    /// construction. Callers must construct the reloader *before*
+    /// loading the startup leaf, so a renewal written during startup
+    /// differs from this seed and is swapped in on the first poll
+    /// instead of being mistaken for the leaf already in use.
     in_use: Option<[u8; 32]>,
     rejected: Option<Rejected>,
 }
@@ -457,9 +460,9 @@ mod tests {
                 Duration::from_secs(3600),
             )
             .unwrap();
+            let reloader = LeafReloader::new(&dir, "node-1");
             let leaf = read_leaf(&dir, "node-1").unwrap();
             let tls = crate::server::Tls::new(&read_ca(&dir).unwrap(), &leaf).unwrap();
-            let reloader = LeafReloader::new(&dir, "node-1");
             Harness {
                 dir,
                 tls,
@@ -503,6 +506,39 @@ mod tests {
         // The same content again does not re-swap.
         assert_eq!(h.poll(), LeafReload::Unchanged);
         assert_eq!(h.swapped, [renewed.serial]);
+    }
+
+    #[test]
+    fn reloader_constructed_before_startup_load_does_not_drop_a_renewal() {
+        // Startup race (review of PR #221): the reloader seeds from the
+        // file at construction, so it must be constructed before the
+        // startup leaf is loaded. A renewal landing in between is then
+        // either the leaf loaded at startup or swapped in on the first
+        // poll -- here it is loaded at startup, and the poll must still
+        // report `Swapped` (a harmless re-swap), never `Unchanged`,
+        // which would mean the renewal was recorded as in use while
+        // `Tls` might still present the old leaf.
+        let dir = temp_dir("reload-startup-race");
+        init(&dir, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        let mut reloader = LeafReloader::new(&dir, "node-1");
+        let renewed = issue(&dir, "node-1", Usage::Peer, Duration::from_secs(600)).unwrap();
+        let leaf = read_leaf(&dir, "node-1").unwrap();
+        assert_eq!(leaf.serial, renewed.serial, "renewal loaded at startup");
+        let tls = crate::server::Tls::new(&read_ca(&dir).unwrap(), &leaf).unwrap();
+        let mut swapped = Vec::new();
+        let outcome = reloader.poll(SystemTime::now(), |leaf| {
+            tls.swap_leaf(leaf)?;
+            swapped.push(leaf.serial);
+            Ok::<(), fleetr_pki::Error>(())
+        });
+        assert_eq!(
+            outcome,
+            LeafReload::Swapped {
+                serial: renewed.serial
+            }
+        );
+        assert_eq!(swapped, [renewed.serial]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

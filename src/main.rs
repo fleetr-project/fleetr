@@ -528,6 +528,12 @@ async fn main() {
             let (pod_network, service_network) =
                 network_configs(&a.pod_cidr, a.node_cidr_mask, &a.service_cidr);
             let identity = peer::node_identity(a.id);
+            // Construct the reloader before loading the startup leaf: it
+            // seeds from the file as it is now, so a renewal landing
+            // during startup is either loaded below or swapped in on the
+            // first poll, never silently recorded as already in use
+            // while `Tls` still presents the old leaf (fleetr#219).
+            let mut reloader = creds::LeafReloader::new(&a.creds, &identity);
             let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
             let leaf = creds::read_leaf(&a.creds, &identity)
                 .unwrap_or_else(|e| fail(format!("{identity}.leaf: {e}")));
@@ -559,7 +565,6 @@ async fn main() {
             // file so a renewal written by `fleetr pki issue` is
             // hot-swapped without a restart (fleetr#219); `wait` is
             // cancellation-safe, so racing it again each poll is fine.
-            let mut reloader = creds::LeafReloader::new(&a.creds, &identity);
             let mut reload = tokio::time::interval(creds::LEAF_RELOAD_INTERVAL);
             reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let shutdown = shutdown_signal();
@@ -593,11 +598,13 @@ async fn main() {
             if let Some(msg) = oci_unsupported_error(a.runtime, std::env::consts::OS) {
                 fail(msg);
             }
+            // Reloader before the startup leaf load, as in the server
+            // path: a renewal during startup must not be missed.
+            let mut reloader = creds::LeafReloader::new(&a.creds, &a.node);
             let ca = creds::read_ca(&a.creds).unwrap_or_else(|e| fail(format!("ca.der: {e}")));
             let leaf = creds::read_leaf(&a.creds, &a.node)
                 .unwrap_or_else(|e| fail(format!("{}.leaf: {e}", a.node)));
             let tls = server::Tls::new(&ca, &leaf).unwrap_or_else(|e| fail(e));
-            let mut reloader = creds::LeafReloader::new(&a.creds, &a.node);
             let cfg = agent::AgentConfig {
                 node: a.node,
                 servers: a.servers,
