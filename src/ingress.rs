@@ -1088,14 +1088,13 @@ fn deployment_for_service(
         .then(|| app.clone())
 }
 
-/// The status code of an HTTP response head's first line, when the
-/// first chunk holds one (`HTTP/1.1 503 ...`). `None` for a
-/// malformed or truncated status line. Pure.
-fn response_status(first: &[u8]) -> Option<u16> {
-    let line = first.split(|b| *b == b'\r' || *b == b'\n').next()?;
+/// The status code of a complete status line
+/// (`HTTP/1.1 503 ...`), or `None` when it is malformed. Pure.
+fn status_line_code(line: &[u8]) -> Option<u16> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut parts = line.split(|b| *b == b' ');
     let version = parts.next()?;
-    if !version.starts_with(b"HTTP/") {
+    if !version.starts_with(b"HTTP/") || version.len() == 5 {
         return None;
     }
     let code = parts.next()?;
@@ -1103,6 +1102,73 @@ fn response_status(first: &[u8]) -> Option<u16> {
         return None;
     }
     std::str::from_utf8(code).ok()?.parse().ok()
+}
+
+/// Whether a partial status line (no newline yet) could still grow
+/// into a valid one, so a split status line waits for more bytes
+/// while garbage is decided at once. Pure.
+fn status_line_prefix_possible(partial: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"HTTP/";
+    if partial.len() <= PREFIX.len() {
+        return PREFIX.starts_with(partial);
+    }
+    if !partial.starts_with(PREFIX) {
+        return false;
+    }
+    let rest = &partial[PREFIX.len()..];
+    let Some(space) = rest.iter().position(|b| *b == b' ') else {
+        return rest.iter().all(|b| b.is_ascii_digit() || *b == b'.');
+    };
+    if space == 0
+        || !rest[..space]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'.')
+    {
+        return false;
+    }
+    let code = &rest[space + 1..];
+    match code.len() {
+        0..=3 => code.iter().all(|b| b.is_ascii_digit()),
+        _ => code[..3].iter().all(|b| b.is_ascii_digit()) && (code[3] == b' ' || code[3] == b'\r'),
+    }
+}
+
+/// The final status of the response bytes accumulated so far: the
+/// outer `None` means more bytes are needed (a status line split
+/// across reads, or an interim 1xx head whose final response has
+/// not arrived), `Some(None)` a malformed final status line, and
+/// `Some(Some(code))` the final status. Interim 1xx heads (100,
+/// 103, ...) are skipped whole; 101 is final. Pure.
+fn final_response_status(buf: &[u8]) -> Option<Option<u16>> {
+    let mut offset = 0;
+    loop {
+        let rest = &buf[offset..];
+        let Some(newline) = rest.iter().position(|b| *b == b'\n') else {
+            return if status_line_prefix_possible(rest) {
+                None
+            } else {
+                Some(None)
+            };
+        };
+        let Some(code) = status_line_code(&rest[..newline]) else {
+            return Some(None);
+        };
+        if !(100..200).contains(&code) || code == 101 {
+            return Some(Some(code));
+        }
+        // Skip the interim head: header lines up to the blank line.
+        let mut pos = offset + newline + 1;
+        loop {
+            let rest = &buf[pos..];
+            let newline = rest.iter().position(|b| *b == b'\n')?;
+            let line = &rest[..newline];
+            pos += newline + 1;
+            if line.is_empty() || line == b"\r" {
+                offset = pos;
+                break;
+            }
+        }
+    }
 }
 
 /// Handle one connection (plain HTTP, or HTTPS after TLS termination;
@@ -1204,14 +1270,13 @@ where
         &rule.backend_service,
     );
     let indicator_start = std::time::Instant::now();
-    let record_indicator = |error: bool| {
+    let record_indicator_at = |error: bool, latency_ms: u64| {
         if let Some(deployment) = &indicator_deployment {
-            snapshot.indicators.record(
-                deployment,
-                error,
-                indicator_start.elapsed().as_millis() as u64,
-            );
+            snapshot.indicators.record(deployment, error, latency_ms);
         }
+    };
+    let record_indicator = |error: bool| {
+        record_indicator_at(error, indicator_start.elapsed().as_millis() as u64);
     };
     let (addr, wake_hold) = match backend(&snapshot.services, &snapshot.deployments, rule) {
         Ok(backend) => backend,
@@ -1340,17 +1405,74 @@ where
     let mut first = [0u8; 8192];
     match tokio::time::timeout(first_byte_timeout, upstream_read.read(&mut first)).await {
         Ok(Ok(n)) if n > 0 => {
-            // A malformed status line counts as an error: the
-            // backend answered, but not with a usable response.
-            record_indicator(response_status(&first[..n]).is_none_or(|status| status >= 500));
+            // Latency stays time to first byte even when the final
+            // status line arrives later (split across reads, or
+            // after interim 1xx heads).
+            let first_byte_latency_ms = indicator_start.elapsed().as_millis() as u64;
             *last_activity.lock().unwrap() = Some(tokio::time::Instant::now());
-            // The first chunk is written under the same idle bound:
-            // a client that never reads must not pin the connection
-            // before the copy loop (which enforces it) even starts.
-            if tokio::time::timeout(idle_timeout, client_write.write_all(&first[..n]))
-                .await
-                .is_ok_and(|written| written.is_ok())
-            {
+            // Forward each chunk at once while accumulating the
+            // response head (bounded by MAX_HEAD) until the final
+            // status is known; only then record, exactly once. A
+            // malformed or over-long head, or the stream ending or
+            // going idle before a final status, counts as an error:
+            // the backend answered, but not with a usable response.
+            let mut head = Vec::new();
+            let mut outcome: Option<bool> = None;
+            let mut chunk = first[..n].to_vec();
+            let mut stream_open = true;
+            loop {
+                if outcome.is_none() {
+                    head.extend_from_slice(&chunk);
+                    outcome = if head.len() > MAX_HEAD {
+                        Some(true)
+                    } else {
+                        final_response_status(&head)
+                            .map(|status| status.is_none_or(|code| code >= 500))
+                    };
+                }
+                // Chunks are written under the idle bound: a client
+                // that never reads must not pin the connection
+                // before the copy loop (which enforces it) starts.
+                let written = tokio::time::timeout(idle_timeout, client_write.write_all(&chunk))
+                    .await
+                    .is_ok_and(|written| written.is_ok());
+                if !written {
+                    stream_open = false;
+                    record_indicator_at(outcome.unwrap_or(true), first_byte_latency_ms);
+                    break;
+                }
+                touch(&last_activity);
+                if let Some(error) = outcome {
+                    record_indicator_at(error, first_byte_latency_ms);
+                    break;
+                }
+                // Await the next chunk under the shared idle clock,
+                // like the copy loop: expiry tears the connection
+                // down and the unresolved outcome is an error.
+                let mut next = [0u8; 8192];
+                let read = loop {
+                    let Some(wait) = idle_wait(&last_activity, idle_timeout) else {
+                        break None;
+                    };
+                    match tokio::time::timeout(wait, upstream_read.read(&mut next)).await {
+                        Err(_) => continue,
+                        Ok(Ok(0)) | Ok(Err(_)) => break None,
+                        Ok(Ok(m)) => break Some(m),
+                    }
+                };
+                match read {
+                    Some(m) => {
+                        touch(&last_activity);
+                        chunk = next[..m].to_vec();
+                    }
+                    None => {
+                        stream_open = false;
+                        record_indicator_at(true, first_byte_latency_ms);
+                        break;
+                    }
+                }
+            }
+            if stream_open {
                 copy_idle(
                     &mut upstream_read,
                     &mut client_write,
@@ -1569,14 +1691,40 @@ mod tests {
             None
         );
 
-        assert_eq!(response_status(b"HTTP/1.1 200 OK\r\n\r\n"), Some(200));
         assert_eq!(
-            response_status(b"HTTP/1.0 503 Service Unavailable\r\n"),
-            Some(503)
+            final_response_status(b"HTTP/1.1 200 OK\r\n\r\n"),
+            Some(Some(200))
         );
-        assert_eq!(response_status(b"garbage\r\n"), None);
-        assert_eq!(response_status(b"HTTP/1.1 20\r\n"), None);
-        assert_eq!(response_status(b""), None);
+        assert_eq!(
+            final_response_status(b"HTTP/1.0 503 Service Unavailable\r\n"),
+            Some(Some(503))
+        );
+        assert_eq!(final_response_status(b"garbage\r\n"), Some(None));
+        assert_eq!(final_response_status(b"garbage"), Some(None));
+        assert_eq!(final_response_status(b"HTTP/1.1 20\r\n"), Some(None));
+        // A status line split across reads waits for more bytes.
+        assert_eq!(final_response_status(b""), None);
+        assert_eq!(final_response_status(b"HTTP/1.1 "), None);
+        assert_eq!(final_response_status(b"HTTP/1.1 20"), None);
+        // Interim 1xx heads are skipped; 101 is final.
+        assert_eq!(
+            final_response_status(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            final_response_status(
+                b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 500 Internal Server Error\r\n"
+            ),
+            Some(Some(500))
+        );
+        assert_eq!(
+            final_response_status(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"),
+            Some(Some(200))
+        );
+        assert_eq!(
+            final_response_status(b"HTTP/1.1 101 Switching Protocols\r\n"),
+            Some(Some(101))
+        );
     }
 
     #[test]
@@ -1895,6 +2043,109 @@ mod tests {
             (2, 1),
             "{snapshot:?}"
         );
+    }
+
+    /// Indicator recording (fleetr#236) when the final status is
+    /// not in the first TCP chunk: a status line split across
+    /// writes still records the healthy 200, and an interim 103
+    /// head before a final 500 records the error. Fails if only
+    /// the first chunk is parsed.
+    #[tokio::test]
+    async fn split_and_interim_status_lines_record_final_outcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(i) = find(&buf, b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("?");
+                    if path == "/split" {
+                        let _ = stream.write_all(b"HTTP/1.1 ").await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let _ = stream
+                            .write_all(
+                                b"200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = stream
+                            .write_all(
+                                b"\r\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let services = vec![service(
+            "web",
+            Some("127.0.0.1"),
+            backend_addr.port(),
+            vec![endpoint("web-0", Some(NODE))],
+        )];
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", backend_addr.port())],
+        )];
+        let deployments = vec![Deployment {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                selector: [("app".into(), "web".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            status: DeploymentStatus::default(),
+        }];
+        let indicators = Arc::new(IndicatorTracker::new());
+        let mut controller = IngressController::with_shared(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Arc::new(ActivityTracker::new()),
+            indicators.clone(),
+        );
+        controller
+            .reconcile(&ingresses, &services, &deployments)
+            .await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let get = |path: &str| {
+            let raw = format!(
+                "GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n"
+            );
+            async move { request(addr, &raw).await }
+        };
+        let totals = |indicators: &IndicatorTracker| {
+            let snapshot = indicators.snapshot();
+            assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+            (snapshot[0].requests_total, snapshot[0].errors_total)
+        };
+        assert!(get("/split").await.contains("200 OK"));
+        assert_eq!(totals(&indicators), (1, 0));
+        let interim = get("/interim").await;
+        assert!(interim.contains("103 Early Hints"), "{interim}");
+        assert!(interim.contains("500 Internal Server Error"), "{interim}");
+        assert_eq!(totals(&indicators), (2, 1));
     }
 
     #[tokio::test]
