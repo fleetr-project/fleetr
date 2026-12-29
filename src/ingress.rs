@@ -59,10 +59,12 @@
 //! `503`. Every other zero-endpoint backend keeps the prompt
 //! `503` above.
 //!
-//! shortcut: request paths are matched raw, without percent-decoding, and
-//! a rule path is a literal prefix; revisit if a workload routes on
-//! encoded paths. After the first response byte the proxied connection
-//! is bounded by an idle timeout (activity in either direction resets
+//! Request paths are percent-decoded for rule matching only
+//! (fleetr#210), so an encoded path routes by the same rule as its
+//! decoded form; the request forwarded to the backend is unchanged,
+//! and a rule path stays a literal prefix. After the first response
+//! byte the proxied connection is bounded by an idle timeout
+//! (activity in either direction resets
 //! it), so a backend or client that stalls mid-transfer cannot hold
 //! the other side indefinitely.
 
@@ -663,19 +665,61 @@ async fn try_bind(
     }
 }
 
+/// Percent-decode `path` for rule matching: a valid `%XX` hex escape
+/// becomes its byte; an invalid or truncated escape stays literal, so
+/// it can neither hide a path element nor invent one. `+` is a literal
+/// plus (that is form encoding, not path encoding). Pure.
+fn percent_decode_path(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    decoded
+}
+
+/// [`fleetr_api::types::path_prefix_matches`] on bytes: a decoded path
+/// need not be UTF-8 (`%FF`), so matching cannot go through `&str`.
+/// Same element-boundary rule: `/` matches every absolute path, `/api`
+/// matches `/api` and `/api/...` but not `/apix`, and a prefix with a
+/// trailing slash matches only below it. Pure.
+fn path_prefix_matches_bytes(prefix: &[u8], path: &[u8]) -> bool {
+    if prefix == b"/" {
+        return path.starts_with(b"/");
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| prefix.ends_with(b"/") || rest.starts_with(b"/"))
+}
+
 /// The best rule for `host` + `path` across every Ingress: an exact host
 /// beats an any-host (empty) rule, then the longest path prefix wins.
 /// Ties break by Ingress name, then rule order, so routing is
-/// deterministic whatever order the lists arrived in. Pure.
+/// deterministic whatever order the lists arrived in. The path is
+/// percent-decoded for matching only; the caller forwards the request
+/// exactly as sent. Pure.
 pub fn route<'a>(
     ingresses: &'a [Ingress],
     host: &str,
     path: &str,
 ) -> Option<(&'a Ingress, &'a IngressRule)> {
+    let decoded = percent_decode_path(path);
     let mut best: Option<((bool, usize), &Ingress, &IngressRule)> = None;
     for ing in ingresses {
         for rule in &ing.spec.rules {
-            if !rule.matches(host, path) {
+            let host_matches = rule.host.is_empty() || rule.host.eq_ignore_ascii_case(host);
+            if !host_matches || !path_prefix_matches_bytes(rule.path.as_bytes(), &decoded) {
                 continue;
             }
             let score = (!rule.host.is_empty(), rule.path.len());
@@ -1417,6 +1461,35 @@ mod tests {
     }
 
     #[test]
+    fn route_matches_the_percent_decoded_path() {
+        let ingresses = vec![ingress(
+            "shop",
+            vec![
+                rule("shop.example.com", "/", "web", 80),
+                rule("shop.example.com", "/api", "api", 8080),
+            ],
+        )];
+        let backend_of = |path: &str| {
+            route(&ingresses, "shop.example.com", path).map(|(_, r)| r.backend_service.as_str())
+        };
+        // A plain path matches exactly as before.
+        assert_eq!(backend_of("/api/users"), Some("api"));
+        assert_eq!(backend_of("/apix"), Some("web"));
+        // Encoded forms route by their decoded form, including an
+        // encoded slash making the element boundary and a decoded
+        // byte that is not UTF-8.
+        assert_eq!(backend_of("/api%2Fv1/items"), Some("api"));
+        assert_eq!(backend_of("/%61pi/items"), Some("api"));
+        assert_eq!(backend_of("/api%2f%FF"), Some("api"));
+        // An invalid or truncated escape stays literal: `/api%zz`
+        // would match `/api` if the escape were dropped, and must not.
+        assert_eq!(backend_of("/api%zz"), Some("web"));
+        assert_eq!(backend_of("/api%2"), Some("web"));
+        assert_eq!(backend_of("/api%"), Some("web"));
+        assert_eq!(percent_decode_path("/a%2G+b"), b"/a%2G+b");
+    }
+
+    #[test]
     fn backend_resolution_names_each_503_cause() {
         let rule = rule("shop.example.com", "/", "web", 80);
         let ready = service(
@@ -1654,6 +1727,14 @@ mod tests {
         )
         .await;
         assert!(out.contains("api /api/users"), "{out}");
+        // An encoded path routes by its decoded form but is forwarded
+        // byte-identical: the backend sees the escape, not `/api/users`.
+        let out = request(
+            addr,
+            "GET /api%2Fusers HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("api /api%2Fusers"), "{out}");
         // A POST body is forwarded untouched.
         let out = request(
             addr,
