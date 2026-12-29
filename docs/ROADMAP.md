@@ -61,6 +61,7 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Registry client, OCI layout unpack | fleetr-runtime | runtime#15 |
 | Packaging/templating, release distribution | fleetr | f#34 |
 | Pod-to-Pod mTLS | fleetr-pki | pki#6, pki#7 |
+| Shortcut follow-ups: leaf hot-reload, snapshot image version, layer ownership/xattrs, log segment record magic, incremental membership refresh | fleetr/fleetr-store/fleetr-runtime/fleetr-agent/fleetr-raft | f#219, store#32, runtime#59, agent#41, raft#28 |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |
