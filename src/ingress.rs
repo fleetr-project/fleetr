@@ -68,14 +68,20 @@
 //! it), so a backend or client that stalls mid-transfer cannot hold
 //! the other side indefinitely.
 //!
-//! Indicators (fleetr#236): a request that matches a rule is also
-//! recorded into the shared [`crate::indicators::IndicatorTracker`]
-//! under its backend Deployment -- outcome (answered status >= 500,
-//! including the `502`/`503` answered here) and first-response-byte
-//! latency -- which the leader fetches for rollout analysis.
-//! Unmatched requests record nothing, like activity.
+//! Indicators (fleetr#236, fleetr#245): a request that matches a
+//! rule is also recorded into the shared
+//! [`crate::indicators::IndicatorTracker`] under its backend
+//! Deployment -- outcome (answered status >= 500, including the
+//! `502`/`503` answered here) and first-response-byte latency --
+//! which the leader fetches for rollout analysis. The backend
+//! connection goes through the Service proxy, which records
+//! direct cluster-IP connections the same way; to keep an Ingress
+//! request counted exactly once, the dial below marks the
+//! connection in the tracker first and the proxy skips it (see
+//! [`crate::indicators`]). Unmatched requests record nothing, like
+//! activity.
 
-use crate::indicators::IndicatorTracker;
+use crate::indicators::{deployment_for_service, IndicatorTracker};
 use crate::proxy::{now_ms, wake_hold_services, ActivityTracker, WAKE_HOLD_CAP};
 use fleetr_api::types::{Deployment, Ingress, IngressRule, Protocol, Service};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -1058,36 +1064,6 @@ async fn respond_error(
     let _ = client.shutdown().await;
 }
 
-/// The Deployment a backend Service serves, for indicator
-/// recording (fleetr#236): the unique Deployment whose selector
-/// equals the Service's selector, else the Deployment named by
-/// the selector's `app` label (the metrics collector's convention)
-/// when it exists. `None` when neither identifies one Deployment:
-/// recording under a guessed name would attribute another
-/// Deployment's errors to this rule. Pure.
-fn deployment_for_service(
-    services: &[Service],
-    deployments: &[Deployment],
-    service: &str,
-) -> Option<String> {
-    let svc = services.iter().find(|s| s.metadata.name == service)?;
-    if !svc.spec.selector.is_empty() {
-        let mut matching = deployments
-            .iter()
-            .filter(|d| d.spec.selector == svc.spec.selector);
-        if let Some(only) = matching.next() {
-            if matching.next().is_none() {
-                return Some(only.metadata.name.clone());
-            }
-        }
-    }
-    let app = svc.spec.selector.get("app")?;
-    deployments
-        .iter()
-        .any(|d| &d.metadata.name == app)
-        .then(|| app.clone())
-}
-
 /// The status code of a complete status line
 /// (`HTTP/1.1 503 ...`), or `None` when it is malformed. Pure.
 fn status_line_code(line: &[u8]) -> Option<u16> {
@@ -1167,6 +1143,49 @@ fn final_response_status(buf: &[u8]) -> Option<Option<u16>> {
                 offset = pos;
                 break;
             }
+        }
+    }
+}
+
+/// Dial the backend cluster IP through the Service proxy, marking
+/// the connection in the indicator tracker first so the proxy does
+/// not also record it (fleetr#245): the socket is bound to an
+/// ephemeral source port, the mark is keyed by that port (the
+/// proxy's peer port), and only then is the connect started, so
+/// the mark exists before the proxy can accept. A dial that never
+/// reaches the proxy withdraws its mark. `Err` is the client-facing
+/// detail for the `502`/`503` answer.
+async fn dial_backend(
+    snapshot: &Snapshot,
+    service: &str,
+    addr: SocketAddr,
+) -> Result<TcpStream, String> {
+    let socket = tokio::net::TcpSocket::new_v4()
+        .and_then(|socket| {
+            socket.bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+            Ok(socket)
+        })
+        .map_err(|e| format!("backend {service} at {addr} refused: {e}"))?;
+    let source_port = socket
+        .local_addr()
+        .map(|local| local.port())
+        .map_err(|e| format!("backend {service} at {addr} refused: {e}"))?;
+    snapshot
+        .indicators
+        .mark_ingress_connection(service, source_port);
+    match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => {
+            snapshot
+                .indicators
+                .cancel_ingress_mark(service, source_port);
+            Err(format!("backend {service} at {addr} refused: {e}"))
+        }
+        Err(_) => {
+            snapshot
+                .indicators
+                .cancel_ingress_mark(service, source_port);
+            Err(format!("backend {service} at {addr} connect timed out"))
         }
     }
 }
@@ -1309,31 +1328,11 @@ where
     } else {
         (502, "Bad Gateway")
     };
-    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
+    let mut upstream = match dial_backend(&snapshot, &rule.backend_service, addr).await {
+        Ok(stream) => stream,
+        Err(detail) => {
             record_indicator(true);
-            respond_error(
-                &mut client,
-                fail_status,
-                fail_reason,
-                &format!("backend {} at {addr} refused: {e}", rule.backend_service),
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            record_indicator(true);
-            respond_error(
-                &mut client,
-                fail_status,
-                fail_reason,
-                &format!(
-                    "backend {} at {addr} connect timed out",
-                    rule.backend_service
-                ),
-            )
-            .await;
+            respond_error(&mut client, fail_status, fail_reason, &detail).await;
             return;
         }
     };
@@ -2043,6 +2042,117 @@ mod tests {
             (2, 1),
             "{snapshot:?}"
         );
+    }
+
+    /// Indicator recording through both layers (fleetr#245): a
+    /// request through Ingress, which dials the Service cluster IP
+    /// through the real Service proxy, is counted exactly once --
+    /// with the backend's 500 as the error, not the proxy's
+    /// successful TCP connect -- and a direct cluster-IP connection
+    /// afterwards is counted once by the proxy. Fails if both
+    /// layers record the Ingress request (double count), if only
+    /// the proxy records it (the 500 becomes a success), or if the
+    /// Ingress mark swallows the direct connection.
+    #[tokio::test]
+    async fn ingress_request_through_proxy_counts_exactly_once() {
+        // Backend answering 500 to every request.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\n\
+                              Content-Length: 3\r\nConnection: close\r\n\r\nbad",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        // The Service proxy listens on the cluster IP (loopback
+        // here) and forwards to the backend endpoint.
+        let proxy_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut svc = service(
+            "web",
+            Some("127.0.0.1"),
+            proxy_port,
+            vec![Endpoint {
+                pod: "web-0".into(),
+                ip: "127.0.0.1".into(),
+                node: Some(NODE.into()),
+            }],
+        );
+        svc.spec.ports[0].target_port = backend_addr.port();
+        let services = vec![svc];
+        let deployments = vec![Deployment {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                selector: [("app".into(), "web".into())].into_iter().collect(),
+                ..Default::default()
+            },
+            status: DeploymentStatus::default(),
+        }];
+        let indicators = Arc::new(IndicatorTracker::new());
+        let activity = Arc::new(ActivityTracker::new());
+        let mut proxy =
+            crate::proxy::ServiceProxy::with_shared(activity.clone(), indicators.clone());
+        let mut rt = fleetr_agent::sync::fake::FakeRuntime::default();
+        proxy
+            .reconcile(NODE, &services, &deployments, &mut rt)
+            .await;
+        let ingresses = vec![ingress(
+            "shop",
+            vec![rule("shop.example.com", "/", "web", proxy_port)],
+        )];
+        let mut controller = IngressController::with_shared(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            activity,
+            indicators.clone(),
+        );
+        controller
+            .reconcile(&ingresses, &services, &deployments)
+            .await;
+        let addr = controller.bound_addr().expect("listener bound");
+        let totals = |indicators: &IndicatorTracker| {
+            let snapshot = indicators.snapshot();
+            assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+            (snapshot[0].requests_total, snapshot[0].errors_total)
+        };
+        // Through Ingress and the proxy: one request, one error
+        // (the backend 500), not two requests or a success.
+        let out = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("500"), "{out}");
+        assert_eq!(totals(&indicators), (1, 1));
+        // Directly to the cluster IP: the proxy counts it once, as
+        // a served connection (it cannot see the 500).
+        let cluster_addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
+        let out = request(
+            cluster_addr,
+            "GET / HTTP/1.1\r\nHost: web\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(out.contains("500"), "{out}");
+        assert_eq!(totals(&indicators), (2, 1));
     }
 
     /// Indicator recording (fleetr#236) when the final status is
