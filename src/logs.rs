@@ -28,10 +28,12 @@
 //! member-certificate rule; only the leader dials it, for rollout
 //! analysis.
 //!
-//! shortcut: whole-log fetch only, capped at [`MAX_LOG_BYTES`] keeping the
-//! tail; `ctl logs -f` polls this snapshot from fleetr-ctl. Add tail/limit
-//! and a true streaming route with the fleetr-logs platform when the polling
-//! cost (re-fetching the capped snapshot) starts to matter.
+//! shortcut: the fetch returns a whole capped snapshot (at most
+//! [`MAX_LOG_BYTES`], keeping the tail), optionally cut further by the
+//! request's `tail_bytes` limit (fleetr#261); `ctl logs -f` still polls
+//! this snapshot from fleetr-ctl. What remains is a true streaming route
+//! with the fleetr-logs platform, for when the polling cost (re-fetching
+//! the capped snapshot) starts to matter.
 
 use crate::agent::LOG_CAPS;
 use crate::indicators::{DeploymentIndicators, IndicatorTracker};
@@ -86,6 +88,12 @@ enum Request {
         pod: String,
         #[serde(default)]
         query: LogQuery,
+        /// At most this many trailing bytes of the capped log body
+        /// (fleetr#261). Absent (older servers, and the current
+        /// fetcher) means the whole capped body; serialization skips
+        /// it when absent so the frame stays byte-identical.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_bytes: Option<usize>,
     },
 }
 
@@ -140,16 +148,39 @@ impl AgentLogFetcher {
         AgentLogFetcher { tls, timeout }
     }
 
+    /// Fetch at most `tail_bytes` trailing bytes of `pod`'s capped
+    /// log body from the agent (fleetr#261), bounded like [`LogFetcher::fetch`].
+    /// This is an inherent method, not part of the fleetr-api
+    /// `LogFetcher` trait, so the API route and `ctl logs` polling
+    /// are unchanged until they grow a tail parameter of their own.
+    pub async fn fetch_tail(
+        &self,
+        node: &str,
+        address: &str,
+        pod: &str,
+        query: &LogQuery,
+        tail_bytes: usize,
+    ) -> Result<String, String> {
+        tokio::time::timeout(
+            self.timeout,
+            self.fetch_inner(node, address, pod, query, Some(tail_bytes)),
+        )
+        .await
+        .map_err(|_| format!("agent did not answer within {:?}", self.timeout))?
+    }
+
     async fn fetch_inner(
         &self,
         node: &str,
         address: &str,
         pod: &str,
         query: &LogQuery,
+        tail_bytes: Option<usize>,
     ) -> Result<String, String> {
         let request = Request::Logs {
             pod: pod.to_string(),
             query: query.clone(),
+            tail_bytes,
         };
         match dial_agent(&self.tls, node, address, &request).await? {
             Response::Logs { logs } => Ok(logs),
@@ -253,9 +284,12 @@ impl LogFetcher for AgentLogFetcher {
         query: &'a LogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, self.fetch_inner(node, address, pod, query))
-                .await
-                .map_err(|_| format!("agent did not answer within {:?}", self.timeout))?
+            tokio::time::timeout(
+                self.timeout,
+                self.fetch_inner(node, address, pod, query, None),
+            )
+            .await
+            .map_err(|_| format!("agent did not answer within {:?}", self.timeout))?
         })
     }
 }
@@ -319,16 +353,21 @@ pub async fn serve(
                     .map(|pod| Request::Logs {
                         pod: pod.to_string(),
                         query: LogQuery::default(),
+                        tail_bytes: None,
                     })
                     .map_err(|_| "log request is not a UTF-8 Pod name".to_string())
             };
             let response = match request {
-                Ok(Request::Logs { pod, query }) => {
-                    match read_pod_logs_query(&log_dir, &pod, &query) {
-                        Ok(logs) => Response::Logs { logs },
-                        Err(error) => Response::Error { error },
-                    }
-                }
+                Ok(Request::Logs {
+                    pod,
+                    query,
+                    tail_bytes,
+                }) => match read_pod_logs_query(&log_dir, &pod, &query) {
+                    Ok(logs) => Response::Logs {
+                        logs: apply_tail(logs, tail_bytes),
+                    },
+                    Err(error) => Response::Error { error },
+                },
                 Ok(Request::Metrics { metrics: query }) => match query.validate() {
                     Ok(()) => {
                         let report = metrics
@@ -479,6 +518,47 @@ fn cap_tail(logs: String) -> String {
     format!("{TRUNCATION_MARKER}{}", &logs[cut..])
 }
 
+/// Cut the already-capped log body to at most `limit` trailing bytes
+/// (fleetr#261), on a char boundary, so a multi-byte char straddling
+/// the cut is dropped whole rather than split and the result may be
+/// shorter than `limit`. No limit, or a limit at least the body
+/// length, returns the body unchanged. When the cap already dropped
+/// older output (the body starts with [`TRUNCATION_MARKER`]) and the
+/// limit can hold the marker plus some output, the marker is kept
+/// within the limit so the truncation stays marked; a plain tail cut
+/// of an uncapped body adds no marker, the caller asked for the tail.
+fn apply_tail(logs: String, tail_bytes: Option<usize>) -> String {
+    let Some(limit) = tail_bytes else {
+        return logs;
+    };
+    if logs.len() <= limit {
+        return logs;
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    if let Some(rest) = logs.strip_prefix(TRUNCATION_MARKER) {
+        if limit > TRUNCATION_MARKER.len() {
+            let budget = limit - TRUNCATION_MARKER.len();
+            return format!("{TRUNCATION_MARKER}{}", tail_slice(rest, budget));
+        }
+    }
+    tail_slice(&logs, limit).to_string()
+}
+
+/// The longest suffix of `s` of at most `limit` bytes that starts on a
+/// char boundary.
+fn tail_slice(s: &str, limit: usize) -> &str {
+    if s.len() <= limit {
+        return s;
+    }
+    let mut cut = s.len() - limit;
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    &s[cut..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +684,69 @@ mod tests {
         let err = read_pod_logs_query(&root, "web-0", &query(Some(2_000), Some(1_000), None))
             .unwrap_err();
         assert!(err.contains("since_ms"), "{err}");
+    }
+
+    #[test]
+    fn apply_tail_cuts_to_the_trailing_bytes() {
+        // Smaller than the body: exactly the tail, no marker added.
+        assert_eq!(apply_tail("0123456789".into(), Some(4)), "6789");
+        assert_eq!(apply_tail("0123456789".into(), Some(0)), "");
+        // Larger than (or equal to) the body: the whole body.
+        assert_eq!(apply_tail("short\n".into(), Some(100)), "short\n");
+        assert_eq!(apply_tail("short\n".into(), Some(6)), "short\n");
+        // Absent: byte-identical to today.
+        assert_eq!(apply_tail("short\n".into(), None), "short\n");
+        // A multi-byte char straddling the cut is dropped whole, never
+        // split: "a\u{e9}bc" is 5 bytes, a 3-byte tail would start
+        // inside the 2-byte \u{e9}.
+        assert_eq!(apply_tail("a\u{e9}bc".into(), Some(3)), "bc");
+        assert_eq!(apply_tail("a\u{e9}bc".into(), Some(4)), "\u{e9}bc");
+        // A body the cap already truncated keeps its marker within
+        // the limit instead of silently losing the truncation note.
+        let capped = format!("{TRUNCATION_MARKER}0123456789");
+        let limit = TRUNCATION_MARKER.len() + 4;
+        let got = apply_tail(capped.clone(), Some(limit));
+        assert_eq!(got, format!("{TRUNCATION_MARKER}6789"));
+        assert_eq!(got.len(), limit);
+        // A limit too small to hold the marker is still an exact tail.
+        assert_eq!(apply_tail(capped, Some(4)), "6789");
+    }
+
+    #[test]
+    fn log_request_frame_tail_bytes_is_optional_and_absent_by_default() {
+        // The current JSON form (no tail_bytes) still parses, as absent.
+        let current = br#"{"pod":"web-0","query":{"since_ms":null,"until_ms":null,"labels":{}}}"#;
+        match serde_json::from_slice::<Request>(current).unwrap() {
+            Request::Logs {
+                pod, tail_bytes, ..
+            } => {
+                assert_eq!(pod, "web-0");
+                assert_eq!(tail_bytes, None);
+            }
+            _ => panic!("current frame must parse as a log request"),
+        }
+        // The new field parses when present.
+        let with_tail = br#"{"pod":"web-0","tail_bytes":5}"#;
+        match serde_json::from_slice::<Request>(with_tail).unwrap() {
+            Request::Logs { tail_bytes, .. } => assert_eq!(tail_bytes, Some(5)),
+            _ => panic!("tail frame must parse as a log request"),
+        }
+        // Serializing without a tail is byte-identical to the frame
+        // before fleetr#261: no tail_bytes key at all.
+        let frame = serde_json::to_string(&Request::Logs {
+            pod: "web-0".into(),
+            query: LogQuery::default(),
+            tail_bytes: None,
+        })
+        .unwrap();
+        assert!(!frame.contains("tail_bytes"), "{frame}");
+        let frame = serde_json::to_string(&Request::Logs {
+            pod: "web-0".into(),
+            query: LogQuery::default(),
+            tail_bytes: Some(5),
+        })
+        .unwrap();
+        assert!(frame.contains(r#""tail_bytes":5"#), "{frame}");
     }
 
     #[test]
@@ -751,6 +894,21 @@ mod tests {
                 .await
                 .unwrap(),
             "started img\nhello\n"
+        );
+        // Tail limit over the same listener (fleetr#261): only the
+        // trailing bytes come back.
+        assert_eq!(
+            fetcher
+                .fetch_tail(
+                    "agent-a",
+                    &addr.to_string(),
+                    "web-0",
+                    &LogQuery::default(),
+                    6
+                )
+                .await
+                .unwrap(),
+            "hello\n"
         );
         // Reclaimed Pod: the agent's own error, not a transport failure.
         let err = fetcher
