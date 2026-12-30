@@ -54,19 +54,34 @@
 //! absent from the report means "not reporting", distinct from
 //! reported with no connection ever seen.
 //!
+//! Indicators (fleetr#245): every accepted connection's outcome is
+//! recorded into the shared [`crate::indicators::IndicatorTracker`]
+//! under the Deployment its Service identifies -- established to a
+//! ready endpoint is a request, a refusal (zero ready endpoints,
+//! every endpoint connect failing, wake-hold cap expiry, excess
+//! held connections) is an error -- so a Deployment reached only
+//! through its cluster IP still produces a rollout-analysis series.
+//! A connection the Ingress dialled through this proxy is marked
+//! in the tracker and skipped here: the Ingress records it with
+//! its answered status, which this TCP forwarder cannot see, and
+//! counting both layers would double-count Ingress traffic (see
+//! [`crate::indicators`]). A Service identifying no Deployment
+//! records nothing rather than guessing.
+//!
 //! Known cost, accepted in the design: the endpoint Pod sees this
 //! Node's address as the connection source (the gateway address for a
 //! local endpoint, the host address for a remote one), not the client
 //! Pod. There is no session affinity and no UDP (validation rejects
 //! `protocol: Udp`).
 
+use crate::indicators::{deployment_for_service, IndicatorTracker};
 use fleetr_agent::ContainerRuntime;
 use fleetr_api::types::{Deployment, Protocol, Service, ServiceActivity, ServiceActivityReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -308,6 +323,10 @@ impl Drop for OpenConnection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenerSpec {
     pub service: String,
+    /// The Deployment indicator outcomes for this Service are
+    /// recorded under, or `None` when the Service identifies none
+    /// ([`deployment_for_service`]).
+    pub deployment: Option<String>,
     pub endpoints: Vec<SocketAddr>,
     /// Hold zero-endpoint connections for wake-up instead of
     /// refusing them: the backend is asleep or waking
@@ -369,6 +388,7 @@ pub fn desired_listeners(
     let wake_hold = wake_hold_services(services, deployments);
     let mut out = BTreeMap::new();
     for svc in services {
+        let deployment = deployment_for_service(services, deployments, &svc.metadata.name);
         let Some(cluster_ip) = svc
             .status
             .cluster_ip
@@ -406,6 +426,7 @@ pub fn desired_listeners(
                 ListenerSpec {
                     wake_hold: wake_hold.contains(&svc.metadata.name),
                     service: svc.metadata.name.clone(),
+                    deployment: deployment.clone(),
                     endpoints: selected.into_iter().map(|(_, addr)| addr).collect(),
                 },
             );
@@ -421,6 +442,9 @@ pub fn desired_listeners(
 struct ListenerState {
     spec: RwLock<ListenerSpec>,
     activity: Arc<ActivityTracker>,
+    /// Per-connection indicator outcomes, shared with the Ingress
+    /// controller and the log listener (fleetr#245).
+    indicators: Arc<IndicatorTracker>,
     /// Held wake-up connections per Service on this Node, shared
     /// across the Service's port listeners so the cap is per
     /// Service, not per port.
@@ -447,6 +471,9 @@ pub struct ServiceProxy {
     /// Connection activity for the Services proxied here, shared
     /// with the Ingress controller.
     activity: Arc<ActivityTracker>,
+    /// Indicator outcomes for the Services proxied here, shared
+    /// with the Ingress controller and the log listener.
+    indicators: Arc<IndicatorTracker>,
     /// `(reported_at_ms, generation)` of the last report the agent
     /// successfully published; `None` before the first.
     last_published: Option<(u64, u64)>,
@@ -480,9 +507,17 @@ impl ServiceProxy {
     /// A proxy recording activity into the shared `activity`
     /// tracker (the agent shares one with the Ingress controller).
     pub fn with_activity(activity: Arc<ActivityTracker>) -> Self {
+        Self::with_shared(activity, Arc::new(IndicatorTracker::new()))
+    }
+
+    /// A proxy recording activity and indicator outcomes into the
+    /// shared trackers (the agent shares both with the Ingress
+    /// controller; indicators also with the log listener).
+    pub fn with_shared(activity: Arc<ActivityTracker>, indicators: Arc<IndicatorTracker>) -> Self {
         ServiceProxy {
             listeners: BTreeMap::new(),
             activity,
+            indicators,
             last_published: None,
             sync_error: None,
             bind_errors: BTreeMap::new(),
@@ -643,6 +678,7 @@ impl ServiceProxy {
                     let state = Arc::new(ListenerState {
                         spec: RwLock::new(spec),
                         activity: self.activity.clone(),
+                        indicators: self.indicators.clone(),
                         held: self.held.clone(),
                         wake_hold_cap: self.wake_hold_cap,
                         max_held: self.max_held,
@@ -713,9 +749,9 @@ impl ServiceProxy {
 async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
     loop {
         match socket.accept().await {
-            Ok((client, _peer)) => {
+            Ok((client, peer)) => {
                 let state = state.clone();
-                tokio::spawn(async move { forward(client, &state).await });
+                tokio::spawn(async move { forward(client, peer, &state).await });
             }
             Err(e) => {
                 // Transient (e.g. EMFILE under a connection burst): keep
@@ -732,8 +768,16 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
 /// list caught up must not fail connections the survivor could serve),
 /// and close immediately when there is no ready endpoint at all -- the
 /// prompt refusal the design promises instead of a hang.
-async fn forward(mut client: TcpStream, state: &ListenerState) {
+async fn forward(mut client: TcpStream, peer: SocketAddr, state: &ListenerState) {
+    let started = Instant::now();
     let mut spec = state.spec.read().unwrap().clone();
+    // An Ingress-dialled connection is marked in the tracker by
+    // Service and source port (fleetr#245): the Ingress records it
+    // with its answered status, so recording it here too would
+    // double-count. Claim the mark now, at accept, before any hold.
+    let ingress_originated = state
+        .indicators
+        .take_ingress_mark(&spec.service, peer.port());
     // Activity first, whatever happens next: a connection refused
     // for lack of a ready endpoint is exactly the wake signal for
     // an asleep backend (docs/scale-to-zero.md sections 2-3), and
@@ -742,6 +786,7 @@ async fn forward(mut client: TcpStream, state: &ListenerState) {
     let _open = state.activity.connection_opened(&spec.service, now_ms());
     if spec.endpoints.is_empty() {
         if !spec.wake_hold {
+            record_outcome(state, &spec, ingress_originated, true, started);
             return; // drop: accept-and-close, the prompt refusal
         }
         // Asleep or waking backend: the recorded activity is the
@@ -750,11 +795,23 @@ async fn forward(mut client: TcpStream, state: &ListenerState) {
         // expires. Excess held connections refuse immediately.
         state.activity.notify_wake();
         let Some(_held) = HeldConnection::acquire(state, &spec.service) else {
+            // Excess held connections refuse immediately: an error,
+            // like the zero-endpoint refusal.
+            record_outcome(state, &spec, ingress_originated, true, started);
             return;
         };
         match hold_for_endpoint(&mut client, state, &spec.service).await {
-            Some(ready) => spec = ready,
-            None => return, // cap expired or client went away: close
+            HoldOutcome::Ready(ready) => spec = ready,
+            HoldOutcome::Expired => {
+                // The wake-hold cap expired with no endpoint: the
+                // connection could not be served, an error.
+                record_outcome(state, &spec, ingress_originated, true, started);
+                return;
+            }
+            // The client went away while held, or the listener was
+            // reused for another Service: not the backend's outcome,
+            // record nothing.
+            HoldOutcome::Gone => return,
         }
     }
     let start = state.next.fetch_add(1, Ordering::Relaxed) % spec.endpoints.len();
@@ -762,6 +819,9 @@ async fn forward(mut client: TcpStream, state: &ListenerState) {
         let endpoint = spec.endpoints[(start + offset) % spec.endpoints.len()];
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(endpoint)).await {
             Ok(Ok(mut upstream)) => {
+                // Established to a ready endpoint: a request, with
+                // latency to the established backend connection.
+                record_outcome(state, &spec, ingress_originated, false, started);
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                 return;
             }
@@ -780,6 +840,38 @@ async fn forward(mut client: TcpStream, state: &ListenerState) {
         }
     }
     // Every endpoint refused: close, so the client fails promptly.
+    record_outcome(state, &spec, ingress_originated, true, started);
+}
+
+/// Record one connection's outcome into the indicator tracker
+/// (fleetr#245), unless the Ingress dialled it (it records its own
+/// outcome) or the Service identifies no Deployment.
+fn record_outcome(
+    state: &ListenerState,
+    spec: &ListenerSpec,
+    ingress_originated: bool,
+    error: bool,
+    started: Instant,
+) {
+    if ingress_originated {
+        return;
+    }
+    if let Some(deployment) = &spec.deployment {
+        state
+            .indicators
+            .record(deployment, error, started.elapsed().as_millis() as u64);
+    }
+}
+
+/// How a wake-up hold ended.
+enum HoldOutcome {
+    /// A ready endpoint appeared; forward with this spec.
+    Ready(ListenerSpec),
+    /// The hold cap expired with no endpoint.
+    Expired,
+    /// The client disconnected while held, or the listener was
+    /// reused for another Service.
+    Gone,
 }
 
 /// One held wake-up connection's slot against the per-Service
@@ -819,8 +911,9 @@ impl Drop for HeldConnection {
 }
 
 /// Hold `client` until the listener spec gains a ready endpoint
-/// for the same Service, returning that spec; `None` on cap
-/// expiry, on the client disconnecting while held, or on the
+/// for the same Service, returning that spec; [`HoldOutcome::Expired`]
+/// on cap expiry, [`HoldOutcome::Gone`] on the client
+/// disconnecting while held or on the
 /// listener being reused for another Service (cluster IP reuse:
 /// the held connection belongs to the old Service, never the new
 /// one). The hold latches at accept time: the backend leaving
@@ -832,15 +925,15 @@ async fn hold_for_endpoint(
     client: &mut TcpStream,
     state: &ListenerState,
     service: &str,
-) -> Option<ListenerSpec> {
+) -> HoldOutcome {
     let deadline = tokio::time::Instant::now() + state.wake_hold_cap;
     loop {
         let spec = state.spec.read().unwrap().clone();
         if spec.service != service {
-            return None;
+            return HoldOutcome::Gone;
         }
         if !spec.endpoints.is_empty() {
-            return Some(spec);
+            return HoldOutcome::Ready(spec);
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -849,7 +942,7 @@ async fn hold_for_endpoint(
                  closing the held connection (the wake itself continues)",
                 state.wake_hold_cap
             );
-            return None;
+            return HoldOutcome::Expired;
         }
         // Wait one poll interval, watching for the client going
         // away: a peek returning 0 is EOF. Peeked bytes stay in
@@ -858,7 +951,7 @@ async fn hold_for_endpoint(
         let wait = WAKE_HOLD_POLL.min(remaining);
         let mut byte = [0u8; 1];
         match tokio::time::timeout(wait, client.peek(&mut byte)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Ok(Ok(0)) | Ok(Err(_)) => return HoldOutcome::Gone,
             Ok(Ok(_)) => tokio::time::sleep(wait).await,
             Err(_) => {}
         }
@@ -1745,5 +1838,70 @@ mod tests {
                 .is_err(),
             "released slot lets the next connection be held"
         );
+    }
+
+    /// Indicator recording (fleetr#245): a direct cluster-IP
+    /// connection to a ready endpoint counts once as a request for
+    /// the Service's Deployment, a zero-endpoint refusal and an
+    /// all-endpoints-refused connection each count as a request
+    /// and an error, and a Service identifying no Deployment
+    /// records nothing. Fails if the proxy does not record, records
+    /// refusals as successes, or guesses an attribution.
+    #[tokio::test]
+    async fn direct_connections_record_indicator_outcomes() {
+        let backend_addr = backend("127.0.0.1", 0, "web").await;
+        let listen = free_port().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+        let indicators = Arc::new(IndicatorTracker::new());
+        let mut proxy =
+            ServiceProxy::with_shared(Arc::new(ActivityTracker::new()), indicators.clone());
+        let mut rt = FakeRuntime::default();
+        let deployments = [deployment("web", false, DeploymentStatus::default())];
+        let totals = |indicators: &IndicatorTracker| {
+            let snapshot = indicators.snapshot();
+            assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+            assert_eq!(snapshot[0].deployment, "web");
+            (snapshot[0].requests_total, snapshot[0].errors_total)
+        };
+        // Served by a ready endpoint: one request, no error.
+        proxy
+            .reconcile(
+                NODE,
+                &[service_to(listen, &[("web-0", backend_addr)])],
+                &deployments,
+                &mut rt,
+            )
+            .await;
+        assert_eq!(fetch(addr).await, "web");
+        assert_eq!(totals(&indicators), (1, 0));
+        // Zero ready endpoints: the refusal is a request and an error.
+        proxy
+            .reconcile(NODE, &[service_to(listen, &[])], &deployments, &mut rt)
+            .await;
+        assert_eq!(fetch(addr).await, "");
+        assert_eq!(totals(&indicators), (2, 1));
+        // Every endpoint connect failing (a closed port): also an
+        // error, not a success.
+        let closed = SocketAddr::from(([127, 0, 0, 1], free_port().await));
+        proxy
+            .reconcile(
+                NODE,
+                &[service_to(listen, &[("web-0", closed)])],
+                &deployments,
+                &mut rt,
+            )
+            .await;
+        assert_eq!(fetch(addr).await, "");
+        assert_eq!(totals(&indicators), (3, 2));
+        // A Service whose selector identifies no Deployment serves
+        // traffic but records nothing.
+        let mut mystery = service_to(listen, &[("web-0", backend_addr)]);
+        mystery.metadata.name = "mystery".into();
+        mystery.spec.selector = [("app".into(), "mystery".into())].into_iter().collect();
+        proxy
+            .reconcile(NODE, &[mystery], &deployments, &mut rt)
+            .await;
+        assert_eq!(fetch(addr).await, "web");
+        assert_eq!(totals(&indicators), (3, 2));
     }
 }

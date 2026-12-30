@@ -2,11 +2,26 @@
 //!
 //! Decision (recorded here, per the Issue): indicator series live as
 //! cumulative counters on each agent, keyed by Deployment, and the
-//! leader diffs periodic snapshots of them. The agent's Ingress is
-//! the one place that sees every application request and its outcome
-//! (backend status, or the 502/503 the Ingress itself answers), so
-//! [`IndicatorTracker`] records there: `http_requests_total`,
-//! `http_errors_total` (status >= 500) and a first-response-byte
+//! leader diffs periodic snapshots of them. There are two counting
+//! points, because neither layer alone sees every outcome
+//! (fleetr#245): the Service proxy records each connection it
+//! accepts -- a connection established to a ready endpoint is a
+//! request, one it cannot serve (zero-endpoint refusal, every
+//! endpoint connect failing, wake-hold cap expiry) is an error,
+//! latency to the established backend connection or the refusal --
+//! so a Deployment reached only through its Service cluster IP
+//! still produces a series; and the Ingress records each routed
+//! request with its answered status (a backend 500, or the 502/503
+//! the Ingress itself answers) and first-response-byte latency,
+//! which the proxy, a plain TCP forwarder, cannot see. Ingress
+//! routes through the cluster IP, i.e. through the proxy, so an
+//! Ingress request would be counted by both: the Ingress therefore
+//! marks its backend connection in the tracker before dialling
+//! ([`IndicatorTracker::mark_ingress_connection`], keyed by Service
+//! and the connection's source port, which the proxy sees as the
+//! peer port), and the proxy skips recording a marked connection,
+//! leaving the Ingress's richer outcome as the one count. The
+//! series are `http_requests_total`, `http_errors_total` and a
 //! latency histogram, per Deployment. A Deployment is identified by
 //! the backend Service's selector matching the Deployment's selector
 //! (the `app` label convention the metrics collector already uses is
@@ -39,17 +54,13 @@
 //! older than [`STALE_AFTER_MS`] makes the measurement
 //! insufficient-data rather than silently partial -- unless it has
 //! been gone past retention, when its series is forgotten.
-//!
-//! shortcut: only Ingress traffic is measured; a Deployment reached
-//! only through its Service cluster IP produces no series and its
-//! rule stays a gap. Revisit when the Service proxy records
-//! per-connection outcomes the same way.
 
 use crate::controller::{IndicatorMeasurement, IndicatorSource};
-use fleetr_api::types::AnalysisSpec;
+use fleetr_api::types::{AnalysisSpec, Deployment, Service};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Latency histogram bucket upper bounds in milliseconds; the final
 /// bucket is `+Inf`.
@@ -63,6 +74,17 @@ pub const REFRESH_INTERVAL_MS: u64 = 15_000;
 pub const STALE_AFTER_MS: u64 = 3 * REFRESH_INTERVAL_MS;
 /// How long the leader retains snapshots per (Node, Deployment).
 pub const RETENTION_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Hard cap on pending Ingress connection marks (see
+/// [`IndicatorTracker::mark_ingress_connection`]); marks beyond it
+/// are dropped, so a flood of Ingress dials cannot grow the tracker
+/// without bound.
+pub const MAX_PENDING_INGRESS_MARKS: usize = 4_096;
+/// How long an Ingress connection mark stays claimable. The proxy
+/// claims it at accept, during the Ingress's connect (bounded by
+/// the Ingress connect timeout), so this only bounds how long a
+/// mark whose dial never reached the proxy can linger.
+const INGRESS_MARK_TTL: Duration = Duration::from_secs(30);
+
 /// Hard cap on retained snapshots per (Node, Deployment): at the
 /// refresh cadence retention needs 480; this leaves headroom while
 /// still bounding memory if refreshes arrive faster.
@@ -93,8 +115,9 @@ impl DeploymentIndicators {
     }
 }
 
-/// The agent side: cumulative per-Deployment counters recorded by the
-/// Ingress, shared with the log listener that serves snapshots.
+/// The agent side: cumulative per-Deployment counters recorded by
+/// the Ingress and the Service proxy, shared with the log listener
+/// that serves snapshots.
 #[derive(Debug, Default)]
 pub struct IndicatorTracker {
     inner: Mutex<TrackerInner>,
@@ -105,6 +128,9 @@ struct TrackerInner {
     by_deployment: BTreeMap<String, DeploymentIndicators>,
     /// Requests dropped because [`MAX_DEPLOYMENTS`] was reached.
     dropped: u64,
+    /// Ingress backend connections dialled but not yet accepted by
+    /// the Service proxy: `(service, source port, marked at)`.
+    ingress_marks: Vec<(String, u16, Instant)>,
 }
 
 impl IndicatorTracker {
@@ -112,10 +138,12 @@ impl IndicatorTracker {
         IndicatorTracker::default()
     }
 
-    /// Record one completed Ingress request for `deployment`:
-    /// `error` when the answered status was >= 500, `latency_ms` to
-    /// the first response byte (or to the Ingress's own error
-    /// answer). Returns false when the Deployment cap dropped it.
+    /// Record one completed request/connection for `deployment`:
+    /// `error` when the answered status was >= 500 (Ingress) or the
+    /// connection could not be served (Service proxy), `latency_ms`
+    /// to the first response byte or the established backend
+    /// connection (or to the error answer/refusal). Returns false
+    /// when the Deployment cap dropped it.
     pub fn record(&self, deployment: &str, error: bool, latency_ms: u64) -> bool {
         let mut inner = self.inner.lock().expect("indicator tracker lock poisoned");
         if !inner.by_deployment.contains_key(deployment)
@@ -158,6 +186,96 @@ impl IndicatorTracker {
             .expect("indicator tracker lock poisoned")
             .dropped
     }
+
+    /// Mark an Ingress backend connection about to be dialled to
+    /// `service` from `source_port`, so the Service proxy skips
+    /// recording it and the Ingress's outcome is the one count
+    /// (fleetr#245). Call before dialling: the proxy accepts during
+    /// the connect, so the mark must already exist then. The source
+    /// port identifies the connection -- the proxy sees it as the
+    /// peer port -- so a direct cluster-IP connection arriving while
+    /// a mark is pending is still recorded unless it happens to
+    /// share the Service and source port.
+    pub fn mark_ingress_connection(&self, service: &str, source_port: u16) {
+        let mut inner = self.inner.lock().expect("indicator tracker lock poisoned");
+        prune_ingress_marks(&mut inner.ingress_marks);
+        if inner.ingress_marks.len() < MAX_PENDING_INGRESS_MARKS {
+            inner
+                .ingress_marks
+                .push((service.to_string(), source_port, Instant::now()));
+        }
+    }
+
+    /// Withdraw a mark whose dial never reached the proxy (connect
+    /// refused or timed out), so it cannot swallow a later direct
+    /// connection. A no-op when the proxy already claimed it.
+    pub fn cancel_ingress_mark(&self, service: &str, source_port: u16) {
+        let mut inner = self.inner.lock().expect("indicator tracker lock poisoned");
+        if let Some(pos) = inner
+            .ingress_marks
+            .iter()
+            .position(|(s, port, _)| s == service && *port == source_port)
+        {
+            inner.ingress_marks.remove(pos);
+        }
+    }
+
+    /// Claim the mark for an accepted proxy connection to `service`
+    /// from `source_port`: true when it is Ingress-originated and
+    /// the proxy must not record it. Each mark claims once.
+    pub fn take_ingress_mark(&self, service: &str, source_port: u16) -> bool {
+        let mut inner = self.inner.lock().expect("indicator tracker lock poisoned");
+        prune_ingress_marks(&mut inner.ingress_marks);
+        match inner
+            .ingress_marks
+            .iter()
+            .position(|(s, port, _)| s == service && *port == source_port)
+        {
+            Some(pos) => {
+                inner.ingress_marks.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Drop marks older than [`INGRESS_MARK_TTL`]: their dial never
+/// reached the proxy (or its task died), and a stale mark must not
+/// swallow an unrelated direct connection reusing the source port.
+fn prune_ingress_marks(marks: &mut Vec<(String, u16, Instant)>) {
+    let now = Instant::now();
+    marks.retain(|(_, _, marked_at)| now.duration_since(*marked_at) < INGRESS_MARK_TTL);
+}
+
+/// The Deployment a backend Service serves, for indicator
+/// recording (fleetr#236, fleetr#245): the unique Deployment whose
+/// selector equals the Service's selector, else the Deployment
+/// named by the selector's `app` label (the metrics collector's
+/// convention) when it exists. `None` when neither identifies one
+/// Deployment: recording under a guessed name would attribute
+/// another Deployment's errors to this rule. Pure.
+pub fn deployment_for_service(
+    services: &[Service],
+    deployments: &[Deployment],
+    service: &str,
+) -> Option<String> {
+    let svc = services.iter().find(|s| s.metadata.name == service)?;
+    if !svc.spec.selector.is_empty() {
+        let mut matching = deployments
+            .iter()
+            .filter(|d| d.spec.selector == svc.spec.selector);
+        if let Some(only) = matching.next() {
+            if matching.next().is_none() {
+                return Some(only.metadata.name.clone());
+            }
+        }
+    }
+    let app = svc.spec.selector.get("app")?;
+    deployments
+        .iter()
+        .any(|d| &d.metadata.name == app)
+        .then(|| app.clone())
 }
 
 /// One (Node, Deployment) series on the leader: timestamped cumulative
@@ -409,6 +527,25 @@ mod tests {
         assert_eq!(web.latency_buckets[7], 1); // <=1000ms
         assert_eq!(*web.latency_buckets.last().unwrap(), 1); // +Inf
         assert_eq!(tracker.dropped(), 0);
+    }
+
+    /// An Ingress mark claims exactly the connection it was made
+    /// for (same Service and source port), exactly once; a direct
+    /// connection with a different port or Service is not claimed,
+    /// and a cancelled mark claims nothing. Fails if marks match by
+    /// Service alone or are reusable, either of which would swallow
+    /// direct cluster-IP connections (fleetr#245).
+    #[test]
+    fn ingress_marks_claim_once_by_service_and_port() {
+        let tracker = IndicatorTracker::new();
+        tracker.mark_ingress_connection("web", 40_001);
+        assert!(!tracker.take_ingress_mark("web", 40_002));
+        assert!(!tracker.take_ingress_mark("api", 40_001));
+        assert!(tracker.take_ingress_mark("web", 40_001));
+        assert!(!tracker.take_ingress_mark("web", 40_001));
+        tracker.mark_ingress_connection("web", 40_003);
+        tracker.cancel_ingress_mark("web", 40_003);
+        assert!(!tracker.take_ingress_mark("web", 40_003));
     }
 
     /// The measured error ratio is the window diff summed over

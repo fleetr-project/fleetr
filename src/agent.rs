@@ -1411,8 +1411,8 @@ pub async fn run_until<R: ContainerRuntime>(
         LogStore::new(cfg.log_dir.clone()),
     );
     state.capacity = cfg.capacity;
-    // One indicator tracker for Ingress recording + the log
-    // listener's snapshot fetch (fleetr#236).
+    // One indicator tracker for Ingress + Service proxy recording
+    // and the log listener's snapshot fetch (fleetr#236, fleetr#245).
     let indicators = std::sync::Arc::new(IndicatorTracker::new());
     // The Pod log listener: bind first so the registered address is the bound
     // one (port 0 is ephemeral). A bind failure is not fatal to the agent --
@@ -1458,9 +1458,11 @@ pub async fn run_until<R: ContainerRuntime>(
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
     let runner: std::sync::Arc<dyn ProbeRunner> = std::sync::Arc::new(NetProbeRunner);
     let mut network = NetworkState::default();
-    // One activity tracker for proxy + Ingress (fleetr#141).
+    // One activity tracker for proxy + Ingress (fleetr#141); the
+    // indicator tracker is shared by proxy, Ingress and the log
+    // listener (fleetr#245).
     let activity = std::sync::Arc::new(ActivityTracker::new());
-    let mut proxy = ServiceProxy::with_activity(activity.clone());
+    let mut proxy = ServiceProxy::with_shared(activity.clone(), indicators.clone());
     let mut dns = ClusterDns::new();
     // Node conditions (disk error, memory pressure) for
     // evacuation risk scoring (fleetr-agent#27), published into
