@@ -1401,6 +1401,161 @@ mod tests {
     }
 
     #[test]
+    fn peer_signals_reads_node_conditions_and_peer_health_reports() {
+        use fleetr_api::cluster::Host as _;
+        use fleetr_api::types::{NodeSpec, NodeStatus, ObjectMeta, Resources};
+        // Three real members with manual message delivery, so the
+        // Node objects land in the leader's store through Raft
+        // exactly as an agent's conditions publish would. This is
+        // the glue `fresh_disk_error` alone cannot cover: a broken
+        // peer-to-Node lookup (or a dropped PeerHealth read) would
+        // leave both signals false in production while the unit
+        // tests stay green.
+        let dir =
+            std::env::temp_dir().join(format!("fleetr-server-peer-signals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let peers: BTreeMap<NodeId, SocketAddr> = (1..=3)
+            .map(|id| (id, SocketAddr::from(([127, 0, 0, 1], 7000 + id as u16))))
+            .collect();
+        let mut nodes: Vec<Tracked> = (1..=3)
+            .map(|id| {
+                let node_dir = dir.join(id.to_string());
+                std::fs::create_dir_all(&node_dir).unwrap();
+                let mut cfg = NodeConfig::new(id, node_dir.clone(), peers.clone());
+                cfg.election_ticks = 3;
+                cfg.heartbeat_ticks = 1;
+                let replica = Replica::open_with_audit(
+                    raft_config(&cfg),
+                    FileWal::open(node_dir.join("raft.wal")).unwrap(),
+                    FileAudit::open(node_dir.join("audit.log")).unwrap(),
+                )
+                .unwrap();
+                Tracked {
+                    member: Member::new(replica, 0),
+                    retention_revisions: cfg.retention_revisions,
+                    leader: Arc::new(AtomicBool::new(false)),
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    heal: None,
+                }
+            })
+            .collect();
+        fn drive(nodes: &mut [Tracked], rounds: usize) {
+            let mut queue: std::collections::VecDeque<Envelope> = Default::default();
+            for _ in 0..rounds {
+                for node in nodes.iter_mut() {
+                    queue.extend(node.tick().unwrap().messages);
+                }
+                while let Some(env) = queue.pop_front() {
+                    let to = (env.to - 1) as usize;
+                    queue.extend(nodes[to].receive(env).unwrap().messages);
+                }
+            }
+        }
+        drive(&mut nodes, 50);
+        let leader = nodes
+            .iter()
+            .position(|n| n.member.replica().node().role() == Role::Leader)
+            .expect("a leader is elected");
+        let leader_id = leader as NodeId + 1;
+        let others: Vec<NodeId> = (1..=3).filter(|id| *id != leader_id).collect();
+        let (fresh_peer, stale_peer) = (others[0], others[1]);
+
+        let now = 1_000_000;
+        let node_with_conditions = |id: NodeId, reported_at_ms: u64| Node {
+            metadata: ObjectMeta {
+                name: node_identity(id),
+                ..Default::default()
+            },
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: 4000,
+                    memory_bytes: 1 << 30,
+                },
+                unschedulable: false,
+            },
+            status: NodeStatus {
+                ready: true,
+                log_address: None,
+                pod_cidr: None,
+                address: None,
+                service_activity: None,
+                conditions: Some(NodeConditionsReport {
+                    reported_at_ms,
+                    disk_error_since_ms: Some(reported_at_ms),
+                    memory_pressure_since_ms: None,
+                }),
+            },
+        };
+        for (id, reported_at_ms) in [
+            (fresh_peer, now),
+            (stale_peer, now - CONDITIONS_FRESH_MS - 1),
+        ] {
+            let write = Write::put(
+                node_with_conditions(id, reported_at_ms),
+                Audit::new("admin", Some("peer_signals test")),
+                now,
+            )
+            .unwrap();
+            let (_, out) = nodes[leader].submit(write).unwrap();
+            let mut queue: std::collections::VecDeque<Envelope> = out.messages.into();
+            while let Some(env) = queue.pop_front() {
+                let to = (env.to - 1) as usize;
+                queue.extend(nodes[to].receive(env).unwrap().messages);
+            }
+        }
+        // Drive until both Node objects are readable from the
+        // leader's store (the writes committed and applied).
+        let mut landed = false;
+        for _ in 0..100 {
+            drive(&mut nodes, 1);
+            let reader = Reader::new(nodes[leader].member.store());
+            if reader.get::<Node>(&node_identity(fresh_peer), None).is_ok()
+                && reader.get::<Node>(&node_identity(stale_peer), None).is_ok()
+            {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "Node writes never landed in the leader's store");
+
+        // The stale peer also reports a snapshot it failed to
+        // install; no further driving, so no AppendResp proof can
+        // clear the report before the observation.
+        nodes[leader]
+            .receive(Envelope {
+                from: stale_peer,
+                to: leader_id,
+                body: Body::PeerHealth { snapshot_index: 5 },
+            })
+            .unwrap();
+
+        let signals = nodes[leader].peer_signals(now);
+        assert_eq!(
+            signals[&fresh_peer],
+            PeerSignals {
+                disk_error: true,
+                snapshot_inconsistent: false,
+            },
+            "fresh latched disk error on node-{fresh_peer} must be observed"
+        );
+        assert_eq!(
+            signals[&stale_peer],
+            PeerSignals {
+                disk_error: false,
+                snapshot_inconsistent: true,
+            },
+            "stale disk report must not latch; PeerHealth report must be observed"
+        );
+        assert_eq!(
+            signals[&leader_id],
+            PeerSignals::default(),
+            "a member with no Node object observes both signals false"
+        );
+        drop(nodes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snapshot_install_failure_reports_peer_health_to_the_leader() {
         use fleetr_api::cluster::Host as _;
         let dir = std::env::temp_dir().join(format!(
