@@ -21,7 +21,7 @@ fleetr-pki = { git = "https://github.com/fleetr-project/fleetr-pki", branch = "m
 serde = "1"
 # SHA-256 for the backup manifest (fleetr#153); already in the lockfile
 # through other dependencies, this only makes it direct.
-sha2 = "0.10"
+sha2 = "0.11"
 # `poll` on stdout, so `ctl get -w | head` stops instead of polling a closed pipe.
 libc = "0.2"
 rustls = "0.23.49"
