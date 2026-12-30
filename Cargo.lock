@@ -1257,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "fleetr-sim"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#85bba53b8e67a85a5c34c9dc39380da225831e70"
+source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#2cda530ee5256141f73f4b4e38404e15a6688eff"
 
 [[package]]
 name = "fleetr-store"
