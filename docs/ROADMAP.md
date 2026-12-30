@@ -52,8 +52,8 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Logs: shipper, sparse time+label index, retention, `logs -f` | fleetr-logs | logs#1, f#27, f#36 |
 | Live migration stages 1 and 2 | fleetr-migrate | migrate#1 |
 | Raft self-healing | fleetr-raft | raft#24, f#195 |
-| Automatic live evacuation | fleetr-ctrl | ctrl#35 |
-| Metrics-driven rollback | fleetr-ctrl | ctrl#36 |
+| Automatic live evacuation | fleetr-ctrl | ctrl#35, api#98, agent#27, f#199 |
+| Metrics-driven rollback | fleetr-ctrl | ctrl#36, ctrl#41, f#198 |
 | Node auto-packing and sleep | fleetr-ctrl | ctrl#37 |
 | Scale to zero | fleetr-ctrl | ctrl#15 |
 | Joint consensus | fleetr-raft | raft#15 |
@@ -61,6 +61,19 @@ Repos `fleetr-volume`, `fleetr-logs`, `fleetr-migrate`, `fleetr-metrics` exist a
 | Registry client, OCI layout unpack | fleetr-runtime | runtime#15 |
 | Packaging/templating, release distribution | fleetr | f#34 |
 | Pod-to-Pod mTLS | fleetr-pki | pki#6, pki#7 |
+| Shortcut follow-ups: Agent Pod-status scope, restart-budget reset, large-rollout planning, `ctl config` subcommands, per-image pull locks | fleetr-api/agent/ctrl/ctl/runtime | api#100, agent#31, ctrl#43, ctl#65, runtime#51 |
+| Shortcut follow-ups: Ingress idle timeout, probes off the agent tick, streaming blob download | fleetr/agent/runtime | f#206, agent#33, runtime#53 |
+| Shortcut follow-ups: poison log writer on failed truncate, percent-decoded Ingress path matching, accept-error backoff, linear log-overlap alignment, GNU.sparse 1.0 unpack | fleetr-agent/fleetr/fleetr-api/fleetr-ctl/fleetr-runtime | agent#35, f#210, api#102, ctl#67, runtime#55 |
+| Shortcut follow-ups: token on chain Redirect, JSON-Pointer diff paths, log segment fsync per pump, typed client Timeout, snapshot resend suppression | fleetr-volume/fleetr-ctl/fleetr-agent/fleetr-api/fleetr-raft | volume#17, ctl#69, agent#37, api#104, raft#26 |
+| Shortcut follow-ups: cache cap counts rootfs, pending-read expiry, statvfs disk sampling, oci-layout unpack cache | fleetr-runtime/fleetr-api/fleetr-agent/fleetr | runtime#57, api#106, agent#39, f#216 |
+| Shortcut follow-ups: leaf hot-reload, snapshot image version, layer ownership/xattrs, log segment record magic, incremental membership refresh | fleetr/fleetr-store/fleetr-runtime/fleetr-agent/fleetr-raft | f#219, store#32, runtime#59, agent#41, raft#28 |
+| Shortcut follow-ups (planner, queue empty) | fleetr, fleetr-api, fleetr-volume, fleetr-store, fleetr-pki | f#233, api#111, volume#21, store#34, pki#10 |
+| Shortcut follow-ups (planner, queue empty) | fleetr-ctrl, fleetr-agent, fleetr-volume, fleetr-store, fleetr | ctrl#48, agent#45, volume#23, store#36, f#242 |
+| Shortcut follow-ups (planner, queue empty) | fleetr-api, fleetr-volume, fleetr-metrics, fleetr, fleetr-ctl | api#115, volume#25, metrics#5, f#245, ctl#73 |
+| Shortcut follow-ups (planner, queue empty) | fleetr, fleetr-runtime, fleetr-sim, fleetr-store, fleetr-api | f#248, runtime#61, sim#8, store#38, api#117 |
+| Shortcut follow-ups (planner, queue empty) | fleetr-ctrl, fleetr-agent, fleetr-api, fleetr-volume, fleetr | ctrl#50, agent#47, api#120, volume#27, f#251 |
+| Shortcut follow-ups (planner, queue empty) | fleetr, fleetr-api, fleetr-raft, fleetr-volume, fleetr-ctrl | f#256, api#125, raft#34, volume#31, ctrl#52 |
+| Shortcut/sim follow-ups: per-probe timing in agent, accept-error observability, sched/ctrl sim chaos adapters, Stage1Config derivation | fleetr-agent, fleetr-api, fleetr-sched, fleetr-ctrl, fleetr-migrate | agent#51, api#127, sched#12, ctrl#54, migrate#5 |
 
 ## Phase 3 (needs human approval, see RUNNER.md)
 | Item | Repo | Issues |
