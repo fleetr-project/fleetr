@@ -47,6 +47,16 @@
 //! A missing or corrupt table degrades to that orphan path: unknown
 //! containers are listed exited under a placeholder spec and stopped.
 //!
+//! Per-run incarnation (fleetr#254): each start is assigned a fresh
+//! non-zero `RunningContainer.incarnation`, persisted in the spec table
+//! beside the spec before the container starts, so the listing is
+//! stable across listings of the same run, differs after a restart
+//! (including one entirely between agent ticks), and survives agent
+//! restart adoption. Containers with no recorded incarnation -- a spec
+//! table written before incarnations were recorded, or an orphan with
+//! no spec entry -- list incarnation 0 (unknown), which keeps the
+//! agent's old probe-state behaviour for that run.
+//!
 //! Registry pulls honor `$FLEETR_IMAGE_PULL_POLICY`
 //! (`always` / `if-not-present` (default) / `never`),
 //! `$FLEETR_IMAGE_CACHE_MAX_BYTES` (blob-store cap; eviction never
@@ -246,6 +256,17 @@ pub struct OciRuntime<R = Runtime> {
     /// container's tree survives a restart prune even if the layout on
     /// disk has since changed or vanished.
     layout_digests: BTreeMap<ContainerKey, String>,
+    /// Per-run incarnation id of each container (fleetr#254): assigned
+    /// fresh at every start and persisted with the spec table, so an
+    /// adopted container keeps the incarnation of the run the previous
+    /// agent started. Absent (listed as 0, unknown) only for entries
+    /// persisted before incarnations were recorded.
+    incarnations: BTreeMap<ContainerKey, u64>,
+    /// Next incarnation id to hand out. Seeded from the clock and pid
+    /// at construction and stepped by a large odd constant per start,
+    /// so ids are non-zero, distinct within this process, and (short
+    /// of a clock/pid collision) distinct from a previous agent's.
+    next_incarnation: u64,
     /// How much of each container's log file `take_output` already returned.
     read: BTreeMap<ContainerKey, u64>,
     /// Where `specs` is persisted for restart adoption; `None` in tests
@@ -314,6 +335,9 @@ impl PullSettings {
 /// table persistence, or the inner runtime refusing the resolved spec).
 struct FailedStart {
     spec: Container,
+    /// Fresh incarnation id for this attempt, so a failed start never
+    /// lists under a previous run's incarnation.
+    incarnation: u64,
     /// The network mode the start was attempted with, so the exited
     /// listing does not look like a mode flip to the sync plan.
     host_network: bool,
@@ -489,6 +513,19 @@ fn now_unix_nanos() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+/// Seed for the per-start incarnation ids (see `OciRuntime`): clock
+/// nanos mixed with the pid, forced non-zero. Ids only need to differ
+/// between successive runs of one container, never to be ordered or
+/// guessable-proof, so no randomness source is needed.
+fn incarnation_seed() -> u64 {
+    let seed = now_unix_nanos() ^ (u64::from(std::process::id()) << 32);
+    if seed == 0 {
+        1
+    } else {
+        seed
+    }
 }
 
 /// The manifest digest a layout resolves to for this host: the same
@@ -1027,10 +1064,16 @@ impl<R> OciRuntime<R> {
     {
         let listed: std::collections::BTreeSet<String> =
             rt.list().into_iter().map(|info| info.id).collect();
-        let (mut specs, mut digests, mut layout_digests) = load_specs(&path);
+        let SpecTable {
+            mut specs,
+            mut digests,
+            mut layout_digests,
+            mut incarnations,
+        } = load_specs(&path);
         specs.retain(|key, _| listed.contains(&id(key)));
         digests.retain(|key, _| specs.contains_key(key));
         layout_digests.retain(|key, _| specs.contains_key(key));
+        incarnations.retain(|key, _| specs.contains_key(key));
         let state_dir = path.parent().map(Path::to_path_buf);
         // Prune what a previous agent left under `.images/`: stale
         // unpack temporaries, and legacy per-container trees of
@@ -1064,6 +1107,8 @@ impl<R> OciRuntime<R> {
             specs,
             digests,
             layout_digests,
+            incarnations,
+            next_incarnation: incarnation_seed(),
             read: BTreeMap::new(),
             specs_path: Some(path),
             state_dir,
@@ -1095,6 +1140,20 @@ impl<R> OciRuntime<R> {
         }
     }
 
+    /// A fresh non-zero incarnation id for a new start, distinct from
+    /// every id this process handed out and from any adopted run's.
+    fn fresh_incarnation(&mut self) -> u64 {
+        loop {
+            let id = self.next_incarnation;
+            // Large odd step: successive ids differ widely, and the
+            // sequence cannot revisit a value within any real uptime.
+            self.next_incarnation = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            if id != 0 && !self.incarnations.values().any(|&live| live == id) {
+                return id;
+            }
+        }
+    }
+
     /// Persist the spec table atomically (write-then-rename), so a crash
     /// mid-write leaves the previous table, never a torn one.
     fn persist_specs(&self) -> std::io::Result<()> {
@@ -1111,6 +1170,7 @@ impl<R> OciRuntime<R> {
                         spec,
                         manifest_digest: self.digests.get(key).map(String::as_str),
                         layout_manifest_digest: self.layout_digests.get(key).map(String::as_str),
+                        incarnation: self.incarnations.get(key).copied().filter(|&id| id != 0),
                     },
                 )
             })
@@ -1132,6 +1192,8 @@ impl<R> OciRuntime<R> {
             specs: BTreeMap::new(),
             digests: BTreeMap::new(),
             layout_digests: BTreeMap::new(),
+            incarnations: BTreeMap::new(),
+            next_incarnation: incarnation_seed(),
             read: BTreeMap::new(),
             specs_path: None,
             state_dir: None,
@@ -1153,6 +1215,10 @@ struct PersistedSpec<'a> {
     manifest_digest: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_manifest_digest: Option<&'a str>,
+    /// Per-run incarnation id (fleetr#254); absent in tables written
+    /// before it was recorded, which list incarnation 0 (unknown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incarnation: Option<u64>,
 }
 
 /// Read a persisted spec table, returning the specs and the started-with
@@ -1163,14 +1229,18 @@ struct PersistedSpec<'a> {
 /// could be recovered, down to an empty table; the placeholder path in
 /// `list` then stops unknown containers instead of adopting them, which
 /// is safe but not seamless.
-fn load_specs(
-    path: &Path,
-) -> (
-    BTreeMap<ContainerKey, Container>,
-    BTreeMap<ContainerKey, String>,
-    BTreeMap<ContainerKey, String>,
-) {
-    let empty = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+/// The restored spec table: specs plus the per-container facts
+/// persisted beside them (started-with digests, incarnation ids).
+#[derive(Default)]
+struct SpecTable {
+    specs: BTreeMap<ContainerKey, Container>,
+    digests: BTreeMap<ContainerKey, String>,
+    layout_digests: BTreeMap<ContainerKey, String>,
+    incarnations: BTreeMap<ContainerKey, u64>,
+}
+
+fn load_specs(path: &Path) -> SpecTable {
+    let empty = SpecTable::default();
     let Ok(text) = std::fs::read_to_string(path) else {
         return empty;
     };
@@ -1187,12 +1257,13 @@ fn load_specs(
     let mut specs = BTreeMap::new();
     let mut digests = BTreeMap::new();
     let mut layout_digests = BTreeMap::new();
+    let mut incarnations = BTreeMap::new();
     for (cid, entry) in by_id {
         let Some(key) = key_from_id(&cid) else {
             continue;
         };
         // New entries wrap the spec; old entries are the spec itself.
-        let (spec_value, digest, layout_digest) = match entry.get("spec") {
+        let (spec_value, digest, layout_digest, incarnation) = match entry.get("spec") {
             Some(spec) => (
                 spec.clone(),
                 entry
@@ -1203,8 +1274,12 @@ fn load_specs(
                     .get("layout_manifest_digest")
                     .and_then(|d| d.as_str())
                     .map(str::to_string),
+                entry
+                    .get("incarnation")
+                    .and_then(|i| i.as_u64())
+                    .filter(|&id| id != 0),
             ),
-            None => (entry, None, None),
+            None => (entry, None, None, None),
         };
         let Ok(spec) = serde_json::from_value::<Container>(spec_value) else {
             continue;
@@ -1215,9 +1290,17 @@ fn load_specs(
         if let Some(digest) = layout_digest {
             layout_digests.insert(key.clone(), digest);
         }
+        if let Some(incarnation) = incarnation {
+            incarnations.insert(key.clone(), incarnation);
+        }
         specs.insert(key, spec);
     }
-    (specs, digests, layout_digests)
+    SpecTable {
+        specs,
+        digests,
+        layout_digests,
+        incarnations,
+    }
 }
 
 /// Decide how a start joins the network, from the record snapshot.
@@ -1410,11 +1493,16 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         // retry, the restart count moves) with the error returned once by
         // `take_output` into the Pod logs — never an absent container the
         // plan would retry every tick, re-unpacking the layout each time.
+        // One fresh incarnation for this attempt, whichever way it
+        // ends: a running container lists under it, and a failed start
+        // lists exited under it instead of a previous run's id.
+        let incarnation = self.fresh_incarnation();
         let fail = |this: &mut Self, error: String| {
             this.failed.insert(
                 key.clone(),
                 FailedStart {
                     spec: spec.clone(),
+                    incarnation,
                     host_network,
                     error: error.clone(),
                     reported: false,
@@ -1481,6 +1569,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         // unknown orphan and gets stopped. If the table cannot be
         // written, do not start a container we could not adopt back.
         self.specs.insert(key.clone(), spec.clone());
+        self.incarnations.insert(key.clone(), incarnation);
         if let Some(digest) = digest {
             self.digests.insert(key.clone(), digest);
         }
@@ -1491,6 +1580,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             self.specs.remove(key);
             self.digests.remove(key);
             self.layout_digests.remove(key);
+            self.incarnations.remove(key);
             self.reservations.remove(&key.pod);
             return fail(self, format!("persist spec table: {e}"));
         }
@@ -1507,6 +1597,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             self.specs.remove(key);
             self.digests.remove(key);
             self.layout_digests.remove(key);
+            self.incarnations.remove(key);
             // Best effort: a stale entry is pruned on the next startup
             // because the runtime does not list the container.
             if let Err(e) = self.persist_specs() {
@@ -1546,6 +1637,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         self.specs.remove(key);
         self.digests.remove(key);
         self.layout_digests.remove(key);
+        self.incarnations.remove(key);
         self.read.remove(key);
         self.remove_unpacked(key);
         self.prune_layouts();
@@ -1586,6 +1678,9 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                     state,
                     pod_ip: info.pod_ip,
                     host_network: info.pod_ip.is_none(),
+                    // The per-start id recorded at start (persisted
+                    // for adoption); 0 only when none was recorded.
+                    incarnation: self.incarnations.get(key).copied().unwrap_or(0),
                 })
             })
             .collect();
@@ -1640,6 +1735,9 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 state: ContainerState::Exited { code },
                 pod_ip: info.pod_ip,
                 host_network: info.pod_ip.is_none(),
+                // Orphan: its start was never observed here, so the
+                // run identity is genuinely unknown.
+                incarnation: 0,
             });
         }
         // Start failures list as exited under the wanted spec
@@ -1652,6 +1750,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 state: ContainerState::Exited { code: -1 },
                 pod_ip: None,
                 host_network: failed.host_network,
+                incarnation: failed.incarnation,
             });
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -2000,6 +2099,34 @@ mod tests {
         assert_eq!(rt.list()[0].state, ContainerState::Running);
     }
 
+    /// fleetr#254: the listing reports a fresh non-zero incarnation
+    /// per start, stable across listings of the same run. This fails
+    /// if the listing fills a constant (or 0) instead of the per-start
+    /// id, which is what probe state keying relies on.
+    #[test]
+    fn listing_reports_a_fresh_incarnation_per_start() {
+        let mut rt = OciRuntime::from_inner(FakeRuntime::default());
+        rt.start(&key(), &spec(), true).unwrap();
+        let first = rt.list()[0].incarnation;
+        assert_ne!(first, 0, "a started container lists a non-zero incarnation");
+        assert_eq!(rt.list()[0].incarnation, first, "stable within one run");
+
+        // Restart between listings: the next run must not reuse the id.
+        rt.stop(&key()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
+        let second = rt.list()[0].incarnation;
+        assert_ne!(second, 0);
+        assert_ne!(second, first, "restart must report a fresh incarnation");
+
+        // Restart entirely between agent ticks (no listing in between)
+        // is still a new run with a new id.
+        rt.stop(&key()).unwrap();
+        rt.start(&key(), &spec(), true).unwrap();
+        let third = rt.list()[0].incarnation;
+        assert_ne!(third, second);
+        assert_ne!(third, first);
+    }
+
     #[test]
     fn resources_map_to_cgroup_limits_with_zero_unset() {
         assert_eq!(
@@ -2122,6 +2249,8 @@ mod tests {
         // First agent process: start the container (spec persisted first).
         let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
         first.start(&key(), &spec(), true).unwrap();
+        let incarnation = first.list()[0].incarnation;
+        assert_ne!(incarnation, 0);
         // The container outlives the agent: the runtime a restarted agent
         // constructs re-adopts it (fleetr-runtime#12), modeled here by a
         // fresh fake still listing it as running.
@@ -2137,6 +2266,9 @@ mod tests {
         // wanted spec already running and issues no Stop or Start.
         assert_eq!(listed[0].spec, spec());
         assert_eq!(listed[0].state, ContainerState::Running);
+        // The adopted run keeps its recorded incarnation (fleetr#254),
+        // so probe state survives the agent restart with the container.
+        assert_eq!(listed[0].incarnation, incarnation);
         assert!(
             matches!(
                 restarted.start(&key(), &spec(), true),
