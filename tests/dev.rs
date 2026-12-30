@@ -112,12 +112,18 @@ async fn dev_cluster_elects_a_leader_replicates_and_reconciles() {
         (0, 0),
         "no faults without --faults: {s:?}"
     );
+    assert_eq!(
+        (s.partitions, s.heals, s.partition_dropped),
+        (0, 0, 0),
+        "no partitions without --faults: {s:?}"
+    );
     assert_eq!(s.delivered, s.sent, "{s:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dev_cluster_still_converges_with_message_faults() {
-    // 10% loss, duplicates and reordering: slower, but Raft must still converge.
+async fn dev_cluster_still_converges_with_faults() {
+    // 10% loss, duplicates, reordering and partitions isolating one node:
+    // slower, but the majority side must still converge.
     let s = run("faults", 11, true, Duration::from_secs(60)).await;
     // The router must apply the fates it draws: ~10% dropped and ~5% duplicated of
     // hundreds of heartbeats and votes.

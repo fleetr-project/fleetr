@@ -5,13 +5,14 @@
 //! The nodes are ordinary [`server`] nodes (Raft, store on disk, API over mutual TLS,
 //! controllers on the leader); only the peer transport differs. Envelopes travel through an
 //! in-process [`Router`] instead of sockets, and `--faults` makes the router drop, duplicate
-//! and delay them with the fault model of the simulator harness (`fleetr_sim::Faults`),
-//! drawn from one `--seed`-seeded PRNG.
+//! and delay them and partition the nodes (one node isolated from the other two, then healed)
+//! with the fault model of the simulator harness (`fleetr_sim::Faults`), drawn from one
+//! `--seed`-seeded PRNG. Partition and heal are drawn per envelope at the `partition`/`heal`
+//! permille rates of `Faults::CHAOS`, where the simulator draws them per virtual tick.
 //!
-//! shortcut: only message faults (drop, duplicate, delay) are injected. Partitions and node
-//! crashes of `fleetr_sim::Faults` are not, because a real-time cluster has no virtual clock
-//! to schedule them on. Revisit when `fleetr dev` needs to reproduce those; until then use
-//! `scripts/e2e.sh` (kill -9) or the simulator tests.
+//! shortcut: node crashes of `fleetr_sim::Faults` are not injected, because a real-time
+//! cluster has no virtual clock to schedule them on. Revisit when `fleetr dev` needs to
+//! reproduce those; until then use `scripts/e2e.sh` (kill -9) or the simulator tests.
 //!
 //! Hypothesis: with the same `--seed` the sequence of fault decisions repeats, but the
 //! interleaving of real-time tasks does not, so a whole run is not reproducible. Verify by
@@ -46,12 +47,11 @@ pub const ADMIN: &str = "admin";
 /// Certificate identity for `fleetr agent` against a dev cluster.
 pub const AGENT: &str = "agent-a";
 
-/// The message faults `--faults` turns on: the drop, duplicate and delay parts of
-/// `Faults::CHAOS`.
-pub fn message_faults() -> Faults {
+/// The faults `--faults` turns on: the drop, duplicate, delay, partition and heal parts of
+/// `Faults::CHAOS` (partition 20 permille and heal 100 permille per envelope routed).
+/// Crashes stay out; see the module-level `shortcut:`.
+pub fn dev_faults() -> Faults {
     Faults {
-        partition: 0,
-        heal: 0,
         crash: 0,
         restart: 0,
         max_down: 0,
@@ -59,10 +59,23 @@ pub fn message_faults() -> Faults {
     }
 }
 
-/// Decides what happens to each envelope, from one seeded PRNG.
+/// What one envelope's fate was, beyond its delivery delays.
+struct Fate {
+    /// The delays, in ticks, of every copy to deliver: empty if dropped.
+    delays: Vec<u64>,
+    /// The envelope crossed the active partition and was dropped for that reason.
+    partition_dropped: bool,
+}
+
+/// Decides what happens to each envelope, from one seeded PRNG. Holds the partition
+/// state: at most one node is isolated from the other two, and envelopes crossing
+/// that cut are dropped until the partition heals.
 pub struct Link {
     rng: Rng,
     faults: Faults,
+    isolated: Option<NodeId>,
+    partitions: u64,
+    heals: u64,
 }
 
 impl Link {
@@ -70,26 +83,63 @@ impl Link {
         Link {
             rng: Rng::new(seed),
             faults,
+            isolated: None,
+            partitions: 0,
+            heals: 0,
         }
     }
 
-    /// The delays, in ticks, of every copy of one envelope to deliver: empty if it is
-    /// dropped, two entries if it is duplicated. Without faults: exactly `[0]`.
-    pub fn fate(&mut self) -> Vec<u64> {
+    /// Draw the partition toggle for one envelope, as the simulator does per tick:
+    /// an active partition heals at the `heal` rate, otherwise one starts at the
+    /// `partition` rate, isolating one seeded-random node. A zero rate draws
+    /// nothing, so faults off (or a rate of zero) leaves routing untouched.
+    fn toggle_partition(&mut self) {
+        let f = self.faults;
+        if self.isolated.is_some() {
+            if f.heal > 0 && self.rng.chance(f.heal) {
+                self.isolated = None;
+                self.heals += 1;
+            }
+        } else if f.partition > 0 && self.rng.chance(f.partition) {
+            self.isolated = Some(IDS[self.rng.below(IDS.len() as u64) as usize]);
+            self.partitions += 1;
+        }
+    }
+
+    /// The fate of one envelope from `from` to `to`: the partition toggle is drawn
+    /// first (so an envelope that heals the partition routes, and one that starts
+    /// it may be dropped by it), then the message faults. Without faults: exactly
+    /// one copy at delay 0, never partition-dropped.
+    fn fate(&mut self, from: NodeId, to: NodeId) -> Fate {
+        self.toggle_partition();
+        if let Some(isolated) = self.isolated {
+            if (from == isolated) != (to == isolated) {
+                return Fate {
+                    delays: Vec::new(),
+                    partition_dropped: true,
+                };
+            }
+        }
         let f = self.faults;
         if self.rng.chance(f.drop) {
-            return Vec::new();
+            return Fate {
+                delays: Vec::new(),
+                partition_dropped: false,
+            };
         }
         let copies = if self.rng.chance(f.duplicate) { 2 } else { 1 };
-        (0..copies)
-            .map(|_| {
-                if f.max_delay == 0 {
-                    0
-                } else {
-                    self.rng.below(f.max_delay + 1)
-                }
-            })
-            .collect()
+        Fate {
+            delays: (0..copies)
+                .map(|_| {
+                    if f.max_delay == 0 {
+                        0
+                    } else {
+                        self.rng.below(f.max_delay + 1)
+                    }
+                })
+                .collect(),
+            partition_dropped: false,
+        }
     }
 }
 
@@ -98,12 +148,18 @@ impl Link {
 pub struct RouterStats {
     /// Envelopes taken from a node's outbox for a known member.
     pub sent: u64,
-    /// Envelopes with no copy delivered.
+    /// Envelopes with no copy delivered (partition drops included).
     pub dropped: u64,
     /// Envelopes delivered twice.
     pub duplicated: u64,
     /// Copies handed to a member (a duplicated envelope counts twice).
     pub delivered: u64,
+    /// Partitions started.
+    pub partitions: u64,
+    /// Partitions healed.
+    pub heals: u64,
+    /// Envelopes dropped for crossing the active partition (a subset of `dropped`).
+    pub partition_dropped: u64,
 }
 
 #[derive(Default)]
@@ -112,6 +168,7 @@ struct Counters {
     dropped: AtomicU64,
     duplicated: AtomicU64,
     delivered: AtomicU64,
+    partition_dropped: AtomicU64,
 }
 
 /// Delivers envelopes between the in-process nodes, through a [`Link`].
@@ -134,12 +191,39 @@ impl Router {
 
     pub fn stats(&self) -> RouterStats {
         let c = &self.counters;
+        let link = Self::lock(&self.link);
         RouterStats {
             sent: c.sent.load(Ordering::SeqCst),
             dropped: c.dropped.load(Ordering::SeqCst),
             duplicated: c.duplicated.load(Ordering::SeqCst),
             delivered: c.delivered.load(Ordering::SeqCst),
+            partitions: link.partitions,
+            heals: link.heals,
+            partition_dropped: c.partition_dropped.load(Ordering::SeqCst),
         }
+    }
+
+    /// Decide one envelope's fate and count it: the delays, in ticks, of every copy
+    /// to deliver (empty if dropped, by a message fault or by the partition).
+    fn decide(&self, from: NodeId, to: NodeId) -> Vec<u64> {
+        let fate = Self::lock(&self.link).fate(from, to);
+        let c = &self.counters;
+        c.sent.fetch_add(1, Ordering::SeqCst);
+        if fate.partition_dropped {
+            c.partition_dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        match fate.delays.len() {
+            0 => {
+                c.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+            1 => {}
+            _ => {
+                c.duplicated.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        c.delivered
+            .fetch_add(fate.delays.len() as u64, Ordering::SeqCst);
+        fate.delays
     }
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -156,22 +240,10 @@ impl Router {
         Self::lock(&self.servers).insert(id, server);
         vec![tokio::spawn(async move {
             while let Some(env) = outbox.recv().await {
-                let delays = Self::lock(&self.link).fate();
                 let Some(to) = Self::lock(&self.servers).get(&env.to).cloned() else {
                     continue;
                 };
-                let c = &self.counters;
-                c.sent.fetch_add(1, Ordering::SeqCst);
-                match delays.len() {
-                    0 => {
-                        c.dropped.fetch_add(1, Ordering::SeqCst);
-                    }
-                    1 => {}
-                    _ => {
-                        c.duplicated.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                c.delivered.fetch_add(delays.len() as u64, Ordering::SeqCst);
+                let delays = self.decide(env.from, env.to);
                 for d in delays {
                     let (to, env) = (to.clone(), env.clone());
                     let wait = self.tick * d as u32;
@@ -404,7 +476,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         .map(|(i, l)| Ok((*i, l.local_addr()?)))
         .collect::<io::Result<_>>()?;
     let faults = if cfg.faults {
-        message_faults()
+        dev_faults()
     } else {
         Faults::NONE
     };
@@ -497,8 +569,14 @@ mod tests {
     use super::*;
 
     fn fates(seed: u64, faults: Faults, n: usize) -> Vec<Vec<u64>> {
+        // Message faults only: partitions have their own Router tests below.
+        let faults = Faults {
+            partition: 0,
+            heal: 0,
+            ..faults
+        };
         let mut link = Link::new(seed, faults);
-        (0..n).map(|_| link.fate()).collect()
+        (0..n).map(|_| link.fate(2, 3).delays).collect()
     }
 
     #[test]
@@ -508,14 +586,14 @@ mod tests {
 
     #[test]
     fn the_same_seed_gives_the_same_fates_and_another_seed_differs() {
-        let f = message_faults();
+        let f = dev_faults();
         assert_eq!(fates(5, f, 300), fates(5, f, 300));
         assert_ne!(fates(5, f, 300), fates(6, f, 300));
     }
 
     #[test]
     fn faults_drop_duplicate_and_delay_within_the_bound() {
-        let f = message_faults();
+        let f = dev_faults();
         let all = fates(1, f, 5000);
         let dropped = all.iter().filter(|x| x.is_empty()).count();
         let dup = all.iter().filter(|x| x.len() == 2).count();
@@ -528,9 +606,110 @@ mod tests {
     }
 
     #[test]
-    fn message_faults_leave_out_partitions_and_crashes() {
-        let f = message_faults();
-        assert_eq!((f.partition, f.crash, f.restart, f.max_down), (0, 0, 0, 0));
+    fn dev_faults_include_partitions_and_leave_out_crashes() {
+        let f = dev_faults();
+        assert_eq!((f.crash, f.restart, f.max_down), (0, 0, 0));
         assert!(f.drop > 0 && f.duplicate > 0 && f.max_delay > 0);
+        assert!(f.partition > 0 && f.heal > 0);
+    }
+
+    fn router(faults: Faults) -> Arc<Router> {
+        Router::new(Link::new(7, faults), Duration::from_millis(1))
+    }
+
+    #[test]
+    fn router_partition_drops_cross_group_and_heal_restores() {
+        // No message faults and no random toggle: only the partition acts.
+        let r = router(Faults::NONE);
+        Router::lock(&r.link).isolated = Some(1);
+        assert_eq!(r.decide(1, 2), Vec::<u64>::new(), "cross-group dropped");
+        assert_eq!(r.decide(3, 1), Vec::<u64>::new(), "cross-group dropped");
+        assert_eq!(r.decide(2, 3), vec![0], "intra-group routes");
+        assert_eq!(r.decide(3, 2), vec![0], "intra-group routes");
+        let s = r.stats();
+        assert_eq!((s.sent, s.dropped, s.delivered), (4, 2, 2), "{s:?}");
+        assert_eq!(s.partition_dropped, 2, "partition drops counted: {s:?}");
+
+        Router::lock(&r.link).isolated = None;
+        assert_eq!(r.decide(1, 2), vec![0], "after heal cross-group routes");
+        assert_eq!(r.stats().partition_dropped, 2);
+    }
+
+    #[test]
+    fn router_starts_and_heals_partitions_at_the_fault_rates() {
+        // partition = 1000 permille: the first envelope starts a partition.
+        let start = Faults {
+            partition: 1000,
+            ..Faults::NONE
+        };
+        let r = router(start);
+        r.decide(2, 3);
+        assert_eq!(r.stats().partitions, 1);
+        let isolated = Router::lock(&r.link).isolated.expect("partition active");
+        assert!(IDS.contains(&isolated), "one dev node isolated");
+        let other = *IDS.iter().find(|id| **id != isolated).unwrap();
+        assert_eq!(r.decide(isolated, other), Vec::<u64>::new());
+        assert_eq!(r.stats().partition_dropped, 1);
+        assert_eq!(r.stats().partitions, 1, "no second partition while active");
+
+        // heal = 1000 permille: the next envelope heals first, then routes.
+        let heal = Faults {
+            heal: 1000,
+            ..Faults::NONE
+        };
+        let r = router(heal);
+        Router::lock(&r.link).isolated = Some(1);
+        assert_eq!(r.decide(1, 2), vec![0], "healing envelope routes");
+        let s = r.stats();
+        assert_eq!((s.heals, s.partition_dropped), (1, 0), "{s:?}");
+        assert_eq!(Router::lock(&r.link).isolated, None);
+    }
+
+    #[test]
+    fn router_partition_decisions_repeat_for_a_seed() {
+        let run = || {
+            let r = Router::new(Link::new(11, dev_faults()), Duration::from_millis(1));
+            for _ in 0..200 {
+                for from in IDS {
+                    for to in IDS {
+                        if from != to {
+                            r.decide(from, to);
+                        }
+                    }
+                }
+            }
+            r.stats()
+        };
+        let s = run();
+        assert_eq!(s, run(), "same seed, same fault decisions");
+        assert!(s.partitions > 0 && s.partition_dropped > 0, "{s:?}");
+        assert!(s.heals > 0, "partitions heal again: {s:?}");
+    }
+
+    #[test]
+    fn router_without_faults_drops_nothing_and_never_partitions() {
+        let r = router(Faults::NONE);
+        for _ in 0..500 {
+            for from in IDS {
+                for to in IDS {
+                    if from != to {
+                        assert_eq!(r.decide(from, to), vec![0]);
+                    }
+                }
+            }
+        }
+        let s = r.stats();
+        assert_eq!(
+            (
+                s.dropped,
+                s.duplicated,
+                s.partitions,
+                s.heals,
+                s.partition_dropped
+            ),
+            (0, 0, 0, 0, 0),
+            "{s:?}"
+        );
+        assert_eq!(s.delivered, s.sent);
     }
 }
