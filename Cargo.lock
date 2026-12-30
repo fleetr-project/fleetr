@@ -1148,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#e181ea849ddcf2ab40a359a7098de6e3f6c06d93"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#da050c30bd42cbadea32ed745ab9dea456997e1e"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1169,7 +1169,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#c74e141636203b81f015558f7472f8118a9fd2d2"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#01e9e10e722b9ba95ecc2f3451446a9ca867a1e5"
 dependencies = [
  "clap",
  "fleetr-api",
@@ -1219,7 +1219,7 @@ dependencies = [
 [[package]]
 name = "fleetr-raft"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#088e282a3df91784fe383026682baec8be2b5316"
+source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#11ba1cea26f4c5c7f3ff77493ac37fe81a98ac56"
 
 [[package]]
 name = "fleetr-runtime"
@@ -1262,7 +1262,7 @@ source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#85bba53b8
 [[package]]
 name = "fleetr-store"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#d30a36159bd9722c9f995d84f167291de2b67126"
+source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#d0c68576d7b91dfb7099a35573d6aa8d173322d7"
 dependencies = [
  "fleetr-raft",
 ]

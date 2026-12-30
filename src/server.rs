@@ -569,7 +569,7 @@ impl fleetr_api::cluster::Host for Tracked {
     fn store(&self) -> &Store {
         self.member.store()
     }
-    fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
+    fn audit(&self, q: &AuditQuery) -> io::Result<Vec<AuditRecord>> {
         self.member.replica().audit(q)
     }
     // Forward the RBAC setters to the member: without these the trait

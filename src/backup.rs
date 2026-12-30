@@ -275,7 +275,7 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
 mod tests {
     use super::*;
     use fleetr_store::replica::Wal;
-    use fleetr_store::{AuditOp, AuditRecord, AuditSegment};
+    use fleetr_store::{AuditOp, AuditQuery, AuditRecord, AuditSegment};
 
     /// A data directory holding a WAL with one snapshot-less hard state and
     /// an audit segment with one archived record, written through the real
@@ -338,9 +338,11 @@ mod tests {
             }
         );
         let audit = FileAudit::open(restored.join("audit.log")).unwrap();
-        assert_eq!(audit.records().len(), 1);
-        assert_eq!(audit.records()[0].actor, "admin");
-        assert_eq!(audit.records()[0].key, b"Deployment/web");
+        assert_eq!(audit.len(), 1);
+        let records = audit.query(&AuditQuery::default()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].actor, "admin");
+        assert_eq!(records[0].key, b"Deployment/web");
     }
 
     #[test]
@@ -390,8 +392,10 @@ mod tests {
             }
         );
         let audit = FileAudit::open(restored.join("audit.log")).unwrap();
-        assert_eq!(audit.records().len(), 1);
-        assert_eq!(audit.records()[0].actor, "admin");
+        assert_eq!(audit.len(), 1);
+        let records = audit.query(&AuditQuery::default()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].actor, "admin");
     }
 
     #[test]
