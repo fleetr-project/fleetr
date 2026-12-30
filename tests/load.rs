@@ -317,6 +317,7 @@ impl Cluster {
             cfg,
             self.agent_tls.clone(),
             FakeRuntime::default(),
+            None,
             server::now_ms,
         ))
     }

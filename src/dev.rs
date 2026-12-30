@@ -543,6 +543,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 agent_cfg,
                 tls,
                 fleetr_agent::sync::fake::FakeRuntime::default(),
+                None,
                 server::now_ms,
                 async move {
                     let _ = stopped.await;

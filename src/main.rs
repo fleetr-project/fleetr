@@ -648,14 +648,17 @@ async fn main() {
                 match a.runtime {
                     RuntimeKind::Fake => {
                         let rt = fleetr_agent::sync::fake::FakeRuntime::default();
-                        agent::run(cfg, tls, rt, server::now_ms).await;
+                        agent::run(cfg, tls, rt, None, server::now_ms).await;
                     }
                     RuntimeKind::Oci => {
                         #[cfg(target_os = "linux")]
                         {
                             let rt = oci_runtime::OciRuntime::new(&a.state_dir)
                                 .unwrap_or_else(|e| fail(format!("runtime: {e}")));
-                            agent::run(cfg, tls, rt, server::now_ms).await;
+                            // Exec probes run inside the container
+                            // through this handle (fleetr#256).
+                            let exec = rt.exec_executor();
+                            agent::run(cfg, tls, rt, Some(exec), server::now_ms).await;
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
