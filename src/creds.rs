@@ -12,9 +12,11 @@
 //! operator action that writes the file: nothing here re-issues from the CA,
 //! so a node holding only its leaf and `ca.der` keeps working.
 //!
-//! The CA key at rest is unencrypted (the decision documented on
-//! [`fleetr_pki::Ca`]): keep `ca.pem` on a trusted host only, and do not copy
-//! it to nodes that only need their own leaf and `ca.der`.
+//! The CA key at rest is plaintext unless a passphrase is configured (see
+//! [`ca_passphrase`]): with one, `pki init` writes the passphrase-encrypted
+//! PKCS#8 form ([`Ca::to_pem_encrypted`]) and `pki issue` needs the same
+//! passphrase to load it. Either way keep `ca.pem` on a trusted host only,
+//! and do not copy it to nodes that only need their own leaf and `ca.der`.
 
 use fleetr_pki::{Ca, Leaf, Usage};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -124,10 +126,80 @@ pub fn read_ca(dir: &Path) -> io::Result<CertificateDer<'static>> {
     Ok(CertificateDer::from(std::fs::read(dir.join("ca.der"))?))
 }
 
-/// Load the stored CA (certificate plus signing key) from `ca.pem`.
+/// Environment variable holding the CA passphrase itself.
+pub const CA_PASSPHRASE_ENV: &str = "FLEETR_CA_PASSPHRASE";
+/// Environment variable holding the path of a file whose contents are the
+/// CA passphrase (one trailing newline is stripped, as editors and secret
+/// mounts add one). Takes precedence over [`CA_PASSPHRASE_ENV`].
+pub const CA_PASSPHRASE_FILE_ENV: &str = "FLEETR_CA_PASSPHRASE_FILE";
+
+/// Source the configured CA passphrase, if any (fleetr#238). The passphrase
+/// is never a CLI argument (visible in `ps`) and never logged; the file form
+/// keeps it out of the process environment too. An empty configured
+/// passphrase is an error rather than "no passphrase", so a misconfigured
+/// deployment cannot silently write a plaintext CA.
+pub fn ca_passphrase() -> io::Result<Option<Vec<u8>>> {
+    resolve_passphrase(
+        std::env::var_os(CA_PASSPHRASE_FILE_ENV),
+        std::env::var_os(CA_PASSPHRASE_ENV),
+    )
+}
+
+fn resolve_passphrase(
+    file: Option<std::ffi::OsString>,
+    env: Option<std::ffi::OsString>,
+) -> io::Result<Option<Vec<u8>>> {
+    let (source, mut bytes) = if let Some(path) = file {
+        let bytes = std::fs::read(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{CA_PASSPHRASE_FILE_ENV}={}: {e}",
+                    Path::new(&path).display()
+                ),
+            )
+        })?;
+        (CA_PASSPHRASE_FILE_ENV, bytes)
+    } else if let Some(value) = env {
+        let value = value.into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CA_PASSPHRASE_ENV} is not valid UTF-8"),
+            )
+        })?;
+        (CA_PASSPHRASE_ENV, value.into_bytes())
+    } else {
+        return Ok(None);
+    };
+    if source == CA_PASSPHRASE_FILE_ENV && bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
+    }
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{source} configures an empty CA passphrase"),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Load the stored CA (certificate plus signing key) from `ca.pem`, with no
+/// passphrase: a plaintext CA loads, an encrypted one fails with the
+/// distinct `fleetr-pki` passphrase-required error.
 pub fn read_ca_key(dir: &Path) -> io::Result<Ca> {
+    read_ca_key_with(dir, None)
+}
+
+/// Load the stored CA from `ca.pem`, decrypting it with `passphrase` when
+/// the stored key is passphrase-encrypted. A plaintext CA loads unchanged
+/// whether or not a passphrase is configured; an encrypted CA with a
+/// missing or wrong passphrase fails distinctly and is never regenerated.
+pub fn read_ca_key_with(dir: &Path, passphrase: Option<&[u8]>) -> io::Result<Ca> {
     let text = std::fs::read_to_string(dir.join("ca.pem"))?;
-    Ca::from_pem(&text).map_err(other)
+    Ca::from_pem_with_passphrase(&text, passphrase).map_err(other)
 }
 
 fn parse_leaf(bytes: &[u8]) -> io::Result<Leaf> {
@@ -288,6 +360,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// The CA is persisted (`ca.pem`, mode 0600) so leaves can be added or
 /// renewed later with [`issue`]; `ca.der` is the public certificate peers trust.
 pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result<()> {
+    init_with_passphrase(dir, identities, validity, None)
+}
+
+/// [`init`], writing `ca.pem` passphrase-encrypted when `passphrase` is
+/// configured and plaintext otherwise.
+pub fn init_with_passphrase(
+    dir: &Path,
+    identities: &[String],
+    validity: Duration,
+    passphrase: Option<&[u8]>,
+) -> io::Result<()> {
     // Validate every identity before writing anything, so a rejected
     // identity leaves no half-initialized directory behind.
     for id in identities {
@@ -295,8 +378,14 @@ pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result
     }
     let now = SystemTime::now();
     let ca = Ca::generate("fleetr-ca", now, validity).map_err(other)?;
+    // Serialize (and encrypt) before writing anything, so a rejected
+    // passphrase leaves no half-initialized directory behind either.
+    let ca_pem = match passphrase {
+        Some(passphrase) => ca.to_pem_encrypted(passphrase).map_err(other)?,
+        None => ca.to_pem(),
+    };
     std::fs::create_dir_all(dir)?;
-    write_private(&dir.join("ca.pem"), ca.to_pem().as_bytes())?;
+    write_private(&dir.join("ca.pem"), ca_pem.as_bytes())?;
     std::fs::write(dir.join("ca.der"), ca.cert().as_ref())?;
     for id in identities {
         let leaf = ca.issue(id, now, validity).map_err(other)?;
@@ -310,8 +399,21 @@ pub fn init(dir: &Path, identities: &[String], validity: Duration) -> io::Result
 /// Re-issuing an existing identity replaces its leaf, which is how a leaf is
 /// renewed; the old certificate stays valid until it expires or is revoked.
 pub fn issue(dir: &Path, identity: &str, usage: Usage, validity: Duration) -> io::Result<Leaf> {
+    issue_with_passphrase(dir, identity, usage, validity, None)
+}
+
+/// [`issue`], loading an encrypted stored CA with `passphrase`. The stored
+/// `ca.pem` is never rewritten here, so a plaintext CA stays plaintext (and
+/// an encrypted one stays encrypted) until the operator re-runs `init`.
+pub fn issue_with_passphrase(
+    dir: &Path,
+    identity: &str,
+    usage: Usage,
+    validity: Duration,
+    passphrase: Option<&[u8]>,
+) -> io::Result<Leaf> {
     let path = leaf_path(dir, identity)?;
-    let ca = read_ca_key(dir)?;
+    let ca = read_ca_key_with(dir, passphrase)?;
     let leaf = ca
         .issue_with(identity, usage, SystemTime::now(), validity)
         .map_err(other)?;
@@ -650,6 +752,143 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(issue(&dir, "node-1", Usage::Peer, Duration::from_secs(600)).is_err());
         assert!(!dir.join("node-1.leaf").exists(), "no leaf is written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_ca_loads_with_the_configured_passphrase_and_issues() {
+        let dir = temp_dir("encrypted-ca");
+        init_with_passphrase(
+            &dir,
+            &["node-1".into()],
+            Duration::from_secs(3600),
+            Some(b"correct horse"),
+        )
+        .unwrap();
+        let stored = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+        assert!(
+            stored.contains("ENCRYPTED PRIVATE KEY"),
+            "stored CA key is the encrypted form: {stored}"
+        );
+        assert!(
+            !stored.lines().any(|l| l == "-----BEGIN PRIVATE KEY-----"),
+            "no plaintext private key block is stored"
+        );
+        #[cfg(unix)]
+        assert_eq!(mode(&dir.join("ca.pem")), 0o600, "CA key is owner-only");
+
+        // The configured passphrase loads the same CA: a leaf issued from
+        // it verifies against the trust from the written `ca.der`.
+        let trust = fleetr_pki::Trust::new(&[read_ca(&dir).unwrap()]).unwrap();
+        let issued = issue_with_passphrase(
+            &dir,
+            "node-2",
+            Usage::Peer,
+            Duration::from_secs(600),
+            Some(b"correct horse"),
+        )
+        .unwrap();
+        trust
+            .verify_client(&issued.cert, SystemTime::now())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ca.pem")).unwrap(),
+            stored,
+            "issue never rewrites the stored CA"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_ca_with_missing_or_wrong_passphrase_fails_distinctly() {
+        let dir = temp_dir("encrypted-ca-bad-pass");
+        init_with_passphrase(
+            &dir,
+            &["node-1".into()],
+            Duration::from_secs(3600),
+            Some(b"correct horse"),
+        )
+        .unwrap();
+        let stored = std::fs::read(dir.join("ca.pem")).unwrap();
+
+        let missing = issue(&dir, "node-2", Usage::Peer, Duration::from_secs(600)).unwrap_err();
+        assert!(
+            missing.to_string().contains("passphrase is required"),
+            "missing passphrase is distinct: {missing}"
+        );
+        let wrong = issue_with_passphrase(
+            &dir,
+            "node-2",
+            Usage::Peer,
+            Duration::from_secs(600),
+            Some(b"wrong"),
+        )
+        .unwrap_err();
+        assert!(
+            wrong.to_string().contains("does not decrypt"),
+            "wrong passphrase is distinct: {wrong}"
+        );
+        assert!(!dir.join("node-2.leaf").exists(), "no leaf is written");
+        assert_eq!(
+            std::fs::read(dir.join("ca.pem")).unwrap(),
+            stored,
+            "the CA is never regenerated on a passphrase failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_ca_still_loads_with_and_without_a_passphrase() {
+        let dir = temp_dir("plaintext-ca");
+        init(&dir, &["node-1".into()], Duration::from_secs(3600)).unwrap();
+        let stored = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+        assert!(
+            stored.lines().any(|l| l == "-----BEGIN PRIVATE KEY-----"),
+            "no passphrase configured writes the plaintext form"
+        );
+        read_ca_key(&dir).unwrap();
+        // A passphrase configured against a plaintext CA is ignored on load
+        // (existing directories keep working), and issue does not rewrite
+        // the stored CA into the encrypted form.
+        issue_with_passphrase(
+            &dir,
+            "node-2",
+            Usage::Peer,
+            Duration::from_secs(600),
+            Some(b"configured but unused"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("ca.pem")).unwrap(), stored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_sourcing_prefers_the_file_and_rejects_empty() {
+        let dir = temp_dir("passphrase-source");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("passphrase");
+        std::fs::write(&file, b"from file\r\n").unwrap();
+        assert_eq!(
+            resolve_passphrase(Some(file.clone().into()), Some("from env".into()))
+                .unwrap()
+                .as_deref(),
+            Some(b"from file".as_slice()),
+            "file wins and one trailing newline is stripped"
+        );
+        assert_eq!(
+            resolve_passphrase(None, Some("from env".into()))
+                .unwrap()
+                .as_deref(),
+            Some(b"from env".as_slice())
+        );
+        assert_eq!(resolve_passphrase(None, None).unwrap(), None);
+        // Empty configured values fail instead of silently meaning plaintext.
+        assert!(resolve_passphrase(None, Some("".into())).is_err());
+        std::fs::write(&file, b"\n").unwrap();
+        assert!(resolve_passphrase(Some(file.clone().into()), None).is_err());
+        // A missing passphrase file names the path, never a passphrase.
+        let err = resolve_passphrase(Some(dir.join("missing").into()), None).unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
