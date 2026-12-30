@@ -1,6 +1,10 @@
 //! Adapter from [`fleetr_runtime::Runtime`] to the agent's [`ContainerRuntime`].
 //!
-//! A container is identified to the runtime as `<pod>.<container>`. The image of a
+//! A container is identified to the runtime as `<pod>.<container>@<rev>`
+//! when the Pod uid is known (`<rev>` is the uid's create revision, so a
+//! container of a previous incarnation of the same Pod name lists under
+//! its old uid and is stopped and replaced), and as the legacy
+//! `<pod>.<container>` when it is not (empty uid: adopted by name). The image of a
 //! container is `rootfs:<dir>` (an unpacked root filesystem used read-only as
 //! the lower layer), `oci-layout:<dir>` (a local OCI image layout,
 //! unpacked once per manifest digest under `<state_dir>/.images/<hex>/`
@@ -319,8 +323,70 @@ struct FailedStart {
 }
 
 /// The runtime id of a container; the runtime allows up to 64 bytes without `/`.
+///
+/// The Pod uid rides in the id so a container started for a previous
+/// incarnation of the same Pod name is reported with its old uid (and
+/// stopped and replaced by the agent planner) even after an agent
+/// restart, when only the id and the persisted spec table survive. A
+/// server-assigned uid is `Pod/<pod>@<createRevision>`; only the
+/// revision is appended, as `@<rev>`, since the Pod name is already in
+/// the id. Any other non-empty uid is hex-encoded after `@x`, so the
+/// encoding round-trips exactly. An empty uid (unknown, adopted from a
+/// listing without uids) keeps the legacy `<pod>.<container>` id, which
+/// the planner adopts by name. The parse in [`key_from_id`] splits on
+/// the last `.` and `@`, as the legacy parse did for `.`; `list` only
+/// trusts the parsed uid when the parsed names match the recorded Pod
+/// grouping, so a name containing those characters degrades to the
+/// empty-uid adoption path rather than a wrong uid.
 fn id(key: &ContainerKey) -> String {
-    format!("{}.{}", key.pod, key.container)
+    if key.uid.is_empty() {
+        return format!("{}.{}", key.pod, key.container);
+    }
+    if let Some(rev) = key
+        .uid
+        .strip_prefix(&format!("Pod/{}@", key.pod))
+        .filter(|rev| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("{}.{}@{rev}", key.pod, key.container);
+    }
+    let hex: String = key.uid.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{}.{}@x{hex}", key.pod, key.container)
+}
+
+/// The key a runtime id encodes, inverse of [`id`]. A legacy id without
+/// `@` yields an empty uid (unknown; adopted by name). `None` for an id
+/// that does not parse (empty Pod or container, a malformed uid suffix).
+fn key_from_id(cid: &str) -> Option<ContainerKey> {
+    let (base, uid_suffix) = match cid.rsplit_once('@') {
+        Some((base, suffix)) => (base, Some(suffix)),
+        None => (cid, None),
+    };
+    let (pod, container) = base.rsplit_once('.')?;
+    if pod.is_empty() || container.is_empty() {
+        return None;
+    }
+    let uid = match uid_suffix {
+        None => String::new(),
+        Some(rev) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("Pod/{pod}@{rev}")
+        }
+        Some(hex) => {
+            let hex = hex.strip_prefix('x')?;
+            if hex.is_empty() || !hex.len().is_multiple_of(2) {
+                return None;
+            }
+            let bytes: Option<Vec<u8>> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                .collect();
+            String::from_utf8(bytes?).ok()?
+        }
+    };
+    Some(ContainerKey {
+        pod: pod.to_string(),
+        uid,
+        container: container.to_string(),
+    })
 }
 
 /// Map the API resources to runtime cgroup limits. Zero means "unset" on
@@ -1122,15 +1188,8 @@ fn load_specs(
     let mut digests = BTreeMap::new();
     let mut layout_digests = BTreeMap::new();
     for (cid, entry) in by_id {
-        let Some((pod, container)) = cid.rsplit_once('.') else {
+        let Some(key) = key_from_id(&cid) else {
             continue;
-        };
-        if pod.is_empty() || container.is_empty() {
-            continue;
-        }
-        let key = ContainerKey {
-            pod: pod.to_string(),
-            container: container.to_string(),
         };
         // New entries wrap the spec; old entries are the spec itself.
         let (spec_value, digest, layout_digest) = match entry.get("spec") {
@@ -1541,17 +1600,25 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 continue;
             }
             // Prefer the recorded Pod grouping; the id parse is the
-            // best-effort fallback for legacy records without it.
-            let (pod, container) = match (&info.pod, &info.container) {
-                (Some(pod), Some(container)) => (pod.clone(), container.clone()),
+            // best-effort fallback for legacy records without it. The
+            // uid always comes from the id (the record carries none):
+            // a previous incarnation's container must list under its
+            // old uid, while a legacy id yields the empty uid the
+            // planner adopts by name.
+            let parsed = key_from_id(cid);
+            let (pod, container, uid) = match (&info.pod, &info.container) {
+                (Some(pod), Some(container)) => {
+                    let uid = parsed
+                        .filter(|k| k.pod == *pod && k.container == *container)
+                        .map(|k| k.uid)
+                        .unwrap_or_default();
+                    (pod.clone(), container.clone(), uid)
+                }
                 _ => {
-                    let Some((pod, container)) = cid.rsplit_once('.') else {
+                    let Some(key) = parsed else {
                         continue;
                     };
-                    if pod.is_empty() || container.is_empty() {
-                        continue;
-                    }
-                    (pod.to_string(), container.to_string())
+                    (key.pod, key.container, key.uid)
                 }
             };
             let code = match info.state {
@@ -1563,6 +1630,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             out.push(RunningContainer {
                 key: ContainerKey {
                     pod,
+                    uid,
                     container: container.clone(),
                 },
                 spec: Container {
@@ -1668,9 +1736,54 @@ mod tests {
     fn container_ids_combine_pod_and_container() {
         let key = ContainerKey {
             pod: "web-1".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         assert_eq!(id(&key), "web-1.main");
+        // A legacy id parses back with an unknown (empty) uid, which
+        // the planner adopts by name.
+        assert_eq!(key_from_id("web-1.main"), Some(key));
+    }
+
+    /// fleetr#242: the uid rides in the runtime id, so incarnations of
+    /// the same Pod name have distinct ids and each id parses back to
+    /// its exact key. This fails if the id is name-only.
+    #[test]
+    fn container_ids_encode_the_pod_uid() {
+        let old = ContainerKey {
+            pod: "web-0".into(),
+            uid: "Pod/web-0@7".into(),
+            container: "main".into(),
+        };
+        let new = ContainerKey {
+            uid: "Pod/web-0@9".into(),
+            ..old.clone()
+        };
+        assert_eq!(id(&old), "web-0.main@7");
+        assert_eq!(id(&new), "web-0.main@9");
+        assert_ne!(id(&old), id(&new));
+        assert_eq!(key_from_id(&id(&old)), Some(old));
+        assert_eq!(key_from_id(&id(&new)), Some(new));
+        // A uid that is not the server-assigned form still round-trips
+        // exactly (hex-encoded), and never contains `/`.
+        let odd = ContainerKey {
+            pod: "web-0".into(),
+            uid: "custom/uid@1".into(),
+            container: "main".into(),
+        };
+        assert!(!id(&odd).contains('/'));
+        assert_eq!(key_from_id(&id(&odd)), Some(odd));
+        // Malformed ids do not parse.
+        for bad in [
+            "",
+            "web-0",
+            ".main",
+            "web-0.",
+            "web-0.main@",
+            "web-0.main@xzz",
+        ] {
+            assert_eq!(key_from_id(bad), None, "{bad:?}");
+        }
     }
 
     /// Mirrors fleetr-runtime's retry semantics: a failed cleanup keeps the
@@ -1844,6 +1957,7 @@ mod tests {
     fn key() -> ContainerKey {
         ContainerKey {
             pod: "web-0".into(),
+            uid: String::new(),
             container: "main".into(),
         }
     }
@@ -2037,6 +2151,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// fleetr#242: after an agent restart, a surviving container of a
+    /// previous Pod incarnation lists under its old uid (from the id
+    /// and the persisted spec table), so the planner stops it instead
+    /// of adopting it for the recreated Pod; the new incarnation then
+    /// starts under its own id. A legacy container with no uid in its
+    /// id still lists with an empty uid (adopted by name).
+    #[test]
+    fn restarted_adapter_reports_the_old_incarnations_uid() {
+        let dir = specs_dir("adopt-uid");
+        let path = dir.join(SPECS_FILE);
+        let old = ContainerKey {
+            uid: "Pod/web-0@7".into(),
+            ..key()
+        };
+        let new = ContainerKey {
+            uid: "Pod/web-0@9".into(),
+            ..key()
+        };
+        let mut first = OciRuntime::with_specs_path(FakeRuntime::default(), path.clone());
+        first.start(&old, &spec(), true).unwrap();
+        let mut surviving = FakeRuntime::default();
+        surviving.containers.insert(id(&old), State::Running);
+        drop(first);
+
+        let mut restarted = OciRuntime::with_specs_path(surviving, path);
+        let listed = restarted.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, old, "old uid reported, not the new Pod's");
+        assert_eq!(listed[0].spec, spec());
+        // The planner's stop of the old incarnation, then the new
+        // incarnation's start, both work under their own ids.
+        restarted.stop(&old).unwrap();
+        restarted.start(&new, &spec(), true).unwrap();
+        let listed = restarted.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, new);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn spec_table_entries_the_runtime_no_longer_lists_are_pruned() {
         let dir = specs_dir("prune");
@@ -2180,6 +2333,7 @@ mod tests {
     fn key2() -> ContainerKey {
         ContainerKey {
             pod: "web-1".into(),
+            uid: String::new(),
             container: "main".into(),
         }
     }
@@ -2382,6 +2536,7 @@ mod tests {
             );
             let k = ContainerKey {
                 pod: format!("web-{i}"),
+                uid: String::new(),
                 container: "main".into(),
             };
             rt.start(&k, &oci_spec(&layout), true).unwrap();
@@ -2680,6 +2835,7 @@ mod tests {
         // A second container of the same image is a cache hit: no fetch.
         let other = ContainerKey {
             pod: "web-1".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         rt.start(&other, &wanted, true).unwrap();
@@ -2744,6 +2900,7 @@ mod tests {
         // would leave A's v1 rootfs evictable from here on.
         let other_key = ContainerKey {
             pod: "web-1".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         rt.start(&other_key, &wanted, true).unwrap();
@@ -2772,6 +2929,7 @@ mod tests {
         // are listed, so both rootfs trees must survive.
         let third_key = ContainerKey {
             pod: "web-2".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         let third = Container {
@@ -3010,6 +3168,7 @@ mod tests {
         // A sibling container of the same Pod joins the same netns/IP.
         let side = ContainerKey {
             pod: "web-0".into(),
+            uid: String::new(),
             container: "side".into(),
         };
         let mut side_spec = spec();
@@ -3030,6 +3189,7 @@ mod tests {
         // and lists as host networking.
         let other = ContainerKey {
             pod: "db-0".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         rt.start(&other, &spec(), false).unwrap();
@@ -3038,6 +3198,7 @@ mod tests {
         );
         let host = ContainerKey {
             pod: "hosty".into(),
+            uid: String::new(),
             container: "main".into(),
         };
         rt.start(&host, &spec(), true).unwrap();

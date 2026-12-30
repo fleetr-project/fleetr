@@ -347,7 +347,9 @@ fn live_owner(s: &State, p: &Pod) -> Option<String> {
     s.deployments
         .iter()
         .find(|d| d.metadata.name == owner.name)
-        .filter(|_| owner.incarnation >= s.created_revs.get(&owner.name).copied().unwrap_or(0))
+        // `create_revision == 0` (unknown, not read from the store) is
+        // never stale: every incarnation is >= 0.
+        .filter(|d| owner.incarnation >= d.metadata.create_revision)
         .map(|d| d.metadata.name.clone())
 }
 
@@ -1000,20 +1002,6 @@ pub struct PassReport {
     pub lost_races: usize,
 }
 
-/// Deployment name -> the revision at which that incarnation was created, for
-/// Pod garbage collection (fleetr-ctrl rule 6). This is `create_revision`, not
-/// `resource_version`: every status write bumps the latter, so using it would
-/// make a Deployment's own current Pods look like a previous incarnation's.
-/// A Deployment whose create revision is unknown (0, not read from the store)
-/// is left out, so its Pods are never judged stale.
-fn created_revs(deployments: &[Deployment]) -> BTreeMap<String, u64> {
-    deployments
-        .iter()
-        .filter(|d| d.metadata.create_revision != 0)
-        .map(|d| (d.metadata.name.clone(), d.metadata.create_revision))
-        .collect()
-}
-
 /// Read the cluster, decide, and write. Fails only when the reads fail.
 #[allow(clippy::too_many_arguments)] // one parameter per control-loop concern it threads through
 pub async fn run_pass(
@@ -1041,7 +1029,6 @@ pub async fn run_pass(
     rollout.observe(&deployments);
     let analysis = rollout.inputs(&deployments, indicators, now_ms);
     let state = State {
-        created_revs: created_revs(&deployments),
         deployments,
         pods,
         nodes,
@@ -1307,7 +1294,6 @@ mod tests {
     fn state(nodes: Vec<Node>, pods: Vec<Pod>, leases: &[(&str, u64)], now: u64) -> State {
         let deployments = vec![deployment(2)];
         State {
-            created_revs: created_revs(&deployments),
             deployments,
             pods,
             nodes,
@@ -1545,7 +1531,6 @@ mod tests {
     ) -> Vec<Step> {
         tracker.observe(deployments);
         let mut s = state(vec![node("n1", 5)], pods, &[("n1", 0)], now_ms);
-        s.created_revs = created_revs(deployments);
         s.deployments = deployments.to_vec();
         s.analysis = tracker.inputs(deployments, source, now_ms);
         plan_pass_with_rollout(
@@ -2023,7 +2008,6 @@ mod tests {
     fn pods_of_a_deleted_deployment_are_garbage_collected() {
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         s.deployments.clear();
-        s.created_revs.clear();
         assert_eq!(
             plan_pass(
                 &s,
@@ -2046,7 +2030,6 @@ mod tests {
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         s.deployments[0].metadata.resource_version = 25;
         s.deployments[0].metadata.create_revision = 20;
-        s.created_revs = created_revs(&s.deployments);
         let steps = plan_pass(
             &s,
             &PodCidrConfig::default(),
@@ -2075,9 +2058,9 @@ mod tests {
         );
 
         // Pods created by the current incarnation at revision 20 stay current
-        // after the Deployment's resourceVersion moves to 25: created_revs
-        // must carry the create revision, not the resourceVersion, or these
-        // would be collected too.
+        // after the Deployment's resourceVersion moves to 25: the stale
+        // test must read the create revision, not the resourceVersion, or
+        // these would be collected too.
         let mut current = owned_pods();
         for p in &mut current {
             p.metadata.owner.as_mut().unwrap().incarnation = 20;
@@ -2085,7 +2068,6 @@ mod tests {
         let mut s = state(vec![node("n1", 5)], current, &[("n1", 0)], 10);
         s.deployments[0].metadata.resource_version = 25;
         s.deployments[0].metadata.create_revision = 20;
-        s.created_revs = created_revs(&s.deployments);
         assert!(
             !plan_pass(
                 &s,
@@ -2101,18 +2083,11 @@ mod tests {
 
     #[test]
     fn unknown_create_revision_never_judges_pods_stale() {
-        // A Deployment read without its create revision (0 = unknown) must be
-        // left out of created_revs: mapping it to 0 would make every owned
-        // Pod (incarnation != 0) look like a previous incarnation's and get
-        // it garbage-collected.
+        // A Deployment read without its create revision (0 = unknown) must
+        // never judge its Pods stale, however old their recorded owner
+        // incarnation is.
         let mut s = state(vec![node("n1", 5)], owned_pods(), &[("n1", 0)], 10);
         s.deployments[0].metadata.create_revision = 0;
-        s.created_revs = created_revs(&s.deployments);
-        assert!(
-            !s.created_revs.contains_key("web"),
-            "unknown create revision must be omitted, got {:?}",
-            s.created_revs
-        );
         assert!(
             !plan_pass(
                 &s,
@@ -2125,9 +2100,20 @@ mod tests {
             "Pods of a Deployment with unknown create revision must not be collected"
         );
 
-        // A known create revision is still recorded.
+        // The same Pods are collected once the create revision is known
+        // to be newer than their owner incarnation.
         s.deployments[0].metadata.create_revision = 20;
-        assert_eq!(created_revs(&s.deployments).get("web"), Some(&20));
+        assert!(
+            plan_pass(
+                &s,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None
+            )
+            .iter()
+            .any(|s| matches!(s, Step::DeletePod(_))),
+            "Pods of a previous incarnation must be collected"
+        );
     }
 
     #[test]
@@ -2636,8 +2622,8 @@ mod tests {
     /// Pods on the next pass, and deleting + recreating it under the same name
     /// (no pass in between) deletes the previous incarnation's Pods and
     /// creates fresh ones instead of adopting them. This only works if
-    /// `run_pass` fills `created_revs` from the Deployment's createRevision
-    /// as read back from the store.
+    /// the stale test reads the Deployment's createRevision as read back
+    /// from the store (metadata, not resourceVersion).
     #[test]
     fn run_pass_collects_orphan_and_previous_incarnation_pods() {
         use fleetr_api::api::{Api, Audit};

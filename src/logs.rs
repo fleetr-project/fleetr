@@ -389,8 +389,12 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
     let logs = PodLogs::new(log_dir, LOG_CAPS);
     let mut out = Vec::new();
     for container in &containers {
+        // Logs are addressed by Pod name only (the fetch carries no
+        // uid) and segment directories are keyed by Pod/container
+        // name, so the uid is unknown here: empty.
         let key = ContainerKey {
             pod: pod.to_string(),
+            uid: String::new(),
             container: container.clone(),
         };
         let records = logs
@@ -494,6 +498,7 @@ mod tests {
         let mut rt = FakeRuntime::default();
         let key = ContainerKey {
             pod: pod.into(),
+            uid: String::new(),
             container: container.into(),
         };
         let mut logs = PodLogs::new(root, LOG_CAPS);

@@ -111,6 +111,7 @@ fn run_sandbox() {
     let mut rt = OciRuntime::new(&state).unwrap();
     let key = ContainerKey {
         pod: format!("p{}", std::process::id()),
+        uid: format!("Pod/p{}@1", std::process::id()),
         container: "c".into(),
     };
     let spec = Container {

@@ -1764,6 +1764,7 @@ mod tests {
     fn key() -> ContainerKey {
         ContainerKey {
             pod: "a".into(),
+            uid: String::new(),
             container: "c".into(),
         }
     }
@@ -1785,6 +1786,7 @@ mod tests {
         let r = Script::new(VecDeque::new(), true);
         let key = ContainerKey {
             pod: "web-0".into(),
+            uid: String::new(),
             container: "c".into(),
         };
         rt.set_stats(
@@ -2523,6 +2525,47 @@ mod tests {
                 "cycle {cycle}: stored logs queryable after deletion: {stored:?}"
             );
         }
+    }
+
+    /// fleetr#242: a Pod deleted and recreated under the same name and
+    /// spec (new uid) between ticks does not inherit the old
+    /// container: the old incarnation's container is stopped and a
+    /// fresh one started under the new uid. This fails on name-only
+    /// keying, which would keep the old container running.
+    #[test]
+    fn recreated_pod_replaces_the_old_incarnations_container() {
+        let mut st = state();
+        let mut rt = FakeRuntime::default();
+        let r = script();
+        let mut old = pod("a", Some(NODE));
+        old.spec.containers[0].readiness = None;
+        old.metadata.uid = "Pod/a@1".into();
+        old.metadata.create_revision = 1;
+        let mut pods = vec![old];
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
+        let listed = rt.list();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].key.uid, "Pod/a@1");
+        assert_eq!(listed[0].state, ContainerState::Running);
+
+        // Deleted and recreated between ticks: same name, same spec,
+        // new uid. No delete pass in between.
+        let mut new = pod("a", Some(NODE));
+        new.spec.containers[0].readiness = None;
+        new.metadata.uid = "Pod/a@2".into();
+        new.metadata.create_revision = 2;
+        let mut pods = vec![new];
+        pass(&mut pods, &mut rt, &mut st, &r, 100);
+        let listed = rt.list();
+        assert_eq!(
+            listed.len(),
+            1,
+            "old container replaced, not kept: {listed:?}"
+        );
+        assert_eq!(listed[0].key.pod, "a");
+        assert_eq!(listed[0].key.uid, "Pod/a@2");
+        assert_eq!(listed[0].state, ContainerState::Running);
+        assert!(listed[0].pod_ip.is_some());
     }
 
     #[test]

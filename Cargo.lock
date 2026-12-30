@@ -1139,7 +1139,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#a00559495a3f51854fc885176e6d31c337339f46"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#105bc148cddc88326f87d5131cabb958e4d3769c"
 dependencies = [
  "fleetr-api",
  "libc",
@@ -1183,7 +1183,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#6912390cd196de84d5bd164f5165f57b4a3be880"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#a115d3a209d5c63590b83a2078f1e52e62ca8a24"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",
