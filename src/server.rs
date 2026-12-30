@@ -14,10 +14,11 @@ use crate::controller::{
 };
 use crate::indicators::{IngestedIndicators, REFRESH_INTERVAL_MS};
 use crate::peer::{self, node_identity};
-use fleetr_api::api::Audit;
+use fleetr_api::api::{Audit, Reader};
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
 use fleetr_api::policy::{DenialRecord, PolicySnapshot};
+use fleetr_api::types::{Node, NodeConditionsReport};
 use fleetr_pki::{Leaf, LeafResolver, Trust, Usage};
 use fleetr_raft::heal::{HealAction, HealConfig, HealthMonitor, MemberHealth, Observation};
 use fleetr_raft::{Index, Membership, NodeId, Role};
@@ -175,6 +176,35 @@ impl Tls {
     }
 }
 
+/// The per-peer health signals the host observes outside Raft
+/// itself (fleetr#248), fed to [`HealDriver::tick`] each tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PeerSignals {
+    disk_error: bool,
+    snapshot_inconsistent: bool,
+}
+
+/// How old a Node conditions report may be before it stops counting
+/// as fresh for `disk_error`: three missed condition heartbeats,
+/// the same bound the evacuation wiring uses
+/// (`controller::CONDITIONS_FRESH_MS`). Unlike evacuation, where a
+/// stale report is unknown and a latched condition stays in
+/// effect, the heal monitor observes a stale report as `false`
+/// (fleetr#248): demoting a voter on an old report that may since
+/// have cleared is worse than waiting for a fresh one, and a peer
+/// whose agent stopped reporting is already caught by missed
+/// heartbeats.
+const CONDITIONS_FRESH_MS: u64 = 3 * fleetr_agent::CONDITIONS_PUBLISH_INTERVAL_MS;
+
+/// Whether `report` proves a disk error at `now_ms`: latched in
+/// the report and fresh by [`CONDITIONS_FRESH_MS`]. A report time
+/// in the leader's future is clamped to `now_ms` rather than
+/// trusted (agent clock skew), as in the evacuation wiring.
+fn fresh_disk_error(report: &NodeConditionsReport, now_ms: u64) -> bool {
+    report.disk_error_since_ms.is_some()
+        && now_ms.saturating_sub(report.reported_at_ms.min(now_ms)) <= CONDITIONS_FRESH_MS
+}
+
 /// Drives `fleetr_raft::heal::HealthMonitor` from the signals this
 /// server actually observes (fleetr#195): `AppendResp` arrivals from
 /// peers (a response, successful or not, proves the peer is alive; a
@@ -191,11 +221,21 @@ impl Tls {
 /// peer against the tick its `AppendResp` arrived. A peer with no
 /// completed round trip under this leader reports `None`, never a
 /// fabricated value; silence is reported through `missed_heartbeats`.
-/// Signals the server cannot observe yet are fed as false, never
-/// fabricated:
-/// shortcut: `disk_error` / `snapshot_inconsistent` are `false`
-/// (peers do not report either; revisit when a peer health message
-/// exists).
+/// `disk_error` comes from the peer's published Node conditions
+/// (fleetr#248): the Node object named `node-<id>` in the leader's
+/// store -- the only peer-to-Node mapping that exists, since Node
+/// names are otherwise operator-chosen -- counts only while its
+/// report is fresh (see [`fresh_disk_error`]). A peer with no such
+/// Node, no conditions report, or a stale report is observed
+/// `false`, never fabricated and never latched by an old report.
+/// `snapshot_inconsistent` comes from the peer's own
+/// `Body::PeerHealth` report, sent when its replica fails to
+/// install or apply a snapshot and recorded by
+/// `fleetr_api::cluster::Member`; it stays set until the peer
+/// proves it holds the failed index (a successful `AppendResp` or
+/// a done `SnapshotResp` at or past it), so a resynced peer clears
+/// it by proof, not by a timer. Both signals reach the driver as
+/// [`PeerSignals`] computed by the host each tick.
 ///
 /// Only the leader observes and proposes. Losing leadership resets
 /// the monitor and the response table, so a re-elected leader starts
@@ -261,6 +301,7 @@ impl HealDriver {
         membership: &Membership,
         commit: Index,
         last_index: Index,
+        signals: &BTreeMap<NodeId, PeerSignals>,
     ) -> Option<(HealAction, Observation)> {
         self.tick += 1;
         if !is_leader {
@@ -309,7 +350,7 @@ impl HealDriver {
                 self.last_resp.entry(id).or_insert((self.tick, 0));
             }
         }
-        let obs = self.observation(self_id, membership, commit, last_index);
+        let obs = self.observation(self_id, membership, commit, last_index, signals);
         self.monitor.observe(&obs).map(|action| (action, obs))
     }
 
@@ -320,19 +361,21 @@ impl HealDriver {
         membership: &Membership,
         commit: Index,
         last_index: Index,
+        signals: &BTreeMap<NodeId, PeerSignals>,
     ) -> Observation {
         let members = membership
             .all_voters()
             .into_iter()
             .chain(membership.learners.iter().copied())
             .map(|id| {
+                let signal = signals.get(&id).copied().unwrap_or_default();
                 if id == self_id {
                     MemberHealth {
                         id,
                         latency_ticks: Some(0),
                         missed_heartbeats: 0,
-                        disk_error: false,
-                        snapshot_inconsistent: false,
+                        disk_error: signal.disk_error,
+                        snapshot_inconsistent: signal.snapshot_inconsistent,
                         match_index: last_index,
                     }
                 } else {
@@ -346,8 +389,8 @@ impl HealDriver {
                             silent.saturating_sub(self.window) / self.window,
                         )
                         .unwrap_or(u32::MAX),
-                        disk_error: false,
-                        snapshot_inconsistent: false,
+                        disk_error: signal.disk_error,
+                        snapshot_inconsistent: signal.snapshot_inconsistent,
                         match_index: matched,
                     }
                 }
@@ -416,9 +459,11 @@ impl Tracked {
     /// logged, not fatal: the monitor re-emits the action after its
     /// cooldown if the membership still does not reflect it.
     fn heal(&mut self, out: &mut Out) -> io::Result<()> {
-        let Some(driver) = &mut self.heal else {
+        if self.heal.is_none() {
             return Ok(());
-        };
+        }
+        let signals = self.peer_signals(now_ms());
+        let driver = self.heal.as_mut().expect("checked above");
         let node = self.member.replica().node();
         let Some((action, obs)) = driver.tick(
             node.role() == Role::Leader,
@@ -426,6 +471,7 @@ impl Tracked {
             node.membership(),
             node.commit(),
             node.last_index(),
+            &signals,
         ) else {
             return Ok(());
         };
@@ -437,15 +483,48 @@ impl Tracked {
         merge_out(out, more);
         eprintln!(
             "fleetr server: raft heal {action:?} member={target} \
-             missed_heartbeats={} match_index={} leader_commit={} \
+             missed_heartbeats={} disk_error={} snapshot_inconsistent={} \
+             match_index={} leader_commit={} \
              voters={:?} learners={:?} proposed={proposed:?}",
             health.map_or(0, |m| m.missed_heartbeats),
+            health.is_some_and(|m| m.disk_error),
+            health.is_some_and(|m| m.snapshot_inconsistent),
             health.map_or(0, |m| m.match_index),
             obs.leader_commit,
             obs.membership.voters,
             obs.membership.learners,
         );
         Ok(())
+    }
+
+    /// The [`PeerSignals`] of every current member at `now_ms`
+    /// (fleetr#248): `disk_error` from the fresh Node conditions of
+    /// the Node named `node-<id>` in the local store (absent Node,
+    /// absent report or stale report all read `false`), and
+    /// `snapshot_inconsistent` from the peer's outstanding
+    /// `Body::PeerHealth` report recorded by the member.
+    fn peer_signals(&self, now_ms: u64) -> BTreeMap<NodeId, PeerSignals> {
+        let reader = Reader::new(self.member.store());
+        let membership = self.member.replica().node().membership();
+        membership
+            .all_voters()
+            .into_iter()
+            .chain(membership.learners.iter().copied())
+            .map(|id| {
+                let disk_error = reader
+                    .get::<Node>(&node_identity(id), None)
+                    .ok()
+                    .and_then(|node| node.status.conditions)
+                    .is_some_and(|report| fresh_disk_error(&report, now_ms));
+                (
+                    id,
+                    PeerSignals {
+                        disk_error,
+                        snapshot_inconsistent: self.member.snapshot_inconsistent_at(id).is_some(),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Bound retained history and the local WAL (fleetr#26). The leader proposes
@@ -559,7 +638,41 @@ impl fleetr_api::cluster::Host for Tracked {
                 driver.note_response(m.from, success, index);
             }
         }
-        let out = self.member.receive(env);
+        // A snapshot chunk whose install/apply fails in the replica
+        // (corrupt image, WAL or audit write failure) poisons it;
+        // the next tick stops the process. Report the failure to
+        // the leader first (fleetr#248) so its self-healing monitor
+        // can demote this member instead of only seeing silence:
+        // the report rides the existing envelope path as
+        // `Body::PeerHealth`, and returning it as this call's `Out`
+        // is what gets it onto the wire before the tick exits.
+        let snapshot = match &env.body {
+            Body::Raft(m) => match &m.body {
+                fleetr_raft::Body::SnapshotChunk(chunk) => Some((m.from, chunk.index)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let out = match self.member.receive(env) {
+            Ok(out) => Ok(out),
+            Err(e) => match snapshot {
+                Some((leader, snapshot_index)) => {
+                    eprintln!(
+                        "fleetr server: snapshot install at index {snapshot_index} \
+                         failed: {e}; reporting to leader {leader}"
+                    );
+                    Ok(Out {
+                        messages: vec![Envelope {
+                            from: self.member.id(),
+                            to: leader,
+                            body: Body::PeerHealth { snapshot_index },
+                        }],
+                        ..Out::default()
+                    })
+                }
+                None => Err(e),
+            },
+        };
         if let Ok(out) = &out {
             self.note_appends(out);
         }
@@ -871,7 +984,6 @@ async fn refresh_indicators(
     now_ms: u64,
 ) {
     use fleetr_api::http::At;
-    use fleetr_api::types::Node;
     let nodes = match client.list::<Node>(At::Latest).await {
         Ok((nodes, _)) => nodes,
         Err(e) => {
@@ -1003,7 +1115,7 @@ mod tests {
         let mut actions = Vec::new();
         for _ in 0..30 {
             driver.note_response(2, true, 10);
-            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10) {
+            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new()) {
                 actions.push(action);
                 // The proposal lands: 3 becomes a learner, and stays
                 // silent, so no promote and no second demote may follow
@@ -1019,7 +1131,7 @@ mod tests {
         for round in 0..30 {
             driver.note_response(2, true, 10);
             driver.note_response(3, true, 10);
-            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10) {
+            if let Some((action, _)) = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new()) {
                 promotes.push((round, action));
                 // The proposal lands: 3 is a voter again.
                 m = membership(&[1, 2, 3], &[]);
@@ -1042,13 +1154,18 @@ mod tests {
         let before = membership(&[1, 2], &[]);
         for _ in 0..5 {
             driver.note_response(2, true, 10);
-            assert_eq!(driver.tick(true, 1, &before, 10, 10).map(|(a, _)| a), None);
+            assert_eq!(
+                driver
+                    .tick(true, 1, &before, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
+                None
+            );
         }
         let after = membership(&[1, 2, 3], &[]);
         let mut actions = Vec::new();
         for _ in 0..10 {
             driver.note_response(2, true, 10);
-            if let Some((action, _)) = driver.tick(true, 1, &after, 10, 10) {
+            if let Some((action, _)) = driver.tick(true, 1, &after, 10, 10, &BTreeMap::new()) {
                 actions.push(action);
                 break;
             }
@@ -1063,13 +1180,18 @@ mod tests {
         for _ in 0..300 {
             driver.note_response(2, true, 10);
             driver.note_response(3, true, 10);
-            assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+            assert_eq!(
+                driver
+                    .tick(true, 1, &m, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
+                None
+            );
         }
     }
 
     fn latency_of(driver: &HealDriver, m: &Membership, id: NodeId) -> Option<u64> {
         driver
-            .observation(1, m, 10, 10)
+            .observation(1, m, 10, 10, &BTreeMap::new())
             .members
             .iter()
             .find(|member| member.id == id)
@@ -1090,7 +1212,12 @@ mod tests {
             driver.note_append(3);
             driver.note_response(3, true, 10);
             for _ in 0..15 {
-                assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+                assert_eq!(
+                    driver
+                        .tick(true, 1, &m, 10, 10, &BTreeMap::new())
+                        .map(|(a, _)| a),
+                    None
+                );
             }
             driver.note_response(2, true, 10);
             assert_eq!(latency_of(&driver, &m, 2), Some(15));
@@ -1101,7 +1228,7 @@ mod tests {
                 "a peer with no completed round trip must stay None"
             );
             for _ in 0..5 {
-                if let Some((action, obs)) = driver.tick(true, 1, &m, 10, 10) {
+                if let Some((action, obs)) = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new()) {
                     let slow = obs.members.iter().find(|member| member.id == 2).unwrap();
                     assert_eq!(slow.latency_ticks, Some(15));
                     assert_eq!(slow.missed_heartbeats, 0);
@@ -1122,7 +1249,7 @@ mod tests {
         driver.note_append(2);
         for _ in 0..4 {
             driver.note_response(3, true, 10);
-            let _ = driver.tick(true, 1, &m, 10, 10);
+            let _ = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new());
         }
         driver.note_response(2, true, 10);
         assert_eq!(latency_of(&driver, &m, 2), Some(4));
@@ -1130,9 +1257,9 @@ mod tests {
         // Leadership loss drops the timing table: a response to an
         // Append sent by the previous leader measures nothing, and
         // the old latency is not carried over.
-        let _ = driver.tick(false, 1, &m, 10, 10);
+        let _ = driver.tick(false, 1, &m, 10, 10, &BTreeMap::new());
         driver.note_append(2);
-        let _ = driver.tick(false, 1, &m, 10, 10);
+        let _ = driver.tick(false, 1, &m, 10, 10, &BTreeMap::new());
         driver.note_response(2, true, 10);
         assert_eq!(latency_of(&driver, &m, 2), None);
 
@@ -1140,12 +1267,12 @@ mod tests {
         // overwrite the measured round trip either.
         driver.note_append(2);
         for _ in 0..2 {
-            let _ = driver.tick(true, 1, &m, 10, 10);
+            let _ = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new());
         }
         driver.note_response(2, true, 10);
         assert_eq!(latency_of(&driver, &m, 2), Some(2));
         for _ in 0..5 {
-            let _ = driver.tick(true, 1, &m, 10, 10);
+            let _ = driver.tick(true, 1, &m, 10, 10, &BTreeMap::new());
         }
         driver.note_response(2, true, 10);
         assert_eq!(latency_of(&driver, &m, 2), Some(2));
@@ -1158,24 +1285,185 @@ mod tests {
         // A follower watching a silent voter proposes nothing.
         for _ in 0..100 {
             driver.note_response(2, true, 10);
-            assert_eq!(driver.tick(false, 1, &m, 10, 10).map(|(a, _)| a), None);
+            assert_eq!(
+                driver
+                    .tick(false, 1, &m, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
+                None
+            );
         }
         // Two failing observations as leader, then leadership is lost:
         // the counts reset, so on regaining leadership the silent
         // voter needs a full new failure streak before any demote.
         for _ in 0..3 {
             driver.note_response(2, true, 10);
-            assert_eq!(driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a), None);
+            assert_eq!(
+                driver
+                    .tick(true, 1, &m, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
+                None
+            );
         }
-        assert_eq!(driver.tick(false, 1, &m, 10, 10).map(|(a, _)| a), None);
+        assert_eq!(
+            driver
+                .tick(false, 1, &m, 10, 10, &BTreeMap::new())
+                .map(|(a, _)| a),
+            None
+        );
         for _ in 0..3 {
             driver.note_response(2, true, 10);
             assert_eq!(
-                driver.tick(true, 1, &m, 10, 10).map(|(a, _)| a),
+                driver
+                    .tick(true, 1, &m, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
                 None,
                 "stale failure counts survived the leadership loss"
             );
         }
+    }
+
+    #[test]
+    fn heal_disk_error_and_snapshot_signals_demote_a_reporting_peer() {
+        // Voter 3 answers every tick and is caught up, so silence
+        // and lag cannot demote it; only the fed signals can.
+        for signal in [
+            PeerSignals {
+                disk_error: true,
+                snapshot_inconsistent: false,
+            },
+            PeerSignals {
+                disk_error: false,
+                snapshot_inconsistent: true,
+            },
+        ] {
+            let mut driver = HealDriver::new(1);
+            let mut m = membership(&[1, 2, 3], &[]);
+            let signals = BTreeMap::from([(3, signal)]);
+            let mut actions = Vec::new();
+            for _ in 0..30 {
+                driver.note_response(2, true, 10);
+                driver.note_response(3, true, 10);
+                if let Some((action, obs)) = driver.tick(true, 1, &m, 10, 10, &signals) {
+                    let health = obs.members.iter().find(|h| h.id == 3).unwrap();
+                    assert_eq!(health.disk_error, signal.disk_error);
+                    assert_eq!(health.snapshot_inconsistent, signal.snapshot_inconsistent);
+                    actions.push(action);
+                    m = membership(&[1, 2], &[3]);
+                }
+            }
+            assert_eq!(actions, vec![HealAction::Demote(3)], "{signal:?}");
+        }
+        // The same peer with no signals is never demoted.
+        let mut driver = HealDriver::new(1);
+        let m = membership(&[1, 2, 3], &[]);
+        for _ in 0..30 {
+            driver.note_response(2, true, 10);
+            driver.note_response(3, true, 10);
+            assert_eq!(
+                driver
+                    .tick(true, 1, &m, 10, 10, &BTreeMap::new())
+                    .map(|(a, _)| a),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_disk_error_needs_a_latched_and_fresh_report() {
+        let report = |reported_at_ms, disk_error_since_ms| NodeConditionsReport {
+            reported_at_ms,
+            disk_error_since_ms,
+            memory_pressure_since_ms: None,
+        };
+        let now = 100_000;
+        // Fresh and latched: counts, including at the freshness edge.
+        assert!(fresh_disk_error(&report(now, Some(now - 5)), now));
+        assert!(fresh_disk_error(
+            &report(now - CONDITIONS_FRESH_MS, Some(1)),
+            now
+        ));
+        // Stale: does not latch forever.
+        assert!(!fresh_disk_error(
+            &report(now - CONDITIONS_FRESH_MS - 1, Some(1)),
+            now
+        ));
+        // Fresh but not latched: healthy.
+        assert!(!fresh_disk_error(&report(now, None), now));
+        // A future report time (agent clock skew) is clamped, not
+        // trusted to stay fresh forever: it counts now, and the
+        // same report is stale once the leader clock passes it by
+        // more than the bound.
+        assert!(fresh_disk_error(&report(now + 60_000, Some(now)), now));
+        assert!(!fresh_disk_error(
+            &report(now + 60_000, Some(now)),
+            now + 60_000 + CONDITIONS_FRESH_MS + 1
+        ));
+    }
+
+    #[test]
+    fn snapshot_install_failure_reports_peer_health_to_the_leader() {
+        use fleetr_api::cluster::Host as _;
+        let dir = std::env::temp_dir().join(format!(
+            "fleetr-server-snapshot-report-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = NodeConfig::new(
+            2,
+            dir.clone(),
+            BTreeMap::from([
+                (1, SocketAddr::from(([127, 0, 0, 1], 7001))),
+                (2, SocketAddr::from(([127, 0, 0, 1], 7002))),
+                (3, SocketAddr::from(([127, 0, 0, 1], 7003))),
+            ]),
+        );
+        let replica = Replica::open_with_audit(
+            raft_config(&cfg),
+            FileWal::open(dir.join("raft.wal")).unwrap(),
+            FileAudit::open(dir.join("audit.log")).unwrap(),
+        )
+        .unwrap();
+        let mut tracked = Tracked {
+            member: Member::new(replica, 0),
+            retention_revisions: cfg.retention_revisions,
+            leader: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            heal: None,
+        };
+        // A complete snapshot chunk whose payload is not a store
+        // image: the replica's install fails, and the failure must
+        // come back as a PeerHealth report to the leader instead of
+        // only an error the leader never sees.
+        let data = b"not a store image".to_vec();
+        let env = Envelope {
+            from: 1,
+            to: 2,
+            body: Body::Raft(fleetr_raft::Message {
+                from: 1,
+                to: 2,
+                term: 1,
+                body: fleetr_raft::Body::SnapshotChunk(fleetr_raft::SnapshotChunk {
+                    index: 5,
+                    term: 1,
+                    membership: membership(&[1, 2, 3], &[]),
+                    offset: 0,
+                    total: data.len() as u64,
+                    data,
+                }),
+            }),
+        };
+        let out = tracked.receive(env).unwrap();
+        assert_eq!(
+            out.messages,
+            vec![Envelope {
+                from: 2,
+                to: 1,
+                body: Body::PeerHealth { snapshot_index: 5 },
+            }]
+        );
+        drop(tracked);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
