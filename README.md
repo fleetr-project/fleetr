@@ -102,9 +102,11 @@ fleetr agent --runtime oci --node agent-a --creds pki --server 127.0.0.1:7001=no
 ```
 
 Servers replicate through Raft over mutual TLS and run the controllers and the scheduler
-only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0600,
-unencrypted: keep it on a trusted host only), so `fleetr pki issue --dir pki --identity
-agent-b --usage peer` can add or renew a certificate later without re-running `pki init`.
+only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0600;
+passphrase-encrypted when `FLEETR_CA_PASSPHRASE` or `FLEETR_CA_PASSPHRASE_FILE` is set,
+plaintext otherwise: keep it on a trusted host only), so `fleetr pki issue --dir pki
+--identity agent-b --usage peer` (with the same passphrase configured, if any) can add
+or renew a certificate later without re-running `pki init`.
 History and the Raft log are compacted on a bounded retention window:
 `--retention-revisions N` (default 10000, set the same value on every server; also
 accepted by `fleetr dev`) keeps roughly the newest N revisions of MVCC history

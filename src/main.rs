@@ -66,8 +66,10 @@ enum Command {
 #[derive(Subcommand)]
 enum PkiCommand {
     /// Generate a CA and one certificate per identity into DIR. The CA is stored
-    /// as ca.pem (mode 0600, unencrypted: keep it on a trusted host only) so
-    /// leaves can be added or renewed later with `pki issue`.
+    /// as ca.pem (mode 0600; passphrase-encrypted when FLEETR_CA_PASSPHRASE or
+    /// FLEETR_CA_PASSPHRASE_FILE is set, plaintext otherwise: keep it on a
+    /// trusted host only) so leaves can be added or renewed later with
+    /// `pki issue`.
     Init {
         #[arg(long)]
         dir: PathBuf,
@@ -78,7 +80,8 @@ enum PkiCommand {
         validity_days: u64,
     },
     /// Issue a new leaf from the CA stored in DIR (ca.pem), without touching
-    /// existing leaves. Re-issuing an identity renews its leaf.
+    /// existing leaves. Re-issuing an identity renews its leaf. An encrypted
+    /// ca.pem needs the same FLEETR_CA_PASSPHRASE[_FILE] it was created with.
     Issue {
         #[arg(long)]
         dir: PathBuf,
@@ -509,7 +512,9 @@ async fn main() {
                 },
         } => {
             let validity = Duration::from_secs(validity_days.max(1) * 86_400);
-            creds::init(&dir, &identities, validity).unwrap_or_else(|e| fail(e));
+            let passphrase = creds::ca_passphrase().unwrap_or_else(|e| fail(e));
+            creds::init_with_passphrase(&dir, &identities, validity, passphrase.as_deref())
+                .unwrap_or_else(|e| fail(e));
         }
         Command::Pki {
             command:
@@ -521,8 +526,16 @@ async fn main() {
                 },
         } => {
             let validity = Duration::from_secs(validity_days.max(1) * 86_400);
-            creds::issue(&dir, &identity, usage.into(), validity)
-                .unwrap_or_else(|e| fail(format!("pki issue: {e}")));
+            let passphrase =
+                creds::ca_passphrase().unwrap_or_else(|e| fail(format!("pki issue: {e}")));
+            creds::issue_with_passphrase(
+                &dir,
+                &identity,
+                usage.into(),
+                validity,
+                passphrase.as_deref(),
+            )
+            .unwrap_or_else(|e| fail(format!("pki issue: {e}")));
         }
         Command::Server(a) => {
             let (pod_network, service_network) =

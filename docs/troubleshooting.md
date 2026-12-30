@@ -221,8 +221,11 @@ a connection failure.
 **Fix.** Re-issue from the stored CA without touching other leaves:
 `fleetr pki issue --dir <creds> --identity <name> --usage peer` (re-issuing
 an identity renews it; `--usage` is `server`, `client`, or `peer` for both).
-The CA is stored as `ca.pem` in the credentials directory, mode 0600 and
-unencrypted — keep that directory on a trusted host only.
+The CA is stored as `ca.pem` in the credentials directory, mode 0600 —
+passphrase-encrypted if `FLEETR_CA_PASSPHRASE` or `FLEETR_CA_PASSPHRASE_FILE`
+was set for `pki init` (set the same for `pki issue`; a missing or wrong
+passphrase fails with a passphrase error and never regenerates the CA),
+plaintext otherwise. Keep that directory on a trusted host only either way.
 
 ## Where state and logs live
 
@@ -233,7 +236,7 @@ unencrypted — keep that directory on a trusted host only.
 | Agent containers (`oci`) | `--state-dir` (default `/var/lib/fleetr/containers`): one directory per container (`rootfs/`, `upper/`, `work/`, `log`) plus `adapter-specs.json` for restart adoption. |
 | Pod log segments | Agent `--log-dir` (default `/var/lib/fleetr/logs`): `<log-dir>/<pod>/<container>/`. |
 | Process logs | Server and agent stderr: leader changes, lease renewal/fencing, container start/stop failures. There is no log file unless you redirect it. |
-| Credentials | The `fleetr pki init` directory: `ca.der`, `ca.pem` (0600, unencrypted), one `<identity>.leaf` per identity. |
+| Credentials | The `fleetr pki init` directory: `ca.der`, `ca.pem` (0600, encrypted iff a CA passphrase was configured), one `<identity>.leaf` per identity. |
 
 ## `fleetr dev` ports are taken
 
