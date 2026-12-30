@@ -1224,7 +1224,7 @@ source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#11ba1cea
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#815c3d4d38267892a7ecc1bb79c5962c872c7cfa"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#e077e44864cf367a8cccc765f300e91d63aea42b"
 dependencies = [
  "flate2",
  "libc",

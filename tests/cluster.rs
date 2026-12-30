@@ -157,7 +157,13 @@ impl Cluster {
             service_cidr: self.service_cidr.clone(),
             nat_egress: true,
         };
-        tokio::spawn(agent::run(cfg, tls, FakeRuntime::default(), server::now_ms))
+        tokio::spawn(agent::run(
+            cfg,
+            tls,
+            FakeRuntime::default(),
+            None,
+            server::now_ms,
+        ))
     }
 }
 

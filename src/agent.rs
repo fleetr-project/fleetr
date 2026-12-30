@@ -130,8 +130,8 @@ use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
     apply, plan_with_backoff, BackoffConfig, Caps, ConditionConfig, ConditionPublisher,
-    ContainerRuntime, ContainerState, LeaseRenewer, NetProbeRunner, Op, PodLogs, ProbeConfig,
-    ProbeRunner, ProbeTracker, ProcHostSampler, RestartTracker, RunningContainer,
+    ContainerRuntime, ContainerState, ExecExecutor, ExecProbeRunner, LeaseRenewer, Op, PodLogs,
+    ProbeConfig, ProbeRunner, ProbeTracker, ProcHostSampler, RestartTracker, RunningContainer,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
@@ -1187,9 +1187,29 @@ async fn stop_signal(
     }
 }
 
+/// The probe runner the agent loop uses: always the exec-capable
+/// [`ExecProbeRunner`] (fleetr#256). With an executor (the OCI
+/// runtime's handle) `Exec` probes run inside the container; without
+/// one (the fake runtime, which has no container to enter) they fail
+/// explicitly instead of silently succeeding. `Tcp`/`Http` probes
+/// behave the same either way.
+fn probe_runner(exec: Option<std::sync::Arc<dyn ExecExecutor>>) -> std::sync::Arc<dyn ProbeRunner> {
+    match exec {
+        Some(exec) => std::sync::Arc::new(ExecProbeRunner::new(exec)),
+        None => std::sync::Arc::new(ExecProbeRunner::without_executor()),
+    }
+}
+
 /// Run the agent until SIGTERM/SIGINT, then shut down gracefully (see
-/// [`shutdown`]) and return, so the process exits 0.
-pub async fn run<R: ContainerRuntime>(cfg: AgentConfig, tls: Tls, rt: R, now_ms: impl Fn() -> u64) {
+/// [`shutdown`]) and return, so the process exits 0. `exec` is the
+/// runtime's Exec probe executor handle, if it has one.
+pub async fn run<R: ContainerRuntime>(
+    cfg: AgentConfig,
+    tls: Tls,
+    rt: R,
+    exec: Option<std::sync::Arc<dyn ExecExecutor>>,
+    now_ms: impl Fn() -> u64,
+) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -1205,10 +1225,18 @@ pub async fn run<R: ContainerRuntime>(cfg: AgentConfig, tls: Tls, rt: R, now_ms:
                 return;
             }
         };
-        run_until(cfg, tls, rt, now_ms, stop_signal(&mut sigint, &mut sigterm)).await;
+        run_until(
+            cfg,
+            tls,
+            rt,
+            exec,
+            now_ms,
+            stop_signal(&mut sigint, &mut sigterm),
+        )
+        .await;
     }
     #[cfg(not(unix))]
-    run_until(cfg, tls, rt, now_ms, async {
+    run_until(cfg, tls, rt, exec, now_ms, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await;
@@ -1400,6 +1428,7 @@ pub async fn run_until<R: ContainerRuntime>(
     cfg: AgentConfig,
     tls: Tls,
     mut rt: R,
+    exec: Option<std::sync::Arc<dyn ExecExecutor>>,
     now_ms: impl Fn() -> u64,
     stop: impl std::future::Future<Output = ()>,
 ) {
@@ -1456,7 +1485,7 @@ pub async fn run_until<R: ContainerRuntime>(
         .collect();
     let servers = Servers(clients.clone());
     let mut lease = LeaseRenewer::new(cfg.lease_ttl.as_millis() as u64);
-    let runner: std::sync::Arc<dyn ProbeRunner> = std::sync::Arc::new(NetProbeRunner);
+    let runner = probe_runner(exec);
     let mut network = NetworkState::default();
     // One activity tracker for proxy + Ingress (fleetr#141); the
     // indicator tracker is shared by proxy, Ingress and the log
@@ -1651,6 +1680,44 @@ mod tests {
                 Err("scripted failure".into())
             }
         }
+    }
+
+    /// fleetr#256: the runner the agent loop constructs is the
+    /// exec-capable one -- with an executor an Exec probe runs
+    /// through it, without one it fails explicitly (never silently
+    /// succeeds, and never via a plain net-only runner).
+    #[test]
+    fn probe_runner_is_exec_capable() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let exec: Arc<dyn ExecExecutor> = Arc::new(
+            move |key: &ContainerKey, command: &[String], timeout_ms: u64| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), command.to_vec(), timeout_ms));
+                Ok(0)
+            },
+        );
+        let key = ContainerKey {
+            pod: "web-0".into(),
+            uid: "Pod/web-0@7".into(),
+            container: "main".into(),
+        };
+        let probe = Probe::Exec {
+            command: vec!["/bin/check".into()],
+        };
+        let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            probe_runner(Some(exec)).run(&key, host, &probe, 250),
+            Ok(())
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [(key.clone(), vec!["/bin/check".to_string()], 250)]
+        );
+        let err = probe_runner(None).run(&key, host, &probe, 250).unwrap_err();
+        assert!(err.contains("no exec executor"), "{err}");
     }
 
     fn pod(name: &str, node: Option<&str>) -> Pod {

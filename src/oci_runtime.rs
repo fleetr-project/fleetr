@@ -57,6 +57,26 @@
 //! no spec entry -- list incarnation 0 (unknown), which keeps the
 //! agent's old probe-state behaviour for that run.
 //!
+//! Exec probes (fleetr#256): [`OciRuntime::exec_executor`] hands the
+//! agent's `ExecProbeRunner` a thread-safe handle that runs the probe
+//! command inside the container through the inner runtime's namespace
+//! entry (`Runtime::exec`, fleetr-runtime#61), keyed by the same
+//! uid-encoded runtime id as every other operation. There is no
+//! host-side fallback: a container that is not running, a refused
+//! namespace entry, a missing command and a timeout each fail the
+//! probe with a distinct reason. Locking: the inner runtime sits
+//! behind an `Arc<RwLock<_>>` shared by the adapter (agent tick) and
+//! the executor handle (probe worker threads). Exec, `list`, `stats`
+//! and the network syncs take the read lock and run concurrently with
+//! each other, so a slow exec never stalls lease renewal, listing or
+//! planning; only `start`/`stop` take the write lock and can wait for
+//! an in-flight exec, bounded by that probe's timeout. Removing even
+//! that wait needs a snapshot exec API in fleetr-runtime (resolve the
+//! container under a short lock, then enter its namespaces lock-free);
+//! hypothesis: the bounded wait is acceptable because the default
+//! probe timeout (1 s) is well inside the lease TTL (3 s), to verify
+//! by watching lease renewals on a host with slow Exec probes.
+//!
 //! Registry pulls honor `$FLEETR_IMAGE_PULL_POLICY`
 //! (`always` / `if-not-present` (default) / `never`),
 //! `$FLEETR_IMAGE_CACHE_MAX_BYTES` (blob-store cap; eviction never
@@ -95,19 +115,21 @@
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::sync::RuntimeError;
 use fleetr_agent::{
-    ContainerKey, ContainerRuntime, ContainerState, ContainerStats, RunningContainer,
+    ContainerKey, ContainerRuntime, ContainerState, ContainerStats, ExecExecutor, RunningContainer,
 };
 use fleetr_api::types::{Container, Resources};
 use fleetr_runtime::cache::{DockerConfig, ImageCache, PullPolicy, RegistryCredentials};
 use fleetr_runtime::ipam::{self, IpamError, RecordAllocation};
 use fleetr_runtime::oci::ImageConfig;
 use fleetr_runtime::registry::{HttpTransport, ImageReference, Transport};
-use fleetr_runtime::{Info, Ipv4Net, Limits, Network, Runtime, Spec, State, Stats};
+use fleetr_runtime::{
+    ExecError, ExecOutput, Info, Ipv4Net, Limits, Network, Runtime, Spec, State, Stats,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 const ROOTFS_PREFIX: &str = "rootfs:";
@@ -178,6 +200,11 @@ pub(crate) trait InnerRuntime {
     /// Rescan the container records for their Pod IP claims; a corrupt
     /// record is an [`IpamError`], never a guess.
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError>;
+    /// Run `argv` inside running container `id` (namespace entry,
+    /// fleetr-runtime#61), bounded by `timeout`. `&self` so probe
+    /// worker threads can exec concurrently under a read lock; never
+    /// falls back to running the command on the host.
+    fn exec(&self, id: &str, argv: &[String], timeout: Duration) -> Result<ExecOutput, ExecError>;
 }
 
 impl InnerRuntime for Runtime {
@@ -237,10 +264,16 @@ impl InnerRuntime for Runtime {
     fn record_allocations(&self) -> Result<Vec<RecordAllocation>, IpamError> {
         Runtime::record_allocations(self)
     }
+
+    fn exec(&self, id: &str, argv: &[String], timeout: Duration) -> Result<ExecOutput, ExecError> {
+        Runtime::exec(self, id, argv, timeout)
+    }
 }
 
 pub struct OciRuntime<R = Runtime> {
-    rt: R,
+    /// The inner runtime, shared with the Exec probe executor handle
+    /// (see the module docs for the locking design).
+    rt: Arc<RwLock<R>>,
     /// What each running container was started from, as the agent compares specs.
     specs: BTreeMap<ContainerKey, Container>,
     /// Manifest digest of the registry image each container actually
@@ -1041,6 +1074,45 @@ fn referenced_manifests(
     referenced
 }
 
+/// The [`ExecExecutor`] handle [`OciRuntime::exec_executor`] hands to
+/// the agent's `ExecProbeRunner`: a clone of the shared inner-runtime
+/// lock, callable concurrently from probe worker threads. Each exec
+/// holds only the read lock (see the module docs), resolves the
+/// container through the uid-encoded runtime id, and maps the result
+/// to the executor contract: `Ok(exit_code)` for a command that ran
+/// (the runner passes 0 and fails any other code, naming it), and a
+/// distinct failure reason per [`ExecError`] kind, preserving the
+/// runtime's reason text. The command only ever runs inside the
+/// container; there is no host-side fallback.
+struct OciExecExecutor<R> {
+    rt: Arc<RwLock<R>>,
+}
+
+impl<R: InnerRuntime + Send + Sync> ExecExecutor for OciExecExecutor<R> {
+    fn exec(&self, key: &ContainerKey, command: &[String], timeout_ms: u64) -> Result<i32, String> {
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        let rt = self.rt.read().unwrap_or_else(|e| e.into_inner());
+        match rt.exec(&id(key), command, timeout) {
+            Ok(output) => Ok(output.exit_code),
+            Err(e) => Err(exec_failure_reason(&e)),
+        }
+    }
+}
+
+/// A distinct probe failure reason per [`ExecError`] kind, with the
+/// runtime's own reason text preserved after the kind prefix.
+fn exec_failure_reason(error: &ExecError) -> String {
+    let kind = match error {
+        ExecError::NotRunning(_) => "not-running",
+        ExecError::NamespaceEntry(_) => "namespace-entry refused",
+        ExecError::CommandNotFound(_) => "command-not-found",
+        ExecError::Timeout { .. } => "timeout",
+        ExecError::InvalidInput(_) => "invalid-input",
+        ExecError::Io(_) => "io",
+    };
+    format!("{kind}: {error}")
+}
+
 impl OciRuntime {
     pub fn new(state_dir: impl Into<PathBuf>) -> std::io::Result<OciRuntime> {
         let state_dir = state_dir.into();
@@ -1050,9 +1122,43 @@ impl OciRuntime {
         let rt = Runtime::new(&state_dir)?;
         Ok(OciRuntime::with_specs_path(rt, state_dir.join(SPECS_FILE)))
     }
+
+    /// The thread-safe Exec probe executor over this runtime, for
+    /// the agent loop to build its `ExecProbeRunner` with
+    /// (fleetr#256). See the module docs for the locking design.
+    pub fn exec_executor(&self) -> Arc<dyn ExecExecutor> {
+        self.exec_executor_handle()
+    }
 }
 
 impl<R> OciRuntime<R> {
+    /// Read-lock the inner runtime. Poison is recovered rather than
+    /// propagated: a panicked probe worker must not wedge every later
+    /// tick operation, and the runtime state a panic could leave is
+    /// the same state `list` already reconciles against.
+    fn inner(&self) -> RwLockReadGuard<'_, R> {
+        self.rt.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write-lock the inner runtime (only `start`/`stop` need `&mut`).
+    fn inner_mut(&self) -> RwLockWriteGuard<'_, R> {
+        self.rt.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The thread-safe Exec probe executor over this runtime, for the
+    /// agent loop to build its `ExecProbeRunner` with (fleetr#256).
+    /// Cloning the handle shares the one inner runtime; it does not
+    /// construct a second runtime over the state dir (which would
+    /// adopt, and on drop kill, the first one's containers).
+    pub(crate) fn exec_executor_handle(&self) -> Arc<dyn ExecExecutor>
+    where
+        R: InnerRuntime + Send + Sync + 'static,
+    {
+        Arc::new(OciExecExecutor {
+            rt: self.rt.clone(),
+        })
+    }
+
     /// Restore the persisted spec table at `path`, keeping only entries
     /// the runtime still lists: an entry without a container is a leftover
     /// of a crash between persisting and starting (or of a stop whose
@@ -1103,7 +1209,7 @@ impl<R> OciRuntime<R> {
             prune_layout_cache(&images_dir, &referenced);
         }
         OciRuntime {
-            rt,
+            rt: Arc::new(RwLock::new(rt)),
             specs,
             digests,
             layout_digests,
@@ -1188,7 +1294,7 @@ impl<R> OciRuntime<R> {
     #[cfg(test)]
     fn from_inner(rt: R) -> OciRuntime<R> {
         OciRuntime {
-            rt,
+            rt: Arc::new(RwLock::new(rt)),
             specs: BTreeMap::new(),
             digests: BTreeMap::new(),
             layout_digests: BTreeMap::new(),
@@ -1394,7 +1500,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                         net.slice, net.prefix_len
                     ))
                 })?;
-                self.rt
+                self.inner()
                     .ensure_bridge(slice, net.gateway, net.mtu)
                     .map_err(other)
             }
@@ -1413,7 +1519,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 "no Pod slice assigned: cluster IPs need the ensured bridge",
             ));
         }
-        self.rt.sync_cluster_ips(cluster_ips).map_err(other)
+        self.inner().sync_cluster_ips(cluster_ips).map_err(other)
     }
 
     fn sync_node_routes(
@@ -1437,7 +1543,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             .iter()
             .filter_map(|(addr, prefix)| Ipv4Net::new(*addr, *prefix))
             .collect();
-        self.rt
+        self.inner()
             .sync_node_routes(&desired, pod_cidr, &keep)
             .map_err(other)
     }
@@ -1463,17 +1569,17 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
                 service_cidr.0, service_cidr.1
             ))
         })?;
-        self.rt
+        self.inner()
             .sync_nat_egress(pod_cidr, service_cidr, nat_enabled)
             .map_err(other)
     }
 
     fn host_ipv4_addrs(&self) -> Result<Vec<(Ipv4Addr, u8)>, RuntimeError> {
-        self.rt.local_ipv4_addrs().map_err(other)
+        self.inner().local_ipv4_addrs().map_err(other)
     }
 
     fn stats(&self, key: &ContainerKey) -> Option<ContainerStats> {
-        self.rt.stats(&id(key)).map(|s| ContainerStats {
+        self.inner().stats(&id(key)).map(|s| ContainerStats {
             cpu_usage_usec: s.cpu_usage_usec,
             memory_bytes: s.memory_bytes,
         })
@@ -1534,7 +1640,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         let snapshot = if host_network {
             Ok(Vec::new())
         } else {
-            self.rt.record_allocations()
+            self.inner().record_allocations()
         };
         let (network, reservation) = match choose_network(
             host_network,
@@ -1584,14 +1690,17 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             self.reservations.remove(&key.pod);
             return fail(self, format!("persist spec table: {e}"));
         }
-        if let Err(e) = self.rt.start(&id(key), &run) {
+        // Bind before matching so the write guard is dropped before
+        // the `list` read below (the lock is not reentrant).
+        let started = self.inner_mut().start(&id(key), &run);
+        if let Err(e) = started {
             // fleetr-runtime registers a container only after setup
             // succeeds, so a refused start lists nothing there; record
             // the failure here instead. If some runtime did register it
             // despite the error, keep the spec so `list` reports that
             // container once, under its real spec, not twice.
             self.reservations.remove(&key.pod);
-            if self.rt.list().iter().any(|info| info.id == id(key)) {
+            if self.inner().list().iter().any(|info| info.id == id(key)) {
                 return Err(other(e));
             }
             self.specs.remove(key);
@@ -1620,11 +1729,12 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         }
         // A container the runtime still registers but we hold no spec for
         // (adapter/runtime divergence, surfaced by `list`) is stoppable too.
-        let registered = self.rt.list().iter().any(|info| info.id == id(key));
+        let registered = self.inner().list().iter().any(|info| info.id == id(key));
         if !self.specs.contains_key(key) && !registered {
             return Err(RuntimeError::NotFound(key.clone()));
         }
-        match self.rt.stop(&id(key), Duration::from_secs(2)) {
+        let stopped = self.inner_mut().stop(&id(key), Duration::from_secs(2));
+        match stopped {
             // Forget the spec only once cleanup succeeded (or the runtime
             // says the container is already gone). On failure the runtime
             // keeps the container registered as exited for a retry, so the
@@ -1652,7 +1762,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
 
     fn list(&self) -> Vec<RunningContainer> {
         let infos: BTreeMap<String, Info> = self
-            .rt
+            .inner()
             .list()
             .into_iter()
             .map(|i| (i.id.clone(), i))
@@ -1766,7 +1876,7 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             return Ok(format!("fleetr agent: start failed: {}\n", failed.error).into_bytes());
         }
         let path = self
-            .rt
+            .inner()
             .log_path(&id(key))
             .ok_or_else(|| RuntimeError::NotFound(key.clone()))?;
         let mut f = std::fs::OpenOptions::new()
@@ -1885,6 +1995,9 @@ mod tests {
         }
     }
 
+    /// Recorded `exec` calls: (container id, argv, timeout) each.
+    type ExecCalls = Arc<std::sync::Mutex<Vec<(String, Vec<String>, Duration)>>>;
+
     /// Mirrors fleetr-runtime's retry semantics: a failed cleanup keeps the
     /// container registered as exited, and `start` rejects a registered id.
     #[derive(Default)]
@@ -1909,12 +2022,20 @@ mod tests {
         ensure_error: Option<String>,
         /// Cluster IPs currently on the fake bridge. Interior
         /// mutability: the real `sync_cluster_ips` takes `&self`.
-        cluster_ips: std::cell::RefCell<BTreeSet<Ipv4Addr>>,
+        cluster_ips: std::sync::Mutex<BTreeSet<Ipv4Addr>>,
         /// Last NAT egress sync (Pod CIDR, Service CIDR, enabled);
         /// `&self` like the real runtime, hence interior mutability.
-        nat_egress: std::cell::RefCell<Option<(Ipv4Net, Ipv4Net, bool)>>,
+        nat_egress: std::sync::Mutex<Option<(Ipv4Net, Ipv4Net, bool)>>,
         /// Scripted cgroup usage by container id (fleetr#146).
         stats: BTreeMap<String, Stats>,
+        /// Scripted `exec` results, replayed in order (fleetr#256);
+        /// an empty script reports the container not running.
+        exec_script: std::sync::Mutex<std::collections::VecDeque<Result<ExecOutput, ExecError>>>,
+        /// Every `exec` call as (container id, argv, timeout).
+        exec_calls: ExecCalls,
+        /// When set, `exec` waits on this barrier before returning,
+        /// so tests can hold an exec in flight.
+        exec_barrier: Option<Arc<std::sync::Barrier>>,
     }
 
     impl InnerRuntime for FakeRuntime {
@@ -2016,7 +2137,7 @@ mod tests {
             &self,
             desired: &BTreeSet<Ipv4Addr>,
         ) -> std::io::Result<BTreeSet<Ipv4Addr>> {
-            let mut current = self.cluster_ips.borrow_mut();
+            let mut current = self.cluster_ips.lock().unwrap();
             let added: BTreeSet<Ipv4Addr> = desired.difference(&current).copied().collect();
             *current = desired.clone();
             Ok(added)
@@ -2037,7 +2158,7 @@ mod tests {
             service_cidr: Ipv4Net,
             nat_enabled: bool,
         ) -> std::io::Result<()> {
-            *self.nat_egress.borrow_mut() = Some((pod_cidr, service_cidr, nat_enabled));
+            *self.nat_egress.lock().unwrap() = Some((pod_cidr, service_cidr, nat_enabled));
             Ok(())
         }
 
@@ -2050,6 +2171,26 @@ mod tests {
                 Some(e) => Err(e.clone()),
                 None => Ok(self.records.clone()),
             }
+        }
+
+        fn exec(
+            &self,
+            id: &str,
+            argv: &[String],
+            timeout: Duration,
+        ) -> Result<ExecOutput, ExecError> {
+            self.exec_calls
+                .lock()
+                .unwrap()
+                .push((id.to_string(), argv.to_vec(), timeout));
+            if let Some(barrier) = &self.exec_barrier {
+                barrier.wait();
+            }
+            self.exec_script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(ExecError::NotRunning(id.to_string())))
         }
     }
 
@@ -2168,7 +2309,7 @@ mod tests {
         };
         rt.start(&key(), &limited, true).unwrap();
         assert_eq!(
-            rt.rt.started_limits,
+            rt.inner().started_limits,
             vec![Limits {
                 cpu_millis: 250,
                 memory_bytes: 32 << 20,
@@ -2435,7 +2576,7 @@ mod tests {
 
         assert_eq!(rt.list()[0].state, ContainerState::Running);
         assert_eq!(rt.list()[0].spec, wanted, "listed under the wanted spec");
-        let started = rt.rt.started[0].clone();
+        let started = rt.inner().started[0].clone();
         assert_eq!(started.args, ["/w", "serve"], "Entrypoint+Cmd runs");
         assert_eq!(started.env["GREETING"], "from-spec", "spec env wins");
         assert_eq!(started.env["PATH"], "/usr/bin", "config env is the base");
@@ -2480,12 +2621,12 @@ mod tests {
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
         let wanted = oci_spec(&layout);
         rt.start(&key(), &wanted, true).unwrap();
-        let first_rootfs = rt.rt.started[0].rootfs.clone();
+        let first_rootfs = rt.inner().started[0].rootfs.clone();
 
         // A second container from the same layout shares the one tree.
         rt.start(&key2(), &wanted, true).unwrap();
-        assert_eq!(rt.rt.started[1].rootfs, first_rootfs);
-        assert_eq!(rt.rt.started[1].args, ["/w", "serve"]);
+        assert_eq!(rt.inner().started[1].rootfs, first_rootfs);
+        assert_eq!(rt.inner().started[1].args, ["/w", "serve"]);
 
         // Stopping one sharer leaves the tree and the other container.
         rt.stop(&key()).unwrap();
@@ -2509,8 +2650,8 @@ mod tests {
             }
         }
         rt.start(&key(), &wanted, true).unwrap();
-        assert_eq!(rt.rt.started[2].rootfs, first_rootfs);
-        assert_eq!(rt.rt.started[2].args, ["/w", "serve"]);
+        assert_eq!(rt.inner().started[2].rootfs, first_rootfs);
+        assert_eq!(rt.inner().started[2].args, ["/w", "serve"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2523,7 +2664,7 @@ mod tests {
         );
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
         rt.start(&key(), &oci_spec(&layout), true).unwrap();
-        let first_rootfs = rt.rt.started[0].rootfs.clone();
+        let first_rootfs = rt.inner().started[0].rootfs.clone();
         rt.stop(&key()).unwrap();
 
         // Same layout path, new content (config changed, so the manifest
@@ -2538,8 +2679,8 @@ mod tests {
         std::fs::remove_dir_all(&layout).unwrap();
         std::fs::rename(&changed, &layout).unwrap();
         rt.start(&key(), &oci_spec(&layout), true).unwrap();
-        assert_ne!(rt.rt.started[1].rootfs, first_rootfs);
-        assert_eq!(rt.rt.started[1].args, ["/w", "v2"]);
+        assert_ne!(rt.inner().started[1].rootfs, first_rootfs);
+        assert_eq!(rt.inner().started[1].args, ["/w", "v2"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2550,7 +2691,7 @@ mod tests {
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
         let wanted = oci_spec(&layout);
         rt.start(&key(), &wanted, true).unwrap();
-        let rootfs = rt.rt.started[0].rootfs.clone();
+        let rootfs = rt.inner().started[0].rootfs.clone();
         rt.stop(&key()).unwrap();
 
         // Truncate a file in the cached tree (interrupted unpack or
@@ -2558,7 +2699,7 @@ mod tests {
         // mismatch and re-unpacks instead of serving the damaged tree.
         std::fs::write(rootfs.join("w"), b"bin").unwrap();
         rt.start(&key(), &wanted, true).unwrap();
-        assert_eq!(rt.rt.started[1].rootfs, rootfs);
+        assert_eq!(rt.inner().started[1].rootfs, rootfs);
         assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
         rt.stop(&key()).unwrap();
 
@@ -2578,7 +2719,7 @@ mod tests {
         let mut rt = OciRuntime::with_specs_path(FakeRuntime::default(), dir.join(SPECS_FILE));
         let wanted = oci_spec(&layout);
         rt.start(&key(), &wanted, true).unwrap();
-        let rootfs = rt.rt.started[0].rootfs.clone();
+        let rootfs = rt.inner().started[0].rootfs.clone();
         let running_inode = std::fs::metadata(rootfs.join("w")).unwrap().ino();
 
         // Damage the cache entry while the first container is still
@@ -2592,7 +2733,7 @@ mod tests {
         )
         .unwrap();
         rt.start(&key2(), &wanted, true).unwrap();
-        assert_eq!(rt.rt.started[1].rootfs, rootfs, "fresh tree in place");
+        assert_eq!(rt.inner().started[1].rootfs, rootfs, "fresh tree in place");
         assert_eq!(std::fs::read(rootfs.join("w")).unwrap(), b"binary-bytes");
         // The damaged entry was renamed aside, inode preserved, not
         // deleted: the running container's lower layer is intact.
@@ -2674,13 +2815,13 @@ mod tests {
             rt.start(&k, &oci_spec(&layout), true).unwrap();
             keys.push(k);
         }
-        for started in &rt.rt.started {
+        for started in &rt.inner().started {
             assert!(started.rootfs.join("w").exists(), "in-use tree evicted");
         }
         // Stop them all, then one more start prunes back to the bound,
         // evicting the least recently used (the first) trees.
-        let first_rootfs = rt.rt.started[0].rootfs.clone();
-        let last_rootfs = rt.rt.started[total - 1].rootfs.clone();
+        let first_rootfs = rt.inner().started[0].rootfs.clone();
+        let last_rootfs = rt.inner().started[total - 1].rootfs.clone();
         for k in &keys {
             rt.stop(k).unwrap();
         }
@@ -2713,7 +2854,7 @@ mod tests {
         let mut wanted = oci_spec(&layout);
         wanted.command = vec!["/w".into(), "debug".into()];
         rt.start(&key(), &wanted, true).unwrap();
-        assert_eq!(rt.rt.started[0].args, ["/w", "debug"]);
+        assert_eq!(rt.inner().started[0].args, ["/w", "debug"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2783,7 +2924,10 @@ mod tests {
         let wanted = oci_spec(&layout);
         let err = rt.start(&key(), &wanted, true).unwrap_err();
         assert!(format!("{err:?}").contains("exec /missing"), "{err:?}");
-        assert!(rt.rt.containers.is_empty(), "nothing registered inside");
+        assert!(
+            rt.inner().containers.is_empty(),
+            "nothing registered inside"
+        );
         // Visible state, exactly once: listed exited under the wanted
         // spec so backoff applies, instead of absent (which the plan
         // would retry every tick, re-unpacking the layout each time).
@@ -2807,7 +2951,7 @@ mod tests {
         assert!(!dir.join(IMAGES_DIR).join(id(&key())).exists());
         rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
-        assert_eq!(rt.rt.started.len(), 1);
+        assert_eq!(rt.inner().started.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2951,7 +3095,7 @@ mod tests {
         };
         rt.start(&key(), &wanted, true).unwrap();
         assert_eq!(rt.list()[0].state, ContainerState::Running);
-        let started = rt.rt.started[0].clone();
+        let started = rt.inner().started[0].clone();
         assert_eq!(started.args, vec!["/w".to_owned()], "image Entrypoint runs");
         assert_eq!(
             started.env.get("GREETING").map(String::as_str),
@@ -2977,7 +3121,8 @@ mod tests {
             "second start served from cache"
         );
         assert_eq!(
-            rt.rt.started[1].rootfs, started.rootfs,
+            rt.inner().started[1].rootfs,
+            started.rootfs,
             "shared cached rootfs"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2996,7 +3141,10 @@ mod tests {
         };
         let err = rt.start(&key(), &wanted, true).unwrap_err();
         assert!(format!("{err:?}").contains("pull image"), "{err:?}");
-        assert!(rt.rt.containers.is_empty(), "nothing registered inside");
+        assert!(
+            rt.inner().containers.is_empty(),
+            "nothing registered inside"
+        );
         let listed = rt.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].spec, wanted);
@@ -3025,7 +3173,7 @@ mod tests {
         rt.pull.as_mut().unwrap().policy = PullPolicy::Always;
         // A starts on v1.
         rt.start(&key(), &wanted, true).unwrap();
-        let v1_rootfs = rt.rt.started[0].rootfs.clone();
+        let v1_rootfs = rt.inner().started[0].rootfs.clone();
         assert_eq!(std::fs::read(v1_rootfs.join("w")).unwrap(), b"v1-bytes");
         // B starts after the tag moved: v2, and the ref index now
         // points at v2. Protecting only the reference's current digest
@@ -3036,7 +3184,7 @@ mod tests {
             container: "main".into(),
         };
         rt.start(&other_key, &wanted, true).unwrap();
-        let v2_rootfs = rt.rt.started[1].rootfs.clone();
+        let v2_rootfs = rt.inner().started[1].rootfs.clone();
         assert_ne!(v1_rootfs, v2_rootfs);
         assert_eq!(
             std::fs::read(v2_rootfs.join("w")).unwrap(),
@@ -3280,7 +3428,8 @@ mod tests {
 
         rt.ensure_network(Some(&slice())).unwrap();
         rt.start(&key(), &spec(), false).unwrap();
-        let started = &rt.rt.started[0];
+        let inner = rt.inner();
+        let started = &inner.started[0];
         assert_eq!(started.pod.as_deref(), Some("web-0"));
         assert_eq!(started.container.as_deref(), Some("main"));
         assert!(
@@ -3289,6 +3438,7 @@ mod tests {
         // Resolver injection: the gateway nameserver is stamped for
         // the runtime to write into the container's resolv.conf.
         assert_eq!(started.dns_server, Some("10.244.0.1".parse().unwrap()));
+        drop(inner);
         assert!(
             rt.reservations.is_empty(),
             "record holds the IP after start"
@@ -3307,7 +3457,7 @@ mod tests {
         side_spec.name = "side".into();
         rt.start(&side, &side_spec, false).unwrap();
         assert_eq!(
-            rt.rt.started[1].network,
+            rt.inner().started[1].network,
             Network::Join {
                 sibling_id: "web-0.main".into()
             }
@@ -3326,7 +3476,7 @@ mod tests {
         };
         rt.start(&other, &spec(), false).unwrap();
         assert!(
-            matches!(rt.rt.started[2].network, Network::New { ip, .. } if ip == "10.244.0.3".parse::<Ipv4Addr>().unwrap())
+            matches!(rt.inner().started[2].network, Network::New { ip, .. } if ip == "10.244.0.3".parse::<Ipv4Addr>().unwrap())
         );
         let host = ContainerKey {
             pod: "hosty".into(),
@@ -3334,12 +3484,12 @@ mod tests {
             container: "main".into(),
         };
         rt.start(&host, &spec(), true).unwrap();
-        assert_eq!(rt.rt.started[3].network, Network::Host);
+        assert_eq!(rt.inner().started[3].network, Network::Host);
         // hostNetwork keeps the host resolver: no injection stamped.
-        assert_eq!(rt.rt.started[3].dns_server, None);
+        assert_eq!(rt.inner().started[3].dns_server, None);
         // Join starts get the gateway too (own rootfs, shared netns).
         assert_eq!(
-            rt.rt.started[1].dns_server,
+            rt.inner().started[1].dns_server,
             Some("10.244.0.1".parse().unwrap())
         );
         let listed = rt.list();
@@ -3364,7 +3514,7 @@ mod tests {
         rt.stop(&key()).unwrap();
         rt.start(&key(), &spec(), false).unwrap();
         assert!(
-            matches!(rt.rt.started[0].network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
+            matches!(rt.inner().started[0].network, Network::New { ip, .. } if ip == "10.244.0.2".parse::<Ipv4Addr>().unwrap())
         );
     }
 
@@ -3413,18 +3563,162 @@ mod tests {
         let svc = ("10.96.0.0".parse().unwrap(), 16);
         // No slice: no bridge for the forward chain to name.
         assert!(rt.sync_nat_egress(pod, svc, true).is_err());
-        assert_eq!(*rt.rt.nat_egress.borrow(), None);
+        assert_eq!(*rt.inner().nat_egress.lock().unwrap(), None);
         rt.ensure_network(Some(&slice())).unwrap();
         // --no-nat-egress flips only the enabled argument; the sync
         // itself still happens so a masquerading table is replaced.
         rt.sync_nat_egress(pod, svc, false).unwrap();
         assert_eq!(
-            *rt.rt.nat_egress.borrow(),
+            *rt.inner().nat_egress.lock().unwrap(),
             Some((
                 Ipv4Net::new(pod.0, pod.1).unwrap(),
                 Ipv4Net::new(svc.0, svc.1).unwrap(),
                 false
             ))
         );
+    }
+
+    fn exec_output(exit_code: i32) -> ExecOutput {
+        ExecOutput {
+            exit_code,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    /// fleetr#256: the executor handle runs Exec probes through the
+    /// inner runtime under the uid-encoded id, and every outcome maps
+    /// to success / failure-with-code / failure-with-distinct-reason.
+    /// On the old wiring (plain `NetProbeRunner`) every Exec probe
+    /// failed unsupported, so the exit-0 case alone fails there.
+    #[test]
+    fn exec_executor_runs_probes_by_uid_encoded_id_and_maps_outcomes() {
+        use fleetr_agent::{ExecProbeRunner, ProbeRunner};
+        use fleetr_api::types::Probe;
+
+        let fake = FakeRuntime::default();
+        *fake.exec_script.lock().unwrap() = [
+            Ok(exec_output(0)),
+            Ok(exec_output(3)),
+            Err(ExecError::NotRunning("web-0.main@7".into())),
+            Err(ExecError::NamespaceEntry(
+                "setns: Operation not permitted".into(),
+            )),
+            Err(ExecError::CommandNotFound("/bin/nope".into())),
+            Err(ExecError::Timeout {
+                timeout: Duration::from_millis(250),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            }),
+            Err(ExecError::InvalidInput("empty argv".into())),
+            Err(ExecError::Io(std::io::Error::other("fork failed"))),
+        ]
+        .into_iter()
+        .collect();
+        let rt = OciRuntime::from_inner(fake);
+        let runner = ExecProbeRunner::new(rt.exec_executor_handle());
+        let key = ContainerKey {
+            pod: "web-0".into(),
+            uid: "Pod/web-0@7".into(),
+            container: "main".into(),
+        };
+        let probe = Probe::Exec {
+            command: vec!["/bin/check".into(), "--ready".into()],
+        };
+        let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let run = || runner.run(&key, host, &probe, 250);
+
+        assert_eq!(run(), Ok(()), "exit 0 passes");
+        let err = run().unwrap_err();
+        assert!(
+            err.contains("exit code 3"),
+            "non-zero names the code: {err}"
+        );
+        let mut reasons = Vec::new();
+        for (kind, preserved) in [
+            ("not-running", "is not running"),
+            ("namespace-entry refused", "Operation not permitted"),
+            ("command-not-found", "/bin/nope"),
+            ("timeout", "timed out"),
+            ("invalid-input", "empty argv"),
+            ("io", "fork failed"),
+        ] {
+            let err = run().unwrap_err();
+            assert!(err.contains(kind), "reason names {kind}: {err}");
+            assert!(err.contains(preserved), "reason preserves text: {err}");
+            reasons.push(err);
+        }
+        reasons.sort();
+        reasons.dedup();
+        assert_eq!(reasons.len(), 6, "every ExecError kind is distinct");
+
+        let calls = rt.inner().exec_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 8);
+        for (cid, argv, timeout) in &calls {
+            assert_eq!(cid, "web-0.main@7", "uid-encoded runtime id");
+            assert_eq!(argv, &["/bin/check".to_string(), "--ready".to_string()]);
+            assert_eq!(*timeout, Duration::from_millis(250));
+        }
+    }
+
+    /// fleetr#256 locking: an exec in flight holds only the read
+    /// lock, so the tick's `list` (and a second exec) proceed while
+    /// it runs instead of stalling behind the probe timeout. With an
+    /// exclusive lock around exec this deadlocks at the barrier.
+    #[test]
+    fn exec_in_flight_does_not_block_list_or_other_execs() {
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let fake = FakeRuntime {
+            exec_barrier: Some(barrier.clone()),
+            ..FakeRuntime::default()
+        };
+        *fake.exec_script.lock().unwrap() = [Ok(exec_output(0)), Ok(exec_output(0))]
+            .into_iter()
+            .collect();
+        let calls = fake.exec_calls.clone();
+        let rt = OciRuntime::from_inner(fake);
+        let executor = rt.exec_executor_handle();
+        let key = ContainerKey {
+            pod: "web-0".into(),
+            uid: "Pod/web-0@7".into(),
+            container: "main".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let executor = executor.clone();
+            let key = key.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(executor.exec(&key, &["/bin/check".into()], 250));
+            });
+        }
+        // Wait until both execs are parked at the barrier (the third
+        // party is this thread, below); listing must still return
+        // while they are in flight.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while calls.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "execs never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (list_tx, list_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = list_tx.send(rt.list().len());
+            });
+            let listed = list_rx.recv_timeout(Duration::from_secs(5));
+            barrier.wait();
+            assert_eq!(listed, Ok(0), "list returned while execs were in flight");
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Ok(0),
+                "concurrent execs both complete"
+            );
+        }
     }
 }
