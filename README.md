@@ -153,7 +153,7 @@ fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 get pod
 
 ```bash
 fleetr dev --with-agent           # 3 servers + fake-runtime agent, API on 127.0.0.1:7001..7003
-fleetr dev --seed 42 --faults     # also drop, duplicate and delay peer messages
+fleetr dev --seed 42 --faults     # also drop, duplicate, delay and partition peer messages
 ```
 
 The three servers are ordinary nodes (Raft, on-disk store, mutual-TLS API, controllers on the
@@ -171,9 +171,12 @@ prints the separate `fleetr agent --runtime fake ...` command instead, and appli
 Deployments stay Pending until that agent runs.
 
 `--seed N` seeds the Raft election timeouts and the fault PRNG. `--faults` uses the drop,
-duplicate and delay parts of the simulator harness's fault model (`fleetr_sim::Faults::CHAOS`);
-partitions and crashes are not injected (see the `shortcut:` in `src/dev.rs`; use
-`scripts/e2e.sh` for a real `kill -9`). Hypothesis: the fault decisions repeat for a seed but
+duplicate, delay, partition and heal parts of the simulator harness's fault model
+(`fleetr_sim::Faults::CHAOS`): per envelope routed, a partition isolating one node from the
+other two starts with 20 permille probability and an active partition heals with 100 permille
+probability, and envelopes crossing the cut are dropped (counted in the router stats).
+Crashes are not injected (see the `shortcut:` in `src/dev.rs`; use `scripts/e2e.sh` for a
+real `kill -9`). Hypothesis: the fault decisions repeat for a seed but
 real-time scheduling does not, so a whole run is not reproducible; verify by running twice
 with the same seed and comparing leaders and revisions.
 

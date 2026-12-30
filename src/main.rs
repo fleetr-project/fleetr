@@ -188,7 +188,8 @@ struct DevArgs {
     /// Seed for the Raft election timeouts and for fault injection.
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Drop, duplicate and delay peer messages (the simulator's fault model), seeded by --seed.
+    /// Drop, duplicate and delay peer messages and partition the nodes (the simulator's
+    /// fault model), seeded by --seed.
     #[arg(long)]
     faults: bool,
     /// MVCC history window each node retains, in revisions (see `fleetr server
