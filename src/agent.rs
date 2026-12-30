@@ -3069,6 +3069,7 @@ mod tests {
             state,
             pod_ip: Some(ip.parse().unwrap()),
             host_network: false,
+            incarnation: 0,
         };
         assert!(slice_mismatch(&net, &[running("10.244.0.2", ContainerState::Running)]).is_none());
         for bad in ["10.244.0.0", "10.244.0.1", "10.244.0.255", "10.244.1.2"] {
