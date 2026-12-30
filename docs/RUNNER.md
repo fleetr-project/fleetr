@@ -75,10 +75,10 @@ Review a PR independently of how it was implemented. GitHub does not let an acco
 Runs only when no `todo`, `in-progress` or `review` Issue is open.
 1. Read `GOAL.md`, `docs/PLAN.md`, `docs/ROADMAP.md`, closed Issues, and the current repos (`README`, code, tests) to see what exists.
 2. Find the next smallest steps toward the Phase 1 acceptance test in `GOAL.md`. Do not start Phase 2 until the Phase 1 end-to-end Issue is closed; then Phase 2 items may be planned, one feature area at a time. Phase 3 items need a `phase:3` approval comment from a human on a tracking Issue.
-3. Create at most 5 new Issues, taking items from `docs/ROADMAP.md` whose phase is open (update the table through a PR in the same run), each with all sections, an executable acceptance criterion, `status:todo`, a phase label, and `source:planner`. Prefer Issues that can run in parallel in different repos. Put a hypothesis and how to verify it in the Issue when uncertain.
+3. Create at most 5 new Issues, taking items from `docs/ROADMAP.md` whose phase is open, each with all sections, an executable acceptance criterion, `status:todo`, a phase label, and `source:planner`. Prefer Issues that can run in parallel in different repos. Put a hypothesis and how to verify it in the Issue when uncertain.
 4. Also create an Issue when a PoC result changes the plan (for example the KCL or runtime decision).
 5. If nothing useful remains, comment "queue empty and goal reached or blocked" on the `Runner status` Issue (fleetr-project/fleetr#231) and stop.
-6. Do not implement in a planning run.
+6. Do not implement in a planning run. Do not open a PR to record the new Issue numbers in `docs/ROADMAP.md` (owner decision 2026-12-31): docs-only ROADMAP PRs are not processed by the reviewer, so they accumulate and conflict at the same insertion point. The heartbeat comment listing the created Issues is the record.
 
 ## Heartbeat and circuit breaker (unattended operation)
 A single tracking Issue titled `Runner status` in `fleetr-project/fleetr` (fleetr-project/fleetr#231, label `phase:0`, never closed) is the human's dashboard. It succeeds the previous `Runner status` Issue, which reached GitHub's 2500-comment limit and no longer accepts comments; the previous Issue is kept as the historical dashboard.
