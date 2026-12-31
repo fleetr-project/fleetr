@@ -53,7 +53,8 @@
 //! top` history survives an agent restart. Restored samples keep
 //! their timestamps, so staleness marking applies to them exactly as
 //! to live ones: restored data is never shown as current. A missing,
-//! corrupt, or version-mismatched snapshot starts empty and logs why;
+//! corrupt, oversized (over [`MAX_SNAPSHOT_BYTES`]), or
+//! version-mismatched snapshot starts empty and logs why;
 //! it never blocks agent startup. The snapshot is replaced atomically
 //! (temp file in the same directory, synced, renamed over the old
 //! one), so a crash mid-write leaves the previous good snapshot, not
@@ -67,7 +68,7 @@ use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -97,6 +98,31 @@ pub const PERSIST_INTERVAL_MS: u64 = 300_000;
 /// Snapshot file name inside the log store directory
 /// ([`snapshot_path`]).
 pub const SNAPSHOT_FILE: &str = "metrics.snapshot";
+/// Hard cap on the snapshot file size [`MetricsCollector::restore_from`]
+/// will read into memory (fleetr#267). Derived from the store caps at
+/// their steady state, plus a registry allowance:
+///
+/// - at most [`MAX_SERIES`] series;
+/// - at most 3,500 points per series at steady state (6 h of raw
+///   points at [`COLLECT_INTERVAL_MS`] is 1,440, plus 7 d of 5-minute
+///   downsampled buckets is 2,016), at 25 bytes per point in the
+///   `fleetr-metrics` snapshot encoding (timestamp, value, weight,
+///   folded flag);
+/// - 1 KiB per series for its key (name plus at most [`MAX_LABELS`]
+///   labels; the collector writes 4);
+/// - 512 bytes of registry JSON per container, with containers
+///   capped at [`MAX_SERIES`] on restore;
+/// - plus the collector snapshot header.
+///
+/// A file larger than this cannot be a snapshot this collector wrote
+/// within those allowances, so it is treated as corrupt or replaced:
+/// restore logs and starts empty instead of reading unbounded bytes
+/// at agent startup. The allowances are generous but not proofs -- a
+/// snapshot with very long Pod/container names could exceed them --
+/// and the cost of rejecting one is only the restored history, never
+/// a blocked startup.
+pub const MAX_SNAPSHOT_BYTES: usize =
+    SNAPSHOT_HEADER_BYTES + MAX_SERIES * (3_500 * 25 + 1_024) + MAX_SERIES * 512;
 
 /// Where the metrics snapshot lives for an agent with this log
 /// directory: inside `<log_dir>/.fleetr-store/`, the area reclaim
@@ -235,8 +261,40 @@ impl MetricsCollector {
     /// corrupt, or version-mismatched snapshot starts empty and logs
     /// why; this never fails, so it cannot block agent startup.
     pub fn restore_from(path: PathBuf) -> Self {
-        let mut collector = match std::fs::read(&path) {
-            Ok(bytes) => match Self::from_snapshot_bytes(&bytes) {
+        Self::restore_from_capped(path, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// [`Self::restore_from`] with an explicit read cap, so tests can
+    /// exercise the bound without writing a [`MAX_SNAPSHOT_BYTES`]
+    /// fixture. The metadata length is checked before reading and the
+    /// read itself is capped at `cap + 1` bytes, so neither a huge
+    /// regular file nor a file that grows (or never ends, e.g. a
+    /// replaced FIFO or device) is read unboundedly.
+    fn restore_from_capped(path: PathBuf, cap: usize) -> Self {
+        enum SnapshotRead {
+            Bytes(Vec<u8>),
+            Missing,
+            Oversized(u64),
+            Unreadable(std::io::Error),
+        }
+        let read = match std::fs::File::open(&path) {
+            Ok(file) => match file.metadata() {
+                Ok(meta) if meta.len() > cap as u64 => SnapshotRead::Oversized(meta.len()),
+                Ok(_) => {
+                    let mut bytes = Vec::new();
+                    match file.take(cap as u64 + 1).read_to_end(&mut bytes) {
+                        Ok(_) if bytes.len() > cap => SnapshotRead::Oversized(bytes.len() as u64),
+                        Ok(_) => SnapshotRead::Bytes(bytes),
+                        Err(e) => SnapshotRead::Unreadable(e),
+                    }
+                }
+                Err(e) => SnapshotRead::Unreadable(e),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SnapshotRead::Missing,
+            Err(e) => SnapshotRead::Unreadable(e),
+        };
+        let mut collector = match read {
+            SnapshotRead::Bytes(bytes) => match Self::from_snapshot_bytes(&bytes) {
                 Ok(collector) => {
                     eprintln!(
                         "fleetr agent: restored metrics snapshot {} ({} bytes)",
@@ -253,14 +311,21 @@ impl MetricsCollector {
                     Self::new()
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            SnapshotRead::Missing => {
                 eprintln!(
                     "fleetr agent: no metrics snapshot at {}; starting empty",
                     path.display()
                 );
                 Self::new()
             }
-            Err(e) => {
+            SnapshotRead::Oversized(len) => {
+                eprintln!(
+                    "fleetr agent: metrics snapshot {} is {len} bytes, over the {cap} byte cap; starting empty",
+                    path.display()
+                );
+                Self::new()
+            }
+            SnapshotRead::Unreadable(e) => {
                 eprintln!(
                     "fleetr agent: cannot read metrics snapshot {} ({e}); starting empty",
                     path.display()
@@ -1225,6 +1290,44 @@ mod tests {
         recovered.persist().unwrap();
         let reread = MetricsCollector::restore_from(path);
         assert_eq!(reread.top("node1", 6_000, 60_000).pods.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot file larger than the read cap starts empty
+    /// without panic, even when its contents are a valid snapshot
+    /// (fleetr#267): the bound is on the read, before any parsing,
+    /// so a corrupt or replaced oversized file cannot make startup
+    /// read unbounded bytes. A file exactly at the cap still
+    /// restores, and a sparse file over the real
+    /// [`MAX_SNAPSHOT_BYTES`] cap is rejected by its metadata
+    /// length without being read.
+    #[test]
+    fn oversized_snapshot_starts_empty_without_panic() {
+        let mut c = MetricsCollector::new();
+        c.collect(
+            1_000,
+            "node1",
+            Resources::default(),
+            &[sample("web-0", Some(0), Some(1_000))],
+        );
+        let bytes = c.snapshot_bytes();
+        let dir = snapshot_dir("oversized");
+        let path = dir.join(SNAPSHOT_FILE);
+        std::fs::write(&path, &bytes).unwrap();
+        // One byte under the valid snapshot's size: rejected by the
+        // cap alone, so this fails if the bound is removed or the
+        // fixture fits under it.
+        let capped = MetricsCollector::restore_from_capped(path.clone(), bytes.len() - 1);
+        assert!(capped.top("node1", 1_000, 60_000).pods.is_empty());
+        // Exactly at the cap: restores normally.
+        let exact = MetricsCollector::restore_from_capped(path.clone(), bytes.len());
+        assert_eq!(exact.top("node1", 1_000, 60_000).pods.len(), 1);
+        // Over the real cap (sparse, so no large write): empty.
+        let sparse = std::fs::File::create(&path).unwrap();
+        sparse.set_len(MAX_SNAPSHOT_BYTES as u64 + 1).unwrap();
+        drop(sparse);
+        let oversized = MetricsCollector::restore_from(path);
+        assert!(oversized.top("node1", 1_000, 60_000).pods.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
