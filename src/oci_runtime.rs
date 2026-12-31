@@ -3628,6 +3628,10 @@ mod tests {
         };
         let probe = Probe::Exec {
             command: vec!["/bin/check".into(), "--ready".into()],
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
         };
         let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let run = || runner.run(&key, host, &probe, 250);

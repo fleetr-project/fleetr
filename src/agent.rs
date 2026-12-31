@@ -1725,6 +1725,10 @@ mod tests {
         };
         let probe = Probe::Exec {
             command: vec!["/bin/check".into()],
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
         };
         let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         assert_eq!(
@@ -1750,7 +1754,13 @@ mod tests {
                 containers: vec![Container {
                     name: "c".into(),
                     image: "img".into(),
-                    readiness: Some(Probe::Tcp { port: 80 }),
+                    readiness: Some(Probe::Tcp {
+                        port: 80,
+                        period_ms: None,
+                        timeout_ms: None,
+                        success_threshold: None,
+                        failure_threshold: None,
+                    }),
                     ..Default::default()
                 }],
                 node_name: node.map(String::from),
@@ -2243,7 +2253,13 @@ mod tests {
     fn a_failing_liveness_probe_restarts_once_then_fails_the_pod() {
         let mut p = pod("a", Some(NODE));
         p.spec.containers[0].readiness = None;
-        p.spec.containers[0].liveness = Some(Probe::Tcp { port: 80 });
+        p.spec.containers[0].liveness = Some(Probe::Tcp {
+            port: 80,
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
+        });
         let mut pods = vec![p];
         let mut rt = FakeRuntime::default();
         let root = log_root("liveness");
