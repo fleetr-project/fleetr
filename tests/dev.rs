@@ -1,7 +1,7 @@
 //! `fleetr dev`: three nodes in one process over the in-process transport.
 
 use fleetr::creds;
-use fleetr::dev::{self, Dev, DevConfig, RouterStats, ADMIN};
+use fleetr::dev::{self, CrashStats, Dev, DevConfig, RouterStats, ADMIN};
 use fleetr::peer::node_identity;
 use fleetr_api::http::{At, Client, ClientError};
 use fleetr_api::types::*;
@@ -51,7 +51,7 @@ fn deployment() -> Deployment {
     }
 }
 
-async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStats {
+async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> (RouterStats, CrashStats) {
     let dir = std::env::temp_dir().join(format!("fleetr-dev-it-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cluster: Dev = dev::start(DevConfig {
@@ -59,6 +59,7 @@ async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStat
         port: 0,
         seed,
         faults,
+        crashes: faults,
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: None,
@@ -97,15 +98,38 @@ async fn run(name: &str, seed: u64, faults: bool, limit: Duration) -> RouterStat
         })
         .await;
     }
+    if faults {
+        // The crash scheduler must actually crash a node and bring it back
+        // (fleetr#263), and the rejoined node must catch up: it lists the
+        // same two Pods as the nodes that stayed up.
+        eventually("a crashed node to restart", limit, || async {
+            let c = cluster.crash_stats();
+            (c.crashes >= 1 && c.restarts >= 1).then_some(())
+        })
+        .await;
+        for (i, c) in clients.iter().enumerate() {
+            eventually(
+                &format!("2 pods on node {} after restart", i + 1),
+                limit,
+                || async {
+                    let (pods, _) = c.list::<Pod>(At::Latest).await.ok()?;
+                    (pods.len() == 2).then_some(())
+                },
+            )
+            .await;
+        }
+    }
     let stats = cluster.router.stats();
+    let crashes = cluster.crash_stats();
     drop(cluster);
     let _ = std::fs::remove_dir_all(&dir);
-    stats
+    (stats, crashes)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dev_cluster_elects_a_leader_replicates_and_reconciles() {
-    let s = run("plain", 0, false, Duration::from_secs(30)).await;
+    let (s, c) = run("plain", 0, false, Duration::from_secs(30)).await;
+    assert_eq!(c, CrashStats::default(), "no crashes without --faults");
     assert!(s.delivered > 0, "the router carried the traffic: {s:?}");
     assert_eq!(
         (s.dropped, s.duplicated),
@@ -122,9 +146,15 @@ async fn dev_cluster_elects_a_leader_replicates_and_reconciles() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dev_cluster_still_converges_with_faults() {
-    // 10% loss, duplicates, reordering and partitions isolating one node:
-    // slower, but the majority side must still converge.
-    let s = run("faults", 11, true, Duration::from_secs(60)).await;
+    // 10% loss, duplicates, reordering, partitions isolating one node and
+    // node crashes: slower, but the majority side must still converge and
+    // the crashed node must rejoin and catch up.
+    let (s, c) = run("faults", 11, true, Duration::from_secs(60)).await;
+    assert!(
+        c.crashes >= 1 && c.restarts >= 1,
+        "nodes crashed and restarted: {c:?}"
+    );
+    assert!(c.crashes - c.restarts <= 1, "at most one node down: {c:?}");
     // The router must apply the fates it draws: ~10% dropped and ~5% duplicated of
     // hundreds of heartbeats and votes.
     assert!(s.sent >= 100, "{s:?}");
@@ -164,6 +194,7 @@ async fn audit_actor_is_the_certificate_identity_on_the_live_path() {
         port: 0,
         seed: 0,
         faults: false,
+        crashes: false,
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: None,
@@ -250,6 +281,7 @@ async fn dev_with_agent_runs_pods_without_a_second_process() {
         port: 0,
         seed: 0,
         faults: false,
+        crashes: false,
         tick: Duration::from_millis(20),
         retention_revisions: fleetr::server::DEFAULT_RETENTION_REVISIONS,
         agent_node: Some("agent-b".to_string()),

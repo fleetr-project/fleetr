@@ -153,7 +153,7 @@ fleetr ctl --creds pki --server 127.0.0.1:7001=node-1 get pod
 
 ```bash
 fleetr dev --with-agent           # 3 servers + fake-runtime agent, API on 127.0.0.1:7001..7003
-fleetr dev --seed 42 --faults     # also drop, duplicate, delay and partition peer messages
+fleetr dev --seed 42 --faults     # also drop/delay/partition peer messages, crash nodes
 ```
 
 The three servers are ordinary nodes (Raft, on-disk store, mutual-TLS API, controllers on the
@@ -170,13 +170,15 @@ agent process or credentials to juggle. `--agent-node <name>` renames that Node 
 prints the separate `fleetr agent --runtime fake ...` command instead, and applied
 Deployments stay Pending until that agent runs.
 
-`--seed N` seeds the Raft election timeouts and the fault PRNG. `--faults` uses the drop,
-duplicate, delay, partition and heal parts of the simulator harness's fault model
-(`fleetr_sim::Faults::CHAOS`): per envelope routed, a partition isolating one node from the
-other two starts with 20 permille probability and an active partition heals with 100 permille
-probability, and envelopes crossing the cut are dropped (counted in the router stats).
-Crashes are not injected (see the `shortcut:` in `src/dev.rs`; use `scripts/e2e.sh` for a
-real `kill -9`). Hypothesis: the fault decisions repeat for a seed but
+`--seed N` seeds the Raft election timeouts and the fault PRNG. `--faults` uses the whole
+simulator harness fault model (`fleetr_sim::Faults::CHAOS`): per envelope routed, a
+partition isolating one node from the other two starts with 20 permille probability and an
+active partition heals with 100 permille probability, and envelopes crossing the cut are
+dropped (counted in the router stats). It also crashes nodes: per 50 ms tick a node crashes
+with 10 permille probability while all three are up, and the crashed node — dropped like a
+process exit, disk kept — restarts on the same address at 100 permille per tick (downtime
+capped at 100 ticks), so at most one node is down and quorum survives; each crash and
+restart is printed. Hypothesis: the fault decisions repeat for a seed but
 real-time scheduling does not, so a whole run is not reproducible; verify by running twice
 with the same seed and comparing leaders and revisions.
 

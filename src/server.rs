@@ -805,8 +805,9 @@ fn denial_flush_grace(tick: Duration) -> Duration {
 }
 
 /// Starts the tasks that route one node's outbox; see [`Wire::Local`].
+/// `Send` so a spawned task (the dev crash scheduler) can restart a node.
 pub type Route =
-    Box<dyn FnOnce(Arc<Server>, mpsc::UnboundedReceiver<Envelope>) -> Vec<JoinHandle<()>>>;
+    Box<dyn FnOnce(Arc<Server>, mpsc::UnboundedReceiver<Envelope>) -> Vec<JoinHandle<()>> + Send>;
 
 /// How a node's outgoing envelopes reach the other members.
 pub enum Wire {
