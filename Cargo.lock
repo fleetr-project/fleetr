@@ -1197,7 +1197,7 @@ source = "git+https://github.com/fleetr-project/fleetr-logs?branch=main#4adbe431
 [[package]]
 name = "fleetr-metrics"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-metrics?branch=main#9543f7a2fb703f6cca3f882acd43b8abfb48cab4"
+source = "git+https://github.com/fleetr-project/fleetr-metrics?branch=main#67f1297a07d2828a88ff54be003e9806b3f57afe"
 
 [[package]]
 name = "fleetr-migrate"
