@@ -31,6 +31,21 @@
 //! re-latches on the first pass; one only inside the hysteresis band
 //! does not, which is the accepted cost of not persisting it).
 //!
+//! Volumes (fleetr#269): each pass also runs
+//! [`fleetr_ctrl::plan_volumes`] over the same snapshot and applies
+//! its actions as CAS writes (`spec.nodes` for a placed chain,
+//! `spec.volumeName` for a bound claim), so placement and binding
+//! happen without operator edits. The volume steps ride along ahead
+//! of reconcile like slice assignment and Service status: they write
+//! distinct Volume/VolumeClaim objects, so reconcile churn must not
+//! starve them. Ordering consequence, decided here: reconcile and
+//! scheduling in the same pass still see the pre-write snapshot, so
+//! a chain placed (or claim bound) this pass does not make
+//! `volume_ready` true -- or change any locality decision -- until
+//! a later pass lists the written object. That one-pass delay is
+//! the safe direction: dependents never start on a chain the
+//! snapshot had not yet observed.
+//!
 //! Rollout analysis (fleetr#233): each pass, [`RolloutAnalysis`]
 //! turns a Deployment's declared `spec.rollout.analysis` rule plus
 //! an [`IndicatorSource`] measurement into the verdict input
@@ -50,9 +65,9 @@ use fleetr_api::types::{
     Ingress, Kind, Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
 };
 use fleetr_ctrl::{
-    plan_evacuation, reconcile_with_analysis, risk_score, Action, AnalysisVerdict, EvacuateConfig,
-    EvacuateInput, EvacuateState, EvacuationPlan, NodeRiskInput, PodPlacement, RollbackConfig,
-    RollbackState, RolloutAnalysisInput, ScaleToZeroInput, State,
+    plan_evacuation, plan_volumes, reconcile_with_analysis, risk_score, Action, AnalysisVerdict,
+    EvacuateConfig, EvacuateInput, EvacuateState, EvacuationPlan, NodeRiskInput, PodPlacement,
+    RollbackConfig, RollbackState, RolloutAnalysisInput, ScaleToZeroInput, State, VolumeAction,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -208,6 +223,22 @@ pub enum Step {
         from_revision: u64,
         to_revision: Option<u64>,
         template: PodTemplate,
+    },
+    /// Place a Volume's replica chain (`spec.nodes`, fleetr#269):
+    /// the full chain in replication order, CAS-guarded by the
+    /// Volume's listed resourceVersion.
+    PlaceVolumeChain {
+        volume: String,
+        nodes: Vec<String>,
+        expected_resource_version: u64,
+    },
+    /// Bind a VolumeClaim to a Volume (`spec.volumeName`,
+    /// fleetr#269), CAS-guarded by the claim's listed
+    /// resourceVersion.
+    BindVolumeClaim {
+        claim: String,
+        volume: String,
+        expected_resource_version: u64,
     },
 }
 
@@ -409,6 +440,12 @@ fn plan_pass_with_rollout(
     // without a cluster IP is invisible to the proxy and DNS until this
     // lands, so reconcile churn must not starve it either.
     steps.extend(service_status_steps(s, service_network));
+    // Volume placement/binding rides along the same way (see the
+    // module docs): independent CAS writes on distinct
+    // Volume/VolumeClaim objects, planned from this snapshot, so
+    // reconcile and scheduling below still observe the pre-write
+    // state and only a later pass sees the chain or binding.
+    steps.extend(volume_steps(s));
     let mut reconcile_steps = Vec::new();
     let mut status_steps = Vec::new();
     let (actions, next_analysis) = reconcile_with_analysis(s);
@@ -511,6 +548,132 @@ fn plan_pass_with_rollout(
     steps.extend(binds);
     steps.extend(status_steps);
     steps
+}
+
+/// The Volume writes for this pass (fleetr#269): `plan_volumes`
+/// over the snapshot, as steps carrying each action's
+/// `expected_resource_version` for the CAS write in `run_pass`.
+/// Volumes that could not be placed and claims that could not be
+/// bound plan no step; they are logged with their counts/reason
+/// instead of being dropped silently, so an operator can tell a
+/// cordon-caused shortfall (`eligible` below `live`) from a plain
+/// Node shortage and a size/access-mode mismatch from a missing
+/// Volume. A steady cluster (correct chains, bound claims) plans
+/// no steps and logs nothing.
+fn volume_steps(s: &State) -> Vec<Step> {
+    let plan = plan_volumes(s);
+    for unplaced in &plan.unplaced {
+        eprintln!(
+            "controller: volume unplaced volume={} replicas={} live_nodes={}              eligible_nodes={} (no full chain planned; writes nothing)",
+            unplaced.volume, unplaced.replicas, unplaced.live_nodes, unplaced.eligible_nodes,
+        );
+    }
+    for claim in &plan.unbound_claims {
+        eprintln!(
+            "controller: volume claim unbound claim={claim}              (no unbound Volume matches size/access mode; writes nothing)"
+        );
+    }
+    plan.actions
+        .into_iter()
+        .map(|action| match action {
+            VolumeAction::PlaceChain {
+                volume,
+                nodes,
+                expected_resource_version,
+            } => Step::PlaceVolumeChain {
+                volume,
+                nodes,
+                expected_resource_version,
+            },
+            VolumeAction::BindClaim {
+                claim,
+                volume,
+                expected_resource_version,
+            } => Step::BindVolumeClaim {
+                claim,
+                volume,
+                expected_resource_version,
+            },
+        })
+        .collect()
+}
+
+/// Apply one volume step as a CAS write (fleetr#269): mutate the
+/// listed object (preserving the rest of its spec, and for a Volume
+/// its stored status, which a spec update carries over) and write
+/// it back at the step's `expected_resource_version`, so a
+/// concurrent write conflicts instead of being overwritten and the
+/// caller counts it as a lost race. A step naming an object absent
+/// from the snapshot, or whose listed version no longer matches the
+/// step's expectation, writes nothing and succeeds: the next pass
+/// re-plans from a fresh list.
+async fn apply_volume_step(
+    client: &Client,
+    state: &State,
+    step: &Step,
+    reason: Option<&str>,
+) -> Result<(), ClientError> {
+    match step {
+        Step::PlaceVolumeChain {
+            volume,
+            nodes,
+            expected_resource_version,
+        } => {
+            let Some(listed) = state.volumes.iter().find(|v| &v.metadata.name == volume) else {
+                return Ok(());
+            };
+            if listed.metadata.resource_version != *expected_resource_version {
+                return Ok(());
+            }
+            let mut volume = listed.clone();
+            volume.spec.nodes = Some(nodes.clone());
+            client.update(&volume, reason).await.map(|_| ())
+        }
+        Step::BindVolumeClaim {
+            claim,
+            volume,
+            expected_resource_version,
+        } => {
+            let Some(listed) = state
+                .volume_claims
+                .iter()
+                .find(|c| &c.metadata.name == claim)
+            else {
+                return Ok(());
+            };
+            if listed.metadata.resource_version != *expected_resource_version {
+                return Ok(());
+            }
+            let mut claim = listed.clone();
+            claim.spec.volume_name = Some(volume.clone());
+            client.update(&claim, reason).await.map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fold one step's write result into the pass report: success is a
+/// write, an Api refusal (CAS conflict, vanished object) is a lost
+/// race retried next pass -- never a pass failure -- and anything
+/// else fails the pass. A lost rollback write re-arms its
+/// exactly-once latch (see `RolloutAnalysis::rearm`).
+fn record_step_result(
+    report: &mut PassReport,
+    step: &Step,
+    res: Result<(), ClientError>,
+    rollout: &mut RolloutAnalysis,
+) -> Result<(), ClientError> {
+    match res {
+        Ok(()) => report.written += 1,
+        Err(ClientError::Api(_)) => {
+            report.lost_races += 1;
+            if let Step::RollbackDeployment { name, .. } = step {
+                rollout.rearm(name);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// The slice assignments for Nodes that have none yet: Nodes with
@@ -1210,20 +1373,11 @@ pub async fn run_pass(
                         bound_node_versions.insert(node.clone(), bound.metadata.resource_version);
                     })
             }
-        };
-        match res {
-            Ok(()) => report.written += 1,
-            Err(ClientError::Api(_)) => {
-                report.lost_races += 1;
-                // A rollback write that lost its race was never
-                // applied; re-arm the exactly-once latch so the
-                // next pass re-emits it (see RolloutAnalysis::rearm).
-                if let Step::RollbackDeployment { name, .. } = &step {
-                    rollout.rearm(name);
-                }
+            Step::PlaceVolumeChain { .. } | Step::BindVolumeClaim { .. } => {
+                apply_volume_step(client, &state, &step, reason).await
             }
-            Err(e) => return Err(e),
-        }
+        };
+        record_step_result(&mut report, &step, res, rollout)?;
     }
     Ok(report)
 }
@@ -2148,6 +2302,7 @@ mod tests {
                 access_mode: AccessMode::ReadWriteOnce,
                 nodes: Some(chain.iter().map(|n| n.to_string()).collect()),
             },
+            status: Default::default(),
         };
         let gated = |volumes: Vec<Volume>, nodes: Vec<Node>, leases: &[(&str, u64)]| {
             let mut s = state(nodes, vec![], leases, 10);
@@ -3259,5 +3414,245 @@ mod tests {
             assert_eq!(out[name].idle_since_ms, Some(1_000), "{name}");
             assert!(out[name].fresh_reports, "{name}");
         }
+    }
+
+    fn volume_obj(name: &str, rv: u64, replicas: u64, nodes: Option<Vec<String>>) -> Volume {
+        use fleetr_api::types::{AccessMode, VolumeSpec};
+        Volume {
+            metadata: fleetr_api::types::ObjectMeta {
+                name: name.into(),
+                resource_version: rv,
+                ..Default::default()
+            },
+            spec: VolumeSpec {
+                size_bytes: 1 << 20,
+                replicas,
+                access_mode: AccessMode::ReadWriteOnce,
+                nodes,
+            },
+            status: Default::default(),
+        }
+    }
+
+    fn claim_obj(name: &str, rv: u64, volume_name: Option<String>) -> VolumeClaim {
+        use fleetr_api::types::{AccessMode, VolumeClaimSpec};
+        VolumeClaim {
+            metadata: fleetr_api::types::ObjectMeta {
+                name: name.into(),
+                resource_version: rv,
+                ..Default::default()
+            },
+            spec: VolumeClaimSpec {
+                size_bytes: 1 << 19,
+                access_mode: AccessMode::ReadWriteOnce,
+                volume_name,
+            },
+        }
+    }
+
+    /// fleetr#269 plan level: an unplaced Volume and an unbound
+    /// claim become Place/Bind steps carrying the listed
+    /// resourceVersions, ahead of reconcile's creates (the ordering
+    /// decided in the module docs), and an unplaceable Volume
+    /// (more replicas than live Nodes) plans no step at all. Each
+    /// assertion fails if the `plan_volumes` call is removed from
+    /// `plan_pass`.
+    #[test]
+    fn volume_steps_place_and_bind_ahead_of_reconcile_and_skip_unplaceable() {
+        let mut s = state(
+            vec![node("n1", 5), node("n2", 5)],
+            vec![],
+            &[("n1", 0), ("n2", 0)],
+            10,
+        );
+        s.volumes = vec![volume_obj("data", 42, 2, None)];
+        s.volume_claims = vec![claim_obj("claim1", 43, None)];
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
+        assert_eq!(
+            steps[0],
+            Step::PlaceVolumeChain {
+                volume: "data".into(),
+                nodes: vec!["n1".into(), "n2".into()],
+                expected_resource_version: 42,
+            },
+            "{steps:?}"
+        );
+        assert_eq!(
+            steps[1],
+            Step::BindVolumeClaim {
+                claim: "claim1".into(),
+                volume: "data".into(),
+                expected_resource_version: 43,
+            },
+            "{steps:?}"
+        );
+        // Reconcile still runs in the same pass, after the volume
+        // steps, on the pre-write snapshot.
+        assert!(
+            steps[2..].iter().any(|s| matches!(s, Step::CreatePod(_))),
+            "{steps:?}"
+        );
+
+        // Unplaceable: 3 replicas, 2 live Nodes. No step, and in
+        // particular no short chain.
+        s.volumes = vec![volume_obj("big", 44, 3, None)];
+        s.volume_claims = vec![];
+        let steps = plan_pass(
+            &s,
+            &PodCidrConfig::default(),
+            &ServiceCidrConfig::default(),
+            None,
+        );
+        assert!(
+            !steps.iter().any(|s| matches!(
+                s,
+                Step::PlaceVolumeChain { .. } | Step::BindVolumeClaim { .. }
+            )),
+            "unplaceable Volume must write nothing: {steps:?}"
+        );
+    }
+
+    /// fleetr#269 end to end through the API: one pass writes the
+    /// chain and the binding, a steady pass writes nothing, an
+    /// unplaceable Volume writes nothing, and a stale
+    /// resourceVersion conflicts as a lost race instead of
+    /// overwriting the concurrent write or failing the pass.
+    #[test]
+    fn run_pass_places_volume_chain_and_binds_claim() {
+        use fleetr_api::api::{Api, Audit, Error};
+        use fleetr_api::http::{At, Server};
+        use std::sync::Arc;
+        use std::time::{Duration, SystemTime};
+
+        let mut api = Api::new();
+        for name in ["n1", "n2"] {
+            let created = api
+                .create(node(name, 0), Audit::new("admin", None))
+                .unwrap();
+            let mut ready = created;
+            ready.status.ready = true;
+            ready.status.pod_cidr = Some("10.244.0.0/24".into());
+            api.update_status(ready, Audit::new("admin", None)).unwrap();
+        }
+        api.create(volume_obj("data", 0, 2, None), Audit::new("admin", None))
+            .unwrap();
+        api.create(claim_obj("claim1", 0, None), Audit::new("admin", None))
+            .unwrap();
+
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let client_leaf = ca.issue("admin", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let client_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &client_leaf).unwrap());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(Server::new(api).serve(listener, server_tls));
+        let client = Client::new(addr, "node-1", client_tls).unwrap();
+
+        let mut tracker = LeaseTracker::default();
+        let mut pass = |now_ms: u64| {
+            rt.block_on(run_pass(
+                &client,
+                &mut tracker,
+                now_ms,
+                3_000,
+                &PodCidrConfig::default(),
+                &ServiceCidrConfig::default(),
+                None,
+                &mut RolloutAnalysis::default(),
+                &NoIndicators,
+            ))
+            .unwrap()
+        };
+
+        // One pass: PlaceChain + BindClaim, nothing else.
+        let report = pass(1_000);
+        assert_eq!((report.written, report.lost_races), (2, 0), "{report:?}");
+        let data = rt
+            .block_on(client.get::<Volume>("data", At::Latest))
+            .unwrap();
+        assert_eq!(
+            data.spec.nodes,
+            Some(vec!["n1".to_string(), "n2".to_string()])
+        );
+        let claim = rt
+            .block_on(client.get::<VolumeClaim>("claim1", At::Latest))
+            .unwrap();
+        assert_eq!(claim.spec.volume_name.as_deref(), Some("data"));
+
+        // Steady state: correct chain and bound claim write nothing.
+        let report = pass(1_100);
+        assert_eq!((report.written, report.lost_races), (0, 0), "{report:?}");
+
+        // Unplaceable Volume (3 replicas, 2 live Nodes): the pass
+        // writes nothing for it and leaves spec.nodes unset.
+        rt.block_on(client.create(&volume_obj("big", 0, 3, None), Some("test")))
+            .unwrap();
+        let report = pass(1_200);
+        assert_eq!((report.written, report.lost_races), (0, 0), "{report:?}");
+        let big = rt
+            .block_on(client.get::<Volume>("big", At::Latest))
+            .unwrap();
+        assert_eq!(big.spec.nodes, None);
+
+        // CAS conflict: a step planned from a stale snapshot of
+        // "big" (before a concurrent write placed it on n2) must
+        // conflict, not overwrite, and record as a lost race.
+        let stale = big.clone();
+        let mut concurrent = big;
+        concurrent.spec.replicas = 2;
+        concurrent.spec.nodes = Some(vec!["n2".into(), "n1".into()]);
+        rt.block_on(client.update(&concurrent, Some("test")))
+            .unwrap();
+        let mut snapshot = state(vec![], vec![], &[], 1_300);
+        snapshot.deployments = vec![];
+        snapshot.volumes = vec![stale.clone()];
+        let step = Step::PlaceVolumeChain {
+            volume: "big".into(),
+            // Length matches the stale spec.replicas=3 so the write
+            // passes validation and reaches the CAS check.
+            nodes: vec!["n1".into(), "n2".into(), "n3".into()],
+            expected_resource_version: stale.metadata.resource_version,
+        };
+        let res = rt.block_on(apply_volume_step(
+            &client,
+            &snapshot,
+            &step,
+            Some("controller"),
+        ));
+        assert!(
+            matches!(res, Err(ClientError::Api(Error::Conflict { .. }))),
+            "stale resourceVersion must conflict, got {res:?}"
+        );
+        let stored = rt
+            .block_on(client.get::<Volume>("big", At::Latest))
+            .unwrap();
+        assert_eq!(
+            stored.spec.nodes,
+            Some(vec!["n2".to_string(), "n1".to_string()]),
+            "conflicted write must not land"
+        );
+        let mut report = PassReport::default();
+        record_step_result(&mut report, &step, res, &mut RolloutAnalysis::default()).unwrap();
+        assert_eq!(
+            (report.written, report.lost_races),
+            (0, 1),
+            "a conflict is a lost race, not a pass failure"
+        );
     }
 }
