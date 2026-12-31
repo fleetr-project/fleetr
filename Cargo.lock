@@ -1263,7 +1263,7 @@ source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#2cda530ee
 [[package]]
 name = "fleetr-store"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#9468fb8c98fc7b439d0bffa56b452e5324356a74"
+source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#7c8d572e9603390fad77f592eff6bb9f0ff085b0"
 dependencies = [
  "fleetr-raft",
 ]
