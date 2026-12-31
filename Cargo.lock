@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#e1de6318d704af03b6da68d86339b4b048437a98"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#f0d49c8991a1a9a10e0b574eb6f2fb4ff5088c6d"
 dependencies = [
  "fleetr-api",
  "libc",
@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#3217e7866570e8f6284d721b5e48a9b5ffecfeb9"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#0a4347b56dc79ac60f6e22e4dd035b50206bbff2"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1170,7 +1170,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#01e9e10e722b9ba95ecc2f3451446a9ca867a1e5"
+source = "git+https://github.com/fleetr-project/fleetr-ctl?branch=main#0d49d9af453c54cb037dc79b56098bf405a8c7df"
 dependencies = [
  "clap",
  "fleetr-api",
@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#c3222ea3e8f072471c3b7d8a9cb56e68e32e90e8"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#942dc6fc83b83a12b1f0d4b4d4d5063a65c98cda"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",
@@ -1203,12 +1203,12 @@ source = "git+https://github.com/fleetr-project/fleetr-metrics?branch=main#67f12
 [[package]]
 name = "fleetr-migrate"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#37ed3cfec2c3ee3a807aefed65efbe11b0011b6d"
+source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#15113a2df8096015070b4a8fb61b2098b5c2e12a"
 
 [[package]]
 name = "fleetr-pki"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#2b5a7414fcc5bb6e20568e5feabb3bb8dadd8a3e"
+source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#572a9f1cd5f9e0c86e465e40a5990f3041b04b70"
 dependencies = [
  "pem",
  "pkcs8",
@@ -1220,12 +1220,12 @@ dependencies = [
 [[package]]
 name = "fleetr-raft"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#11ba1cea26f4c5c7f3ff77493ac37fe81a98ac56"
+source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#af1ddb34631f32df8709a9146fd2c69d863d9a14"
 
 [[package]]
 name = "fleetr-runtime"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#e077e44864cf367a8cccc765f300e91d63aea42b"
+source = "git+https://github.com/fleetr-project/fleetr-runtime?branch=main#7f3a5f978ae7e9f63f83ada5fa1399aa2fb47311"
 dependencies = [
  "flate2",
  "libc",
@@ -1239,7 +1239,7 @@ dependencies = [
 [[package]]
 name = "fleetr-sched"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-sched?branch=main#03bd26345e3b9822898c02868deabaac599616a5"
+source = "git+https://github.com/fleetr-project/fleetr-sched?branch=main#5e0b8ba0302e867b2c7847c33b4db87887859518"
 dependencies = [
  "fleetr-api",
 ]
@@ -1247,7 +1247,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#e3af8d47d2b1f060153c1c69b9d16e1151e73668"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#588a439ca630113a1ec65fa4cf508b9df54a2c56"
 dependencies = [
  "fleetr-api",
  "serde",
@@ -1263,7 +1263,7 @@ source = "git+https://github.com/fleetr-project/fleetr-sim?branch=main#2cda530ee
 [[package]]
 name = "fleetr-store"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#d0c68576d7b91dfb7099a35573d6aa8d173322d7"
+source = "git+https://github.com/fleetr-project/fleetr-store?branch=main#9468fb8c98fc7b439d0bffa56b452e5324356a74"
 dependencies = [
  "fleetr-raft",
 ]
@@ -5953,3 +5953,4 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
