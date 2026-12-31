@@ -10,9 +10,18 @@
 //! `--seed`-seeded PRNG. Partition and heal are drawn per envelope at the `partition`/`heal`
 //! permille rates of `Faults::CHAOS`, where the simulator draws them per virtual tick.
 //!
-//! shortcut: node crashes of `fleetr_sim::Faults` are not injected, because a real-time
-//! cluster has no virtual clock to schedule them on. Revisit when `fleetr dev` needs to
-//! reproduce those; until then use `scripts/e2e.sh` (kill -9) or the simulator tests.
+//! `--faults` also crashes and restarts nodes ([`CrashScheduler`]). The tick-to-real-time
+//! mapping: one scheduler tick is one node tick (`DevConfig::tick`, 50 ms from the CLI), so
+//! the `Faults::CHAOS` rates apply per tick exactly as in the simulator — a crash is drawn
+//! at 10 permille per tick while all three nodes are up (one crash per ~100 ticks on
+//! average), and the crashed node restarts at 100 permille per tick (down ~10 ticks on
+//! average), with downtime capped at [`MAX_DOWN_TICKS`] ticks so it is bounded. At most one
+//! node is ever down (`max_down` 1), so the other two keep quorum. Crashing drops the node
+//! the way a process exit would — its tasks stop and the router forgets it — while its
+//! on-disk store stays; restarting starts it again on the same data directory and API
+//! address, and it catches up through Raft. The scheduler draws from a stream derived from
+//! `--seed` (see [`CrashScheduler::new`]), separate from the router's, so the crash
+//! decisions of a seed repeat even though envelope interleaving does not.
 //!
 //! Hypothesis: with the same `--seed` the sequence of fault decisions repeats, but the
 //! interleaving of real-time tasks does not, so a whole run is not reproducible. Verify by
@@ -47,16 +56,104 @@ pub const ADMIN: &str = "admin";
 /// Certificate identity for `fleetr agent` against a dev cluster.
 pub const AGENT: &str = "agent-a";
 
-/// The faults `--faults` turns on: the drop, duplicate, delay, partition and heal parts of
-/// `Faults::CHAOS` (partition 20 permille and heal 100 permille per envelope routed).
-/// Crashes stay out; see the module-level `shortcut:`.
+/// The faults `--faults` turns on: all of `Faults::CHAOS`. The router applies the drop,
+/// duplicate, delay, partition and heal parts per envelope; the [`CrashScheduler`] applies
+/// crash, restart and max_down per tick (see the module docs for the mapping).
 pub fn dev_faults() -> Faults {
-    Faults {
-        crash: 0,
-        restart: 0,
-        max_down: 0,
-        ..Faults::CHAOS
+    Faults::CHAOS
+}
+
+/// The longest a crashed dev node stays down, in scheduler ticks. The `restart` rate
+/// restarts it after ~10 ticks on average; the cap bounds the geometric tail (and a zero
+/// `restart` rate) so a dev cluster always gets its third node back.
+pub const MAX_DOWN_TICKS: u64 = 100;
+
+/// What the [`CrashScheduler`] decided on one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashAction {
+    /// Stop this node now (drop it, keep its disk).
+    Crash(NodeId),
+    /// Start this node again on its disk.
+    Restart(NodeId),
+}
+
+/// The pure crash/restart decision function of `fleetr dev --faults`: no clock, no I/O,
+/// one [`CrashScheduler::tick`] per real-time tick. At most one node is down at a time,
+/// whatever `max_down` says — three voters keep quorum only with one down — and a
+/// `max_down` of 0 (or a `crash` rate of 0) disables crashes entirely, which is how a
+/// test keeps the message faults but not the crashes.
+pub struct CrashScheduler {
+    rng: Rng,
+    faults: Faults,
+    /// The crashed node and how many ticks it has been down.
+    down: Option<(NodeId, u64)>,
+    crashes: u64,
+    restarts: u64,
+}
+
+impl CrashScheduler {
+    /// Draw from a stream derived from the dev `seed`: the router's [`Link`] uses the
+    /// seed itself, so XOR-ing a constant keeps the crash draws from correlating with
+    /// the envelope draws of the same seed while staying reproducible per seed.
+    pub fn new(seed: u64, faults: Faults) -> CrashScheduler {
+        CrashScheduler {
+            rng: Rng::new(seed ^ 0x6372_6173_685f_6465),
+            faults,
+            down: None,
+            crashes: 0,
+            restarts: 0,
+        }
     }
+
+    /// Decide one tick. While a node is down only the restart draw runs, so a second
+    /// crash cannot start until the first node is back; the restart fires at the
+    /// `restart` permille rate or when the downtime reaches [`MAX_DOWN_TICKS`],
+    /// whichever comes first. A zero rate draws nothing.
+    pub fn tick(&mut self) -> Option<CrashAction> {
+        let f = self.faults;
+        if let Some((id, ticks)) = self.down {
+            let ticks = ticks + 1;
+            if ticks >= MAX_DOWN_TICKS || (f.restart > 0 && self.rng.chance(f.restart)) {
+                self.down = None;
+                self.restarts += 1;
+                Some(CrashAction::Restart(id))
+            } else {
+                self.down = Some((id, ticks));
+                None
+            }
+        } else if f.max_down > 0 && f.crash > 0 && self.rng.chance(f.crash) {
+            let id = IDS[self.rng.below(IDS.len() as u64) as usize];
+            self.down = Some((id, 0));
+            self.crashes += 1;
+            Some(CrashAction::Crash(id))
+        } else {
+            None
+        }
+    }
+
+    /// The restart of `id` could not be carried out (its API address would not bind,
+    /// say): stay down and decide [`CrashAction::Restart`] again on the next tick
+    /// instead of losing the node for the rest of the run.
+    pub fn restart_failed(&mut self, id: NodeId) {
+        self.down = Some((id, MAX_DOWN_TICKS));
+        self.restarts = self.restarts.saturating_sub(1);
+    }
+
+    /// The node currently down, if any.
+    pub fn down(&self) -> Option<NodeId> {
+        self.down.map(|(id, _)| id)
+    }
+}
+
+/// What the crash scheduler did so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrashStats {
+    /// Nodes crashed.
+    pub crashes: u64,
+    /// Crashed nodes restarted and rejoined.
+    pub restarts: u64,
+    /// The node down right now, if any. Never more than one.
+    pub down: Option<NodeId>,
 }
 
 /// What one envelope's fate was, beyond its delivery delays.
@@ -226,6 +323,12 @@ impl Router {
         fate.delays
     }
 
+    /// Forget a crashed node: envelopes addressed to it are dropped at the lookup,
+    /// the way packets to a dead process go nowhere, until its restart routes again.
+    fn forget(&self, id: NodeId) {
+        Self::lock(&self.servers).remove(&id);
+    }
+
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -272,6 +375,9 @@ pub struct DevConfig {
     pub port: u16,
     pub seed: u64,
     pub faults: bool,
+    /// Crash and restart nodes while `faults` is on (the CLI's `--faults` sets both).
+    /// A test that wants the message faults without losing a node sets this to `false`.
+    pub crashes: bool,
     pub tick: Duration,
     /// MVCC history window each node retains, in revisions
     /// (`NodeConfig::retention_revisions`).
@@ -314,25 +420,38 @@ impl Drop for DevAgent {
     }
 }
 
-/// A running dev cluster. Dropping it stops the agent (if any) and all
-/// three nodes; [`Dev::shutdown`] stops the agent gracefully first.
+/// A running dev cluster. Dropping it stops the crash scheduler, the agent
+/// (if any) and every node still up; [`Dev::shutdown`] stops the agent
+/// gracefully first. With `--faults` a node may be down (crashed, awaiting
+/// restart) at any moment; its API address stays reserved for its restart.
 pub struct Dev {
     pub dir: PathBuf,
     pub router: Arc<Router>,
-    pub nodes: BTreeMap<NodeId, Running>,
+    /// The API address of every node, down or up: a restarted node rebinds
+    /// the same address, so clients built from these keep working.
+    addrs: BTreeMap<NodeId, SocketAddr>,
+    /// The nodes currently up, shared with the crash scheduler task.
+    nodes: Arc<Mutex<BTreeMap<NodeId, Running>>>,
+    crash_stats: Arc<Mutex<CrashStats>>,
+    scheduler: Option<JoinHandle<()>>,
     agent: Option<DevAgent>,
 }
 
 impl Dev {
     pub fn api_addrs(&self) -> BTreeMap<NodeId, SocketAddr> {
-        self.nodes.iter().map(|(i, n)| (*i, n.api_addr)).collect()
+        self.addrs.clone()
     }
 
     pub fn leader(&self) -> Option<NodeId> {
-        self.nodes
+        Router::lock(&self.nodes)
             .iter()
             .find(|(_, n)| n.is_leader())
             .map(|(i, _)| *i)
+    }
+
+    /// What the crash scheduler did so far; all zero without `--faults`.
+    pub fn crash_stats(&self) -> CrashStats {
+        *Router::lock(&self.crash_stats)
     }
 
     /// The Node name of the in-process agent, if one is running.
@@ -345,6 +464,12 @@ impl Dev {
     /// denial audit records (docs/rbac.md section 4, fleetr#168), then
     /// stop the servers by dropping them.
     pub async fn shutdown(mut self) {
+        // Stop the scheduler first, so it cannot crash (or restart) a node
+        // while the cluster is shutting down.
+        if let Some(scheduler) = self.scheduler.take() {
+            scheduler.abort();
+            let _ = scheduler.await;
+        }
         if let Some(mut agent) = self.agent.take() {
             if let Some(binding) = agent.binding.take() {
                 binding.abort();
@@ -363,17 +488,32 @@ impl Dev {
         }
         // Flush all nodes before any of them stops: a follower's
         // flushed record is forwarded to the leader, which must still
-        // be ticking to propose and commit it.
-        let grace = self
-            .nodes
-            .values()
-            .map(|n| n.denial_flush_grace())
-            .max()
-            .unwrap_or_default();
-        for node in self.nodes.values() {
-            node.flush_denial_audit();
-        }
+        // be ticking to propose and commit it. A node the scheduler left
+        // down has nothing to flush; its records wait for its next start.
+        let grace = {
+            let nodes = Router::lock(&self.nodes);
+            let grace = nodes
+                .values()
+                .map(|n| n.denial_flush_grace())
+                .max()
+                .unwrap_or_default();
+            for node in nodes.values() {
+                node.flush_denial_audit();
+            }
+            grace
+        };
         tokio::time::sleep(grace).await;
+    }
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.abort();
+        }
+        // Stop every node still up now, not whenever the scheduler task
+        // gets around to dropping its share of the map.
+        Router::lock(&self.nodes).clear();
     }
 }
 
@@ -482,6 +622,9 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
     };
     let router = Router::new(Link::new(cfg.seed, faults), cfg.tick);
     let mut nodes = BTreeMap::new();
+    // Everything a restart needs to bring a crashed node back as itself:
+    // its config (data directory included), its leaf, its API address.
+    let mut templates: BTreeMap<NodeId, (NodeConfig, Tls, SocketAddr)> = BTreeMap::new();
     for (id, api) in listeners {
         let mut node = NodeConfig::new(id, cfg.dir.join(format!("n{id}")), voters.clone());
         node.tick = cfg.tick;
@@ -491,10 +634,12 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         node.pod_network = cfg.pod_network;
         node.service_network = cfg.service_network;
         let tls = leaf_tls(&cfg.dir, &node_identity(id))?;
+        templates.insert(id, (node.clone(), tls.clone(), voters[&id]));
         let r = router.clone();
         let wire = Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));
         nodes.insert(id, server::start_with(node, tls, api, wire).await?);
     }
+    let nodes = Arc::new(Mutex::new(nodes));
     let agent = match &cfg.agent_node {
         None => None,
         Some(node) => {
@@ -557,12 +702,83 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
             })
         }
     };
+    let crash_stats = Arc::new(Mutex::new(CrashStats::default()));
+    let scheduler = if cfg.faults && cfg.crashes {
+        Some(tokio::spawn(crash_loop(
+            CrashScheduler::new(cfg.seed, faults),
+            cfg.tick,
+            nodes.clone(),
+            router.clone(),
+            templates,
+            crash_stats.clone(),
+        )))
+    } else {
+        None
+    };
     Ok(Dev {
         dir: cfg.dir,
         router,
+        addrs: voters,
         nodes,
+        crash_stats,
+        scheduler,
         agent,
     })
+}
+
+/// Drive the [`CrashScheduler`] in real time, one decision per tick, until
+/// aborted by [`Dev::shutdown`] or drop. A crash drops the node (its tasks
+/// abort, like a process exit) and makes the router forget it; a restart
+/// starts it again from its template on the same data directory and API
+/// address, and the router routes to it again.
+async fn crash_loop(
+    mut scheduler: CrashScheduler,
+    tick: Duration,
+    nodes: Arc<Mutex<BTreeMap<NodeId, Running>>>,
+    router: Arc<Router>,
+    templates: BTreeMap<NodeId, (NodeConfig, Tls, SocketAddr)>,
+    stats: Arc<Mutex<CrashStats>>,
+) {
+    loop {
+        tokio::time::sleep(tick).await;
+        match scheduler.tick() {
+            Some(CrashAction::Crash(id)) => {
+                let crashed = Router::lock(&nodes).remove(&id);
+                router.forget(id);
+                // Dropping is the crash: tasks abort, what is not on disk
+                // is lost, the store on disk stays for the restart.
+                drop(crashed);
+                eprintln!("fleetr dev: fault injection crashed node {id}");
+            }
+            Some(CrashAction::Restart(id)) => {
+                let (node, tls, addr) = templates[&id].clone();
+                let restarted = async {
+                    let api = TcpListener::bind(addr).await?;
+                    let r = router.clone();
+                    let wire =
+                        Wire::Local(Box::new(move |server, outbox| r.route(server, outbox, id)));
+                    server::start_with(node, tls, api, wire).await
+                }
+                .await;
+                match restarted {
+                    Ok(running) => {
+                        Router::lock(&nodes).insert(id, running);
+                        eprintln!("fleetr dev: fault injection restarted node {id}");
+                    }
+                    Err(e) => {
+                        eprintln!("fleetr dev: restarting node {id} failed: {e}; retrying");
+                        scheduler.restart_failed(id);
+                    }
+                }
+            }
+            None => {}
+        }
+        *Router::lock(&stats) = CrashStats {
+            crashes: scheduler.crashes,
+            restarts: scheduler.restarts,
+            down: scheduler.down(),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -607,11 +823,126 @@ mod tests {
     }
 
     #[test]
-    fn dev_faults_include_partitions_and_leave_out_crashes() {
+    fn dev_faults_include_partitions_and_crashes() {
         let f = dev_faults();
-        assert_eq!((f.crash, f.restart, f.max_down), (0, 0, 0));
+        assert_eq!(f, Faults::CHAOS);
+        assert_eq!((f.crash, f.restart, f.max_down), (10, 100, 1));
         assert!(f.drop > 0 && f.duplicate > 0 && f.max_delay > 0);
         assert!(f.partition > 0 && f.heal > 0);
+    }
+
+    fn crash_actions(seed: u64, faults: Faults, ticks: u64) -> Vec<(u64, CrashAction)> {
+        let mut scheduler = CrashScheduler::new(seed, faults);
+        (0..ticks)
+            .filter_map(|t| scheduler.tick().map(|a| (t, a)))
+            .collect()
+    }
+
+    #[test]
+    fn crash_decisions_repeat_for_a_seed_and_differ_for_another() {
+        let a = crash_actions(11, dev_faults(), 5_000);
+        assert_eq!(a, crash_actions(11, dev_faults(), 5_000));
+        assert_ne!(a, crash_actions(12, dev_faults(), 5_000));
+        assert!(
+            a.iter().any(|(_, x)| matches!(x, CrashAction::Crash(_))),
+            "seed 11 crashes within 5000 ticks: {a:?}"
+        );
+    }
+
+    #[test]
+    fn crash_scheduler_never_takes_two_nodes_down_and_bounds_downtime() {
+        // Even a max_down above one must not break quorum in a 3-node dev
+        // cluster, and every crash must restart within the bound.
+        let faults = Faults {
+            max_down: 2,
+            ..dev_faults()
+        };
+        let mut scheduler = CrashScheduler::new(3, faults);
+        let mut down: Option<(NodeId, u64)> = None;
+        for t in 0..50_000u64 {
+            match scheduler.tick() {
+                Some(CrashAction::Crash(id)) => {
+                    assert!(down.is_none(), "tick {t}: crash while {down:?} is down");
+                    assert!(IDS.contains(&id));
+                    down = Some((id, t));
+                }
+                Some(CrashAction::Restart(id)) => {
+                    let (crashed, since) = down.take().expect("restart without a crash");
+                    assert_eq!(id, crashed, "the crashed node is the one restarted");
+                    assert!(
+                        t - since <= MAX_DOWN_TICKS,
+                        "down {} ticks, bound is {MAX_DOWN_TICKS}",
+                        t - since
+                    );
+                }
+                None => {}
+            }
+            assert_eq!(scheduler.down(), down.map(|(id, _)| id));
+        }
+        // ~100 ticks up + ~10 down per cycle: hundreds of crashes in 50k
+        // ticks, and all but at most one of them restarted again.
+        assert!(scheduler.crashes > 100, "crashes {}", scheduler.crashes);
+        assert!(scheduler.crashes - scheduler.restarts <= 1);
+    }
+
+    #[test]
+    fn crash_scheduler_disabled_by_zero_crash_rate_or_zero_max_down() {
+        for faults in [
+            Faults {
+                crash: 0,
+                ..dev_faults()
+            },
+            Faults {
+                max_down: 0,
+                ..dev_faults()
+            },
+            Faults::NONE,
+        ] {
+            assert!(
+                crash_actions(11, faults, 10_000).is_empty(),
+                "no crash decisions with {faults:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_scheduler_restarts_by_the_bound_even_at_zero_restart_rate() {
+        let faults = Faults {
+            crash: 1000,
+            restart: 0,
+            ..dev_faults()
+        };
+        let actions = crash_actions(11, faults, MAX_DOWN_TICKS + 1);
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        let (crash_tick, CrashAction::Crash(id)) = actions[0] else {
+            panic!("first action is a crash: {actions:?}")
+        };
+        assert_eq!(crash_tick, 0, "crash rate 1000 permille crashes at once");
+        assert_eq!(
+            actions[1],
+            (MAX_DOWN_TICKS, CrashAction::Restart(id)),
+            "restarted exactly at the downtime bound"
+        );
+    }
+
+    #[test]
+    fn crash_scheduler_retries_a_failed_restart_on_the_next_tick() {
+        let faults = Faults {
+            crash: 1000,
+            restart: 1000,
+            ..dev_faults()
+        };
+        let mut scheduler = CrashScheduler::new(11, faults);
+        let Some(CrashAction::Crash(id)) = scheduler.tick() else {
+            panic!("crash rate 1000 permille crashes at once")
+        };
+        assert_eq!(scheduler.down(), Some(id));
+        assert_eq!(scheduler.tick(), Some(CrashAction::Restart(id)));
+        scheduler.restart_failed(id);
+        assert_eq!(scheduler.down(), Some(id), "still down after a failure");
+        assert_eq!(scheduler.restarts, 0, "a failed restart is not counted");
+        assert_eq!(scheduler.tick(), Some(CrashAction::Restart(id)));
+        assert_eq!(scheduler.down(), None);
     }
 
     fn router(faults: Faults) -> Arc<Router> {
