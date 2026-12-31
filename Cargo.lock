@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#3450d4ed8834d417e10bacac37f95c4bd81f4a6b"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#3217e7866570e8f6284d721b5e48a9b5ffecfeb9"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#a115d3a209d5c63590b83a2078f1e52e62ca8a24"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#c3222ea3e8f072471c3b7d8a9cb56e68e32e90e8"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",
@@ -1247,7 +1247,7 @@ dependencies = [
 [[package]]
 name = "fleetr-schema"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#8cbe91b82cdbd6b60ef0a92540be522f14ad7c68"
+source = "git+https://github.com/fleetr-project/fleetr-schema?branch=main#e3af8d47d2b1f060153c1c69b9d16e1151e73668"
 dependencies = [
  "fleetr-api",
  "serde",
@@ -5953,3 +5953,7 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "kcl-lang"
+version = "0.13.4"
