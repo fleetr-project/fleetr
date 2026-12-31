@@ -447,15 +447,42 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
 }
 
 /// [`read_pod_logs`] with a historical query (fleetr#145). The empty query
-/// is the plain live fetch. A non-empty query reads only the node-local log
-/// store: records whose ship timestamp is inside the inclusive window and
-/// whose segment label snapshot carries every selector pair, containers in
-/// name order. Nothing matching — including a Pod this Node never held —
-/// is `Ok("")`, not an error, so the API's deleted-Pod fan-out can ask
-/// every Node and concatenate. shortcut: records not yet shipped by the
-/// agent tick (at most one tick behind) are invisible to a query; the
-/// plain fetch still serves them live.
+/// is the plain live fetch. A non-empty query reads the node-local log
+/// store — records whose ship timestamp is inside the inclusive window
+/// and whose segment label snapshot carries every selector pair — plus,
+/// per container in name order after that container's shipped records,
+/// the not-yet-shipped source records past the shipper's persisted
+/// offset (fleetr#275), so the newest lines are not hidden until the
+/// next agent tick and each record appears exactly once across the
+/// shipped/unshipped boundary. Nothing matching — including a Pod this
+/// Node never held — is `Ok("")`, not an error, so the API's deleted-Pod
+/// fan-out can ask every Node and concatenate.
+///
+/// shortcut: unshipped records carry no capture timestamp (the source
+/// segments have none), so they are treated as captured at query time:
+/// they are included only when the window reaches the present
+/// (`since_ms` absent or not after now, and `until_ms` absent or not
+/// before now), and a window ending in the past never sees them, even
+/// if they were in fact captured inside it. Their label filtering uses
+/// the stream's current label snapshot, which is empty until the first
+/// ship pass, so a selector can hide a never-shipped stream. A crash
+/// between a ship pass's segment sync and its state write can also
+/// surface that one batch twice (shipped and still past the persisted
+/// offset), the same bound the store already accepts for re-shipping.
+/// All of this becomes exact when the agent writer switches to
+/// versioned records (see [`crate::log_store`]).
 pub fn read_pod_logs_query(log_dir: &Path, pod: &str, query: &LogQuery) -> Result<String, String> {
+    read_pod_logs_query_at(log_dir, pod, query, crate::server::now_ms())
+}
+
+/// [`read_pod_logs_query`] with the query time injected, so the
+/// unshipped-records window rule is testable without the wall clock.
+fn read_pod_logs_query_at(
+    log_dir: &Path,
+    pod: &str,
+    query: &LogQuery,
+    now_ms: u64,
+) -> Result<String, String> {
     if query.is_empty() {
         return read_pod_logs(log_dir, pod);
     }
@@ -469,15 +496,33 @@ pub fn read_pod_logs_query(log_dir: &Path, pod: &str, query: &LogQuery) -> Resul
             ));
         }
     }
-    let records = LogStore::new(log_dir).query(&fleetr_logs::Query {
+    let store = LogStore::new(log_dir);
+    let records = store.query(&fleetr_logs::Query {
         pod: Some(pod.to_string()),
         labels: query.labels.clone(),
         from_ms: query.since_ms.unwrap_or(0),
         to_ms: query.until_ms.unwrap_or(u64::MAX),
     })?;
-    let mut out = Vec::new();
+    // Group by container (the store returns container-name order), then
+    // append each container's unshipped tail after its shipped records.
+    let mut by_container: std::collections::BTreeMap<String, Vec<u8>> =
+        std::collections::BTreeMap::new();
     for record in records {
-        out.extend(record.payload);
+        by_container
+            .entry(record.container)
+            .or_default()
+            .extend(record.payload);
+    }
+    let reaches_present = query.since_ms.is_none_or(|since| since <= now_ms)
+        && query.until_ms.is_none_or(|until| now_ms <= until);
+    if reaches_present {
+        for (container, payload) in store.unshipped(pod, &query.labels)? {
+            by_container.entry(container).or_default().extend(payload);
+        }
+    }
+    let mut out = Vec::new();
+    for payload in by_container.into_values() {
+        out.extend(payload);
     }
     Ok(cap_tail(String::from_utf8_lossy(&out).into_owned()))
 }
@@ -684,6 +729,129 @@ mod tests {
         let err = read_pod_logs_query(&root, "web-0", &query(Some(2_000), Some(1_000), None))
             .unwrap_err();
         assert!(err.contains("since_ms"), "{err}");
+    }
+
+    fn log_query(since: Option<u64>, until: Option<u64>, app: Option<&str>) -> LogQuery {
+        LogQuery {
+            since_ms: since,
+            until_ms: until,
+            labels: app
+                .map(|v| std::collections::BTreeMap::from([("app".to_string(), v.to_string())]))
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn query_includes_unshipped_records_only_when_window_reaches_present() {
+        let root = tmp("query-unshipped");
+        capture(&root, "web-0", "main", b"shipped\n");
+        let labels = std::collections::BTreeMap::from([(
+            "web-0".to_string(),
+            std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]),
+        )]);
+        let report = LogStore::new(&root).ship(&labels, 1_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // Captured after the ship pass: not in the store yet.
+        capture(&root, "web-0", "main", b"fresh\n");
+        let at = |since, until, app| {
+            read_pod_logs_query_at(&root, "web-0", &log_query(since, until, app), 2_000).unwrap()
+        };
+        // Window reaching the present (until == now): shipped plus
+        // unshipped, each record exactly once across the boundary.
+        assert_eq!(
+            at(Some(0), Some(2_000), None),
+            "started img\nshipped\nstarted img\nfresh\n"
+        );
+        assert_eq!(
+            at(Some(0), None, Some("web")),
+            "started img\nshipped\nstarted img\nfresh\n",
+            "matching selector keeps the unshipped tail"
+        );
+        // Window ending in the past: only shipped records, even though
+        // the unshipped ones may have been captured inside it.
+        assert_eq!(at(Some(0), Some(1_500), None), "started img\nshipped\n");
+        assert_eq!(at(None, Some(1_000), None), "started img\nshipped\n");
+        // Window starting after now: neither half matches.
+        assert_eq!(at(Some(2_001), None, None), "");
+        // A selector the stream does not carry excludes unshipped too.
+        assert_eq!(at(Some(0), None, Some("db")), "");
+        // A Pod this Node never held is still Ok(""), not an error.
+        assert_eq!(
+            read_pod_logs_query_at(&root, "gone-0", &log_query(Some(0), None, None), 2_000)
+                .unwrap(),
+            ""
+        );
+        // The public wrapper uses the wall clock as "now": an open
+        // window reaches the present and sees the unshipped tail.
+        assert_eq!(
+            read_pod_logs_query(&root, "web-0", &log_query(Some(0), None, None)).unwrap(),
+            "started img\nshipped\nstarted img\nfresh\n"
+        );
+    }
+
+    #[test]
+    fn query_unshipped_tail_follows_each_container_in_name_order() {
+        let root = tmp("query-unshipped-order");
+        capture(&root, "web-0", "sidecar", b"sidecar shipped\n");
+        capture(&root, "web-0", "main", b"main shipped\n");
+        let report = LogStore::new(&root).ship(&Default::default(), 1_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        capture(&root, "web-0", "sidecar", b"sidecar fresh\n");
+        capture(&root, "web-0", "main", b"main fresh\n");
+        // Each container's unshipped tail follows its own shipped
+        // records, containers in name order, no duplicates.
+        assert_eq!(
+            read_pod_logs_query_at(&root, "web-0", &log_query(Some(0), None, None), 2_000).unwrap(),
+            "started img\nmain shipped\nstarted img\nmain fresh\n\
+             started img\nsidecar shipped\nstarted img\nsidecar fresh\n"
+        );
+    }
+
+    #[test]
+    fn query_unshipped_tail_of_recreated_pod_starts_from_its_first_record() {
+        let root = tmp("query-unshipped-recreated");
+        capture(&root, "web-0", "main", b"old incarnation\n");
+        let store = LogStore::new(&root);
+        assert!(store.ship(&Default::default(), 1_000).errors.is_empty());
+        // Pod deleted (source reclaimed, absence marked), then recreated
+        // under the same name: its source offsets restart at 0, below
+        // the persisted shipper offset.
+        std::fs::remove_dir_all(root.join("web-0")).unwrap();
+        assert!(store.ship(&Default::default(), 1_500).errors.is_empty());
+        capture(&root, "web-0", "main", b"new incarnation\n");
+        assert_eq!(
+            read_pod_logs_query_at(&root, "web-0", &log_query(Some(0), None, None), 2_000).unwrap(),
+            "started img\nold incarnation\nstarted img\nnew incarnation\n"
+        );
+    }
+
+    #[test]
+    fn query_tail_cap_bounds_the_combined_shipped_and_unshipped_output() {
+        let root = tmp("query-unshipped-cap");
+        // Container "a" ships one 9 MiB record; container "b" holds a
+        // 9 MiB record not yet shipped. Combined they exceed the cap.
+        let write = |container: &str, fill: u8, end: &[u8]| {
+            let dir = root.join("web-0").join(container);
+            let mut writer = fleetr_agent::SegmentWriter::open(&dir, LOG_CAPS).unwrap();
+            let mut payload = vec![fill; 9 << 20];
+            payload.extend(end);
+            writer.append(&payload).unwrap();
+        };
+        write("a", b'a', b"END-A\n");
+        let report = LogStore::new(&root).ship(&Default::default(), 1_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        write("b", b'b', b"END-B\n");
+        let got =
+            read_pod_logs_query_at(&root, "web-0", &log_query(Some(0), None, None), 2_000).unwrap();
+        assert!(got.len() <= MAX_LOG_BYTES, "len {}", got.len());
+        assert!(got.starts_with(TRUNCATION_MARKER), "truncation marked");
+        assert!(got.ends_with("END-B\n"), "newest (unshipped) tail kept");
+        assert!(
+            got.bytes().filter(|b| *b == b'a').count() < (9 << 20),
+            "oldest shipped output dropped to fit the cap"
+        );
+        // The request tail limit cuts the combined body further.
+        assert_eq!(apply_tail(got, Some(6)), "END-B\n");
     }
 
     #[test]
