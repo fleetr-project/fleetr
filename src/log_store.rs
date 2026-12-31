@@ -506,6 +506,63 @@ impl LogStore {
         Ok(out)
     }
 
+    /// The not-yet-shipped source output of one Pod, per container in
+    /// name order: the source records past the shipper's persisted
+    /// offset (`next_source_seq`), so a record appears in exactly one
+    /// of the store and this tail. A recreated Pod incarnation (the
+    /// same detection [`LogStore::ship`] uses) restarts the offset at
+    /// 0, so its whole source is unshipped. Only streams whose current
+    /// label snapshot carries every selector pair are returned; a
+    /// stream never shipped has an empty snapshot, so a non-empty
+    /// selector excludes it until the first ship pass records labels.
+    /// Containers with nothing unshipped are omitted.
+    pub fn unshipped(
+        &self,
+        pod: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for container in subdirs(&self.log_dir.join(pod)) {
+            let state = load_state(&self.stream_dir(pod, &container));
+            if !labels
+                .iter()
+                .all(|(key, value)| state.labels.get(key) == Some(value))
+            {
+                continue;
+            }
+            let source_dir = self.log_dir.join(pod).join(&container);
+            let dir_id = dir_identity(&source_dir);
+            let recreated = state.source_absent
+                || (state.source_dir_id != 0 && dir_id != 0 && state.source_dir_id != dir_id);
+            let mut start = state.next_source_seq;
+            if recreated && start > 0 {
+                start = 0;
+            }
+            let read = |from: u64| {
+                fleetr_agent::logseg::read_from(&source_dir, from)
+                    .map_err(|e| format!("reading source segments failed: {e:?}"))
+            };
+            let mut records = read(start)?;
+            if records.is_empty() && start > 0 {
+                // Caught up, or the Pod was recreated and its offsets
+                // restarted below the cursor (as in `ship_stream`):
+                // probe the record before the cursor.
+                if read(start - 1)?.is_empty() {
+                    records = read(0)?;
+                }
+            }
+            if records.is_empty() {
+                continue;
+            }
+            let mut payload = Vec::new();
+            for (_, record) in records {
+                payload.extend(record);
+            }
+            out.push((container, payload));
+        }
+        Ok(out)
+    }
+
     /// The stored output of one Pod, containers in name order, or `None`
     /// when the store holds nothing for it. This is what keeps
     /// `ctl logs` answering after the Pod (and its source segments) are
