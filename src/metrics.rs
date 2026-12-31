@@ -53,7 +53,8 @@
 //! top` history survives an agent restart. Restored samples keep
 //! their timestamps, so staleness marking applies to them exactly as
 //! to live ones: restored data is never shown as current. A missing,
-//! corrupt, oversized (over [`MAX_SNAPSHOT_BYTES`]), or
+//! corrupt, oversized (over [`MAX_SNAPSHOT_BYTES`]), non-regular
+//! (e.g. a FIFO or device at the snapshot path), or
 //! version-mismatched snapshot starts empty and logs why;
 //! it never blocks agent startup. The snapshot is replaced atomically
 //! (temp file in the same directory, synced, renamed over the old
@@ -222,6 +223,22 @@ struct NodeSeen {
     last_seen_ms: u64,
 }
 
+/// Open the snapshot for reading without ever blocking: on Unix
+/// `O_NONBLOCK` makes opening a FIFO with no writer return at once
+/// instead of waiting for a writer, so the caller can reject
+/// non-regular files by metadata before reading. The flag has no
+/// effect on regular files.
+fn open_snapshot(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// The agent's metrics state: the node-local TSDB plus collection
 /// cadence and the cumulative rejection count.
 #[derive(Debug)]
@@ -266,19 +283,24 @@ impl MetricsCollector {
 
     /// [`Self::restore_from`] with an explicit read cap, so tests can
     /// exercise the bound without writing a [`MAX_SNAPSHOT_BYTES`]
-    /// fixture. The metadata length is checked before reading and the
-    /// read itself is capped at `cap + 1` bytes, so neither a huge
-    /// regular file nor a file that grows (or never ends, e.g. a
-    /// replaced FIFO or device) is read unboundedly.
+    /// fixture. The file is opened non-blocking and rejected unless
+    /// it is a regular file, so a snapshot path replaced by a FIFO
+    /// or device cannot block startup in `open` or be read at all.
+    /// The metadata length is checked before reading and the read
+    /// itself is capped at `cap + 1` bytes, so neither a huge
+    /// regular file nor one that grows while being read is read
+    /// unboundedly.
     fn restore_from_capped(path: PathBuf, cap: usize) -> Self {
         enum SnapshotRead {
             Bytes(Vec<u8>),
             Missing,
             Oversized(u64),
+            NotRegularFile,
             Unreadable(std::io::Error),
         }
-        let read = match std::fs::File::open(&path) {
+        let read = match open_snapshot(&path) {
             Ok(file) => match file.metadata() {
+                Ok(meta) if !meta.is_file() => SnapshotRead::NotRegularFile,
                 Ok(meta) if meta.len() > cap as u64 => SnapshotRead::Oversized(meta.len()),
                 Ok(_) => {
                     let mut bytes = Vec::new();
@@ -321,6 +343,13 @@ impl MetricsCollector {
             SnapshotRead::Oversized(len) => {
                 eprintln!(
                     "fleetr agent: metrics snapshot {} is {len} bytes, over the {cap} byte cap; starting empty",
+                    path.display()
+                );
+                Self::new()
+            }
+            SnapshotRead::NotRegularFile => {
+                eprintln!(
+                    "fleetr agent: metrics snapshot {} is not a regular file; starting empty",
                     path.display()
                 );
                 Self::new()
@@ -1328,6 +1357,33 @@ mod tests {
         drop(sparse);
         let oversized = MetricsCollector::restore_from(path);
         assert!(oversized.top("node1", 1_000, 60_000).pods.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO at the snapshot path (fleetr#267 review): opening it
+    /// for reading would block until a writer appears, so restore
+    /// must reject it as non-regular without blocking startup. The
+    /// restore runs on a thread with a bounded wait so a regression
+    /// fails this test instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_snapshot_starts_empty_without_blocking() {
+        let dir = snapshot_dir("fifo");
+        let path = dir.join(SNAPSHOT_FILE);
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `mkfifo` reads the NUL-terminated path above and
+        // creates the FIFO with mode 0o600; no other memory is touched.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let restored = MetricsCollector::restore_from(path);
+            let _ = tx.send(restored.top("node1", 1_000, 60_000).pods.is_empty());
+        });
+        let empty = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("restore from a FIFO blocked instead of starting empty");
+        assert!(empty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
