@@ -52,6 +52,31 @@ verb), and each agent answers from its node-local store:
   listed as unavailable by name, never silently dropped or
   reported as zero usage.
 
-Not yet: the store is node-local and in-memory; persistence is a
-follow-up, so series die with the agent process and a restarted
-agent reports gaps until it has collected for a window.
+## Persistence across agent restarts (fleetr#265)
+
+The store is node-local, but the agent snapshots it to
+`<log_dir>/.fleetr-store/metrics.snapshot` (the `fleetr-metrics`
+versioned snapshot plus the top-query registry, so a restored
+collector answers `top` for containers it has not seen since the
+restart) and restores it on startup:
+
+- Writes are atomic replace (temp file in the same directory,
+  synced, renamed over the old copy): a crash mid-write leaves the
+  previous good snapshot, not a torn one.
+- Cadence is bounded and tied to collection: the first collection
+  after startup, then at most once per 5 minutes (every 20th
+  collection), plus once on clean shutdown. A crash loses at most
+  5 minutes of history.
+- A missing, corrupt, or version-mismatched snapshot starts empty
+  and logs why; it never blocks agent startup. Restored samples
+  keep their timestamps, so staleness marking applies to them
+  exactly as to live ones.
+- Snapshot size is bounded by the store caps above (at most 10,000
+  series, each at most the per-series point cap). Hypothesis: at
+  the steady state those caps imply (under 3,500 points per series)
+  a whole-snapshot rewrite every 5 minutes is cheap; verify
+  snapshot bytes and write time against series count on a real
+  Node, and lengthen the cadence if it shows up in tick latency.
+
+Not yet: cluster-wide aggregation or pushing metrics to the
+server; losing the Node still loses its metrics history.

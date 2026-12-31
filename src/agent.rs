@@ -1158,6 +1158,17 @@ pub fn shutdown<R: ContainerRuntime>(rt: &mut R, state: &mut SyncState) -> usize
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     ship_logs(state, &[], now_ms);
+    // Final metrics snapshot (fleetr#265), so history up to the stop
+    // survives the restart instead of only up to the last cadence
+    // write. A failure is logged and does not block exiting.
+    if let Err(e) = state
+        .metrics
+        .lock()
+        .expect("metrics collector lock poisoned")
+        .persist()
+    {
+        eprintln!("fleetr agent: metrics snapshot persist on shutdown failed: {e}");
+    }
     let mut stopped = 0;
     for container in rt.list() {
         match rt.stop(&container.key) {
@@ -1440,6 +1451,14 @@ pub async fn run_until<R: ContainerRuntime>(
         LogStore::new(cfg.log_dir.clone()),
     );
     state.capacity = cfg.capacity;
+    // Restore the metrics snapshot from the log directory's store
+    // area (fleetr#265) before the log listener shares the collector:
+    // `ctl top` history survives the restart, marked stale by its
+    // original timestamps until fresh collections land. A missing or
+    // corrupt snapshot starts empty and logs why, never blocks.
+    state.metrics = std::sync::Arc::new(std::sync::Mutex::new(MetricsCollector::restore_from(
+        crate::metrics::snapshot_path(&cfg.log_dir),
+    )));
     // One indicator tracker for Ingress + Service proxy recording
     // and the log listener's snapshot fetch (fleetr#236, fleetr#245).
     let indicators = std::sync::Arc::new(IndicatorTracker::new());
@@ -2025,6 +2044,34 @@ mod tests {
         );
         // Idempotent: a second signal during shutdown stops nothing more.
         assert_eq!(shutdown(&mut rt, &mut st), 0);
+    }
+
+    /// Clean shutdown flushes the metrics snapshot (fleetr#265):
+    /// even with the cadence copy removed, shutdown rewrites it, and
+    /// a collector restored from it answers top for the Pod that was
+    /// running -- history survives the restart.
+    #[test]
+    fn shutdown_persists_the_metrics_snapshot() {
+        let root = log_root("metrics-shutdown");
+        let mut pods = vec![pod("a", Some(NODE))];
+        let mut rt = FakeRuntime::default();
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let snapshot = crate::metrics::snapshot_path(&root);
+        st.metrics = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metrics::MetricsCollector::restore_from(snapshot.clone()),
+        ));
+        let r = Script::new(VecDeque::new(), true);
+        pass(&mut pods, &mut rt, &mut st, &r, 0);
+        pass(&mut pods, &mut rt, &mut st, &r, 15_000);
+        // Remove the cadence-written copy so only the shutdown flush
+        // can recreate it.
+        std::fs::remove_file(&snapshot).unwrap();
+        assert_eq!(shutdown(&mut rt, &mut st), 1);
+        let restored = crate::metrics::MetricsCollector::restore_from(snapshot);
+        let report = restored.top(NODE, 15_000, 60_000);
+        assert_eq!(report.pods.len(), 1, "{report:?}");
+        assert_eq!(report.pods[0].pod, "a");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -47,19 +47,28 @@
 //! every Node through [`AgentMetricsFetcher`] behind the API's
 //! `GET /v1/metrics` route, and `ctl top` renders the report.
 //!
-//! shortcut: the store is node-local and in-memory; nothing persists
-//! it, so series die with the agent process and a restarted agent
-//! reports gaps until it has collected for a window. Revisit when
-//! metrics need to survive agent restarts (push to the server or an
-//! on-disk store).
+//! Persistence (fleetr#265): the store is node-local, but the agent
+//! snapshots it to disk (see [`MetricsCollector::persist`]) under the
+//! log directory's store area and restores it on startup, so `ctl
+//! top` history survives an agent restart. Restored samples keep
+//! their timestamps, so staleness marking applies to them exactly as
+//! to live ones: restored data is never shown as current. A missing,
+//! corrupt, or version-mismatched snapshot starts empty and logs why;
+//! it never blocks agent startup. The snapshot is replaced atomically
+//! (temp file in the same directory, synced, renamed over the old
+//! one), so a crash mid-write leaves the previous good snapshot, not
+//! a torn one, as the copy on disk.
 
 use fleetr_agent::ContainerStats;
 use fleetr_api::http::{MetricsFetcher, MetricsQuery, MetricsReport, NodeUsage, PodUsage};
 use fleetr_api::types::Resources;
 use fleetr_metrics::{Config, Kind, Sample, SeriesKey, Store};
 use rustls::ClientConfig;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -76,6 +85,74 @@ pub const STALE_AFTER_MS: u64 = 2 * COLLECT_INTERVAL_MS;
 /// How long a vanished container stays in the top registry (shown
 /// stale) before it is forgotten; bounds registry growth under churn.
 pub const REGISTRY_RETENTION_MS: u64 = 3_600_000;
+/// How often the collector snapshots itself to disk, tied to
+/// collection: every 20th collection, not every 15 s tick, plus once
+/// on clean shutdown (fleetr#265). A crash therefore loses at most
+/// this much history. Hypothesis: a full-store snapshot rewrite at
+/// this cadence is cheap enough on a real Node; verify by measuring
+/// snapshot bytes and write time against series count there, and
+/// lengthen the interval (or switch to the append format) if the
+/// rewrite shows up in agent tick latency.
+pub const PERSIST_INTERVAL_MS: u64 = 300_000;
+/// Snapshot file name inside the log store directory
+/// ([`snapshot_path`]).
+pub const SNAPSHOT_FILE: &str = "metrics.snapshot";
+
+/// Where the metrics snapshot lives for an agent with this log
+/// directory: inside `<log_dir>/.fleetr-store/`, the area reclaim
+/// already exempts from Pod-directory cleanup, beside the log store
+/// segments (fleetr#265).
+pub fn snapshot_path(log_dir: &Path) -> PathBuf {
+    log_dir
+        .join(crate::log_store::STORE_DIR)
+        .join(SNAPSHOT_FILE)
+}
+
+/// Collector snapshot framing: magic, version, the store snapshot
+/// length, the `fleetr-metrics` snapshot bytes, then the top-query
+/// registry as JSON. The registry rides along because the store has
+/// no series enumeration: without it a restored collector could not
+/// answer `top` for containers it has not seen since the restart.
+const SNAPSHOT_MAGIC: &[u8; 4] = b"FLTC";
+const SNAPSHOT_VERSION: u8 = 1;
+const SNAPSHOT_HEADER_BYTES: usize = 4 + 1 + 8;
+
+/// The persisted top-query registry (see [`SNAPSHOT_MAGIC`]).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedRegistry {
+    containers: Vec<PersistedContainer>,
+    node: Option<PersistedNode>,
+    rejected_total: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedContainer {
+    pod: String,
+    container: String,
+    deployment: Option<String>,
+    last_seen_ms: u64,
+    memory_bytes: Option<u64>,
+    restarts: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedNode {
+    capacity_cpu_millis: u64,
+    capacity_memory_bytes: u64,
+    memory_bytes: Option<u64>,
+    pods_running: usize,
+    last_seen_ms: u64,
+}
+
+/// The store configuration both construction and restore use, so a
+/// snapshot is always decoded under the caps it was written with.
+fn store_config() -> Config {
+    Config {
+        max_series: MAX_SERIES,
+        max_labels: MAX_LABELS,
+        ..Config::default()
+    }
+}
 
 /// One running container's sample input for a collection pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +205,10 @@ pub struct MetricsCollector {
     rejected_total: u64,
     containers: BTreeMap<(String, String), ContainerSeen>,
     node_seen: Option<NodeSeen>,
+    /// Snapshot file to persist to (fleetr#265); `None` keeps the
+    /// collector purely in-memory (tests, embedded use).
+    persist_path: Option<PathBuf>,
+    last_persist_ms: Option<u64>,
 }
 
 impl Default for MetricsCollector {
@@ -139,16 +220,188 @@ impl Default for MetricsCollector {
 impl MetricsCollector {
     pub fn new() -> Self {
         MetricsCollector {
-            store: Store::new(Config {
-                max_series: MAX_SERIES,
-                max_labels: MAX_LABELS,
-                ..Config::default()
-            }),
+            store: Store::new(store_config()),
             last_collect_ms: None,
             rejected_total: 0,
             containers: BTreeMap::new(),
             node_seen: None,
+            persist_path: None,
+            last_persist_ms: None,
         }
+    }
+
+    /// A collector restored from the snapshot at `path`, persisting
+    /// back to the same file (fleetr#265). A missing, unreadable,
+    /// corrupt, or version-mismatched snapshot starts empty and logs
+    /// why; this never fails, so it cannot block agent startup.
+    pub fn restore_from(path: PathBuf) -> Self {
+        let mut collector = match std::fs::read(&path) {
+            Ok(bytes) => match Self::from_snapshot_bytes(&bytes) {
+                Ok(collector) => {
+                    eprintln!(
+                        "fleetr agent: restored metrics snapshot {} ({} bytes)",
+                        path.display(),
+                        bytes.len()
+                    );
+                    collector
+                }
+                Err(e) => {
+                    eprintln!(
+                        "fleetr agent: metrics snapshot {} unusable ({e}); starting empty",
+                        path.display()
+                    );
+                    Self::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "fleetr agent: no metrics snapshot at {}; starting empty",
+                    path.display()
+                );
+                Self::new()
+            }
+            Err(e) => {
+                eprintln!(
+                    "fleetr agent: cannot read metrics snapshot {} ({e}); starting empty",
+                    path.display()
+                );
+                Self::new()
+            }
+        };
+        collector.persist_path = Some(path);
+        collector
+    }
+
+    /// Encode the whole collector -- store plus top-query registry --
+    /// as versioned bytes (see [`SNAPSHOT_MAGIC`]). Size is bounded
+    /// by the store caps: at most [`MAX_SERIES`] series of at most
+    /// the `fleetr-metrics` per-series point cap, plus one registry
+    /// entry per container seen within [`REGISTRY_RETENTION_MS`].
+    /// Hypothesis: at the steady state those caps imply (raw points
+    /// 6 h at 15 s plus 7 d of 5-minute buckets, under 3,500 points
+    /// per series) the snapshot stays small enough to rewrite whole
+    /// every [`PERSIST_INTERVAL_MS`]; verify snapshot bytes against
+    /// series count on a real Node.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let store = self.store.snapshot();
+        let registry = PersistedRegistry {
+            containers: self
+                .containers
+                .iter()
+                .map(|((pod, container), seen)| PersistedContainer {
+                    pod: pod.clone(),
+                    container: container.clone(),
+                    deployment: seen.deployment.clone(),
+                    last_seen_ms: seen.last_seen_ms,
+                    memory_bytes: seen.memory_bytes,
+                    restarts: seen.restarts,
+                })
+                .collect(),
+            node: self.node_seen.map(|seen| PersistedNode {
+                capacity_cpu_millis: seen.capacity.cpu_millis,
+                capacity_memory_bytes: seen.capacity.memory_bytes,
+                memory_bytes: seen.memory_bytes,
+                pods_running: seen.pods_running,
+                last_seen_ms: seen.last_seen_ms,
+            }),
+            rejected_total: self.rejected_total,
+        };
+        // The registry is plain data built above; serialization
+        // cannot fail on it.
+        let registry = serde_json::to_vec(&registry).expect("registry serializes");
+        let mut out = Vec::with_capacity(SNAPSHOT_HEADER_BYTES + store.len() + registry.len());
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.push(SNAPSHOT_VERSION);
+        out.extend_from_slice(&(store.len() as u64).to_le_bytes());
+        out.extend_from_slice(&store);
+        out.extend_from_slice(&registry);
+        out
+    }
+
+    /// Decode [`Self::snapshot_bytes`]. Bounds-checked: a truncated
+    /// or corrupt input errors instead of panicking, and the store
+    /// half is decoded by `fleetr-metrics` under the same caps.
+    pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < SNAPSHOT_HEADER_BYTES {
+            return Err(format!(
+                "snapshot is truncated ({} bytes, header alone is {SNAPSHOT_HEADER_BYTES})",
+                bytes.len()
+            ));
+        }
+        if &bytes[..4] != SNAPSHOT_MAGIC {
+            return Err("not a fleetr collector snapshot (bad magic)".to_string());
+        }
+        if bytes[4] != SNAPSHOT_VERSION {
+            return Err(format!("unsupported snapshot version {}", bytes[4]));
+        }
+        let store_len = u64::from_le_bytes(bytes[5..13].try_into().unwrap());
+        let store_len = usize::try_from(store_len)
+            .ok()
+            .filter(|&len| len <= bytes.len() - SNAPSHOT_HEADER_BYTES)
+            .ok_or_else(|| "snapshot store length exceeds the input".to_string())?;
+        let store_bytes = &bytes[SNAPSHOT_HEADER_BYTES..SNAPSHOT_HEADER_BYTES + store_len];
+        let registry_bytes = &bytes[SNAPSHOT_HEADER_BYTES + store_len..];
+        let store = Store::restore(store_config(), store_bytes)
+            .map_err(|e| format!("store snapshot rejected: {e}"))?;
+        let registry: PersistedRegistry = serde_json::from_slice(registry_bytes)
+            .map_err(|e| format!("snapshot registry rejected: {e}"))?;
+        if registry.containers.len() > MAX_SERIES {
+            return Err(format!(
+                "snapshot registry has {} containers, over the {MAX_SERIES} cap",
+                registry.containers.len()
+            ));
+        }
+        let mut containers = BTreeMap::new();
+        for entry in registry.containers {
+            if entry.pod.is_empty() || entry.container.is_empty() {
+                return Err("snapshot registry has an empty pod/container name".to_string());
+            }
+            let seen = ContainerSeen {
+                deployment: entry.deployment,
+                last_seen_ms: entry.last_seen_ms,
+                memory_bytes: entry.memory_bytes,
+                restarts: entry.restarts,
+            };
+            if containers
+                .insert((entry.pod, entry.container), seen)
+                .is_some()
+            {
+                return Err("snapshot registry has a duplicate container".to_string());
+            }
+        }
+        Ok(MetricsCollector {
+            store,
+            // First collection after a restart is immediate: fresh
+            // samples replace the restored staleness as soon as the
+            // agent ticks, instead of waiting out an interval.
+            last_collect_ms: None,
+            rejected_total: registry.rejected_total,
+            containers,
+            node_seen: registry.node.map(|node| NodeSeen {
+                capacity: Resources {
+                    cpu_millis: node.capacity_cpu_millis,
+                    memory_bytes: node.capacity_memory_bytes,
+                },
+                memory_bytes: node.memory_bytes,
+                pods_running: node.pods_running,
+                last_seen_ms: node.last_seen_ms,
+            }),
+            persist_path: None,
+            last_persist_ms: None,
+        })
+    }
+
+    /// Write the snapshot to the persist path atomically (temp file
+    /// in the same directory, synced, renamed over the old copy), so
+    /// a crash mid-write never leaves a torn snapshot as the only
+    /// copy. A no-op when no path is set. Called on the
+    /// [`PERSIST_INTERVAL_MS`] cadence from collection and once on
+    /// clean shutdown.
+    pub fn persist(&self) -> Result<(), String> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        write_atomic(path, &self.snapshot_bytes())
     }
 
     /// The underlying store, for queries (fleetr#147) and tests.
@@ -176,7 +429,23 @@ impl MetricsCollector {
             }
         }
         self.last_collect_ms = Some(now_ms);
-        Some(self.collect(now_ms, node, capacity, samples))
+        let report = self.collect(now_ms, node, capacity, samples);
+        // Snapshot on the bounded cadence (fleetr#265): the first
+        // collection after startup persists at once, then at most
+        // once per PERSIST_INTERVAL_MS. The attempt time is recorded
+        // either way, so a failing disk is retried on the cadence,
+        // not every collection, and each failure is logged.
+        let persist_due = self.persist_path.is_some()
+            && self
+                .last_persist_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= PERSIST_INTERVAL_MS);
+        if persist_due {
+            self.last_persist_ms = Some(now_ms);
+            if let Err(e) = self.persist() {
+                eprintln!("fleetr agent: metrics snapshot persist failed: {e}");
+            }
+        }
+        Some(report)
     }
 
     /// Ingest one pass unconditionally (cadence lives in
@@ -436,6 +705,50 @@ impl MetricsCollector {
             }
         }
     }
+}
+
+/// The temp file a snapshot write stages through, beside the
+/// snapshot itself so the rename stays on one filesystem.
+fn snapshot_tmp_path(path: &Path) -> PathBuf {
+    path.with_extension("snapshot.tmp")
+}
+
+/// Write `bytes` to `path` via a synced temp file and rename, the
+/// on-disk convention the log store state files already use
+/// (`save_json` in [`crate::log_store`]), plus a directory sync so
+/// the rename itself survives a crash where the platform allows it.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {} failed: {e}", parent.display()))?;
+    }
+    let tmp = snapshot_tmp_path(path);
+    let staged = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("writing {} failed: {e}", tmp.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("writing {} failed: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("syncing {} failed: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            format!(
+                "renaming {} to {} failed: {e}",
+                tmp.display(),
+                path.display()
+            )
+        })
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return staged;
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// The server side of the top query: fan out to every Node's agent
@@ -804,5 +1117,202 @@ mod tests {
         assert_eq!(merged.nodes.len(), 1);
         assert_eq!(merged.pods[0].node, "node-b");
         assert_eq!(merged.generated_at_ms, 2_000);
+    }
+    fn snapshot_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "fleetr-metrics-snapshot-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Collect -> snapshot -> a new collector restored from the bytes
+    /// answers the same top query (fleetr#265): CPU rate and memory
+    /// come from the restored store, instant memory/restarts from the
+    /// restored registry, and the restored row keeps its sample age,
+    /// so it goes stale on the original schedule instead of looking
+    /// current after the restart. Fails on the in-memory-only
+    /// collector, which has no bytes to restore from.
+    #[test]
+    fn snapshot_restore_answers_the_same_top_query_with_original_staleness() {
+        let mut c = MetricsCollector::new();
+        let capacity = Resources {
+            cpu_millis: 4_000,
+            memory_bytes: 8_000_000,
+        };
+        c.collect(
+            1_000,
+            "node1",
+            capacity,
+            &[sample("web-0", Some(0), Some(1_000))],
+        );
+        c.collect(
+            16_000,
+            "node1",
+            capacity,
+            &[sample("web-0", Some(1_500_000), Some(3_000))],
+        );
+        let restored = MetricsCollector::from_snapshot_bytes(&c.snapshot_bytes()).unwrap();
+        let before = c.top("node1", 16_000, 60_000);
+        let after = restored.top("node1", 16_000, 60_000);
+        assert_eq!(after.pods.len(), 1);
+        let (b, a) = (&before.pods[0], &after.pods[0]);
+        assert_eq!(a.pod, b.pod);
+        assert!((a.cpu_millis.unwrap() - b.cpu_millis.unwrap()).abs() < 1e-9);
+        assert!((a.cpu_millis.unwrap() - 100.0).abs() < 1e-9, "{a:?}");
+        assert_eq!(a.memory_bytes, Some(3_000.0));
+        assert_eq!(a.memory_mean_bytes, Some(2_000.0));
+        assert_eq!(a.restarts, b.restarts);
+        assert_eq!(a.sample_age_ms, Some(0));
+        assert!(!a.stale);
+        assert_eq!(after.nodes[0].cpu_capacity_millis, Some(4_000.0));
+        assert_eq!(after.nodes[0].memory_bytes, Some(3_000.0));
+        assert_eq!(after.nodes[0].pods_running, Some(1.0));
+        // Restored timestamps are original: past the staleness bound
+        // the row is stale with its true age, never shown as current.
+        let later = restored.top("node1", 16_000 + STALE_AFTER_MS + 1, 60_000);
+        assert!(later.pods[0].stale, "{:?}", later.pods[0]);
+        assert_eq!(later.pods[0].sample_age_ms, Some(STALE_AFTER_MS + 1));
+        assert!(later.nodes[0].stale);
+    }
+
+    /// Corrupt, truncated, and version-mismatched snapshot bytes are
+    /// rejected without panic, and `restore_from` on a corrupt or
+    /// missing file starts empty (stale gaps) instead of blocking
+    /// startup -- then persists over the bad file on the next write.
+    #[test]
+    fn corrupt_or_missing_snapshot_starts_empty_without_panic() {
+        let mut c = MetricsCollector::new();
+        c.collect(
+            1_000,
+            "node1",
+            Resources::default(),
+            &[sample("web-0", Some(0), Some(1_000))],
+        );
+        let bytes = c.snapshot_bytes();
+        assert!(MetricsCollector::from_snapshot_bytes(b"").is_err());
+        assert!(MetricsCollector::from_snapshot_bytes(b"garbage bytes here").is_err());
+        assert!(MetricsCollector::from_snapshot_bytes(&bytes[..bytes.len() / 2]).is_err());
+        let mut wrong_version = bytes.clone();
+        wrong_version[4] = SNAPSHOT_VERSION + 1;
+        let err = MetricsCollector::from_snapshot_bytes(&wrong_version).unwrap_err();
+        assert!(err.contains("version"), "{err}");
+        let mut torn_store = bytes.clone();
+        torn_store[SNAPSHOT_HEADER_BYTES] ^= 0xff;
+        assert!(MetricsCollector::from_snapshot_bytes(&torn_store).is_err());
+
+        let dir = snapshot_dir("corrupt");
+        let path = dir.join(SNAPSHOT_FILE);
+        // Missing file: empty, and the path is armed for persisting.
+        let missing = MetricsCollector::restore_from(path.clone());
+        assert!(missing.top("node1", 5_000, 60_000).pods.is_empty());
+        assert!(missing.top("node1", 5_000, 60_000).nodes[0].stale);
+        // Corrupt file: same empty start, no panic.
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        let mut recovered = MetricsCollector::restore_from(path.clone());
+        assert!(recovered.top("node1", 5_000, 60_000).pods.is_empty());
+        // The next persist replaces the bad file with a valid snapshot.
+        recovered.collect(
+            6_000,
+            "node1",
+            Resources::default(),
+            &[sample("web-0", Some(0), Some(2_000))],
+        );
+        recovered.persist().unwrap();
+        let reread = MetricsCollector::restore_from(path);
+        assert_eq!(reread.top("node1", 6_000, 60_000).pods.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torn write (partial temp file, as a crash mid-persist leaves
+    /// behind) does not destroy the previous good snapshot: restore
+    /// still answers from it, and the next persist stages over the
+    /// partial temp file and lands cleanly with no temp left behind.
+    #[test]
+    fn torn_write_keeps_the_previous_good_snapshot() {
+        let dir = snapshot_dir("torn");
+        let path = snapshot_path(&dir);
+        let mut c = MetricsCollector::restore_from(path.clone());
+        c.collect(
+            1_000,
+            "node1",
+            Resources::default(),
+            &[sample("web-0", Some(0), Some(1_000))],
+        );
+        c.persist().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // Crash mid-write of the next snapshot: partial temp file,
+        // rename never happened.
+        std::fs::write(snapshot_tmp_path(&path), &good[..good.len() / 3]).unwrap();
+        let restored = MetricsCollector::restore_from(path.clone());
+        let report = restored.top("node1", 1_000, 60_000);
+        assert_eq!(report.pods.len(), 1, "{report:?}");
+        assert_eq!(report.pods[0].memory_bytes, Some(1_000.0));
+        // The next persist overwrites the partial temp file.
+        let mut c = restored;
+        c.collect(
+            16_000,
+            "node1",
+            Resources::default(),
+            &[sample("web-0", Some(0), Some(5_000))],
+        );
+        c.persist().unwrap();
+        assert!(!snapshot_tmp_path(&path).exists(), "temp file left behind");
+        let restored = MetricsCollector::restore_from(path);
+        assert_eq!(
+            restored.top("node1", 16_000, 60_000).pods[0].memory_bytes,
+            Some(5_000.0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Persistence is tied to collection at a bounded cadence: the
+    /// first collection snapshots, collections inside
+    /// PERSIST_INTERVAL_MS do not rewrite the file, and the first
+    /// collection past the interval does.
+    #[test]
+    fn persist_cadence_is_bounded_and_tied_to_collection() {
+        let dir = snapshot_dir("cadence");
+        let path = snapshot_path(&dir);
+        let mut c = MetricsCollector::restore_from(path.clone());
+        let capacity = Resources::default();
+        c.collect_if_due(
+            0,
+            "node1",
+            capacity,
+            &[sample("web-0", Some(0), Some(1_000))],
+        )
+        .unwrap();
+        let first = std::fs::read(&path).unwrap();
+        c.collect_if_due(
+            COLLECT_INTERVAL_MS,
+            "node1",
+            capacity,
+            &[sample("web-0", Some(0), Some(2_000))],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "snapshot rewritten inside the persist interval"
+        );
+        c.collect_if_due(
+            PERSIST_INTERVAL_MS,
+            "node1",
+            capacity,
+            &[sample("web-0", Some(0), Some(3_000))],
+        )
+        .unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), first);
+        let restored = MetricsCollector::restore_from(path);
+        assert_eq!(
+            restored.top("node1", PERSIST_INTERVAL_MS, 60_000).pods[0].memory_bytes,
+            Some(3_000.0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
