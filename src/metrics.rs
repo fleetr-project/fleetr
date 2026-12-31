@@ -200,6 +200,10 @@ pub struct CollectReport {
     pub ingested: usize,
     /// Samples the store rejected (caps); counted, never silent.
     pub rejected: usize,
+    /// The snapshot persist due this pass failed (a local disk
+    /// failure); the caller notes it into the Node conditions
+    /// sampler (fleetr#273). The error itself is logged here.
+    pub persist_failed: bool,
 }
 
 /// What the collector last saw of one container, for top queries:
@@ -523,7 +527,7 @@ impl MetricsCollector {
             }
         }
         self.last_collect_ms = Some(now_ms);
-        let report = self.collect(now_ms, node, capacity, samples);
+        let mut report = self.collect(now_ms, node, capacity, samples);
         // Snapshot on the bounded cadence (fleetr#265): the first
         // collection after startup persists at once, then at most
         // once per PERSIST_INTERVAL_MS. The attempt time is recorded
@@ -537,6 +541,7 @@ impl MetricsCollector {
             self.last_persist_ms = Some(now_ms);
             if let Err(e) = self.persist() {
                 eprintln!("fleetr agent: metrics snapshot persist failed: {e}");
+                report.persist_failed = true;
             }
         }
         Some(report)
