@@ -240,6 +240,14 @@ pub struct SyncState {
     /// This Node's capacity, for the node capacity series; set from
     /// `AgentConfig` by `run_until` (zero until then).
     pub capacity: Resources,
+    /// Earliest local disk failure not yet handed to the Node
+    /// conditions sampler (fleetr#273): log pump/ship/reclaim and
+    /// metrics snapshot persist failures note here during the tick,
+    /// and `sync_once` transfers it into
+    /// `ProcHostSampler::note_disk_error` before publishing, so a
+    /// failure on a fenced or unaddressed tick is not lost.
+    /// Network/API failures (lease, publish, list) never note.
+    pending_disk_error_ms: Option<u64>,
     terminal: BTreeMap<String, (PodSpec, PodPhase)>,
 }
 
@@ -257,8 +265,32 @@ impl SyncState {
             store,
             metrics: std::sync::Arc::new(std::sync::Mutex::new(MetricsCollector::new())),
             capacity: Resources::default(),
+            pending_disk_error_ms: None,
             terminal: BTreeMap::new(),
         }
+    }
+
+    /// Note a local disk failure at `now_ms`; the earliest pending
+    /// time wins, matching `ProcHostSampler::note_disk_error`.
+    fn note_disk_error(&mut self, now_ms: u64) {
+        self.pending_disk_error_ms = Some(match self.pending_disk_error_ms {
+            Some(prev) => prev.min(now_ms),
+            None => now_ms,
+        });
+    }
+}
+
+/// Hand any pending disk failure to the conditions sampler so the
+/// next published report carries `disk_error_since_ms`
+/// (fleetr#273). Called on the tick before publishing; the
+/// out-of-tick publish path (`conditions: None`) never reaches
+/// here and leaves the pending note for the next tick.
+fn note_pending_disk_error(
+    state: &mut SyncState,
+    conditions: &mut ConditionPublisher<ProcHostSampler>,
+) {
+    if let Some(at_ms) = state.pending_disk_error_ms.take() {
+        conditions.sampler_mut().note_disk_error(at_ms);
     }
 }
 
@@ -336,12 +368,12 @@ pub fn decide<R: ContainerRuntime>(
     // kept; ship it into the log store; then reclaim the source logs of
     // Pods that are gone from this Node (except any with unshipped
     // backlog, whose source must survive until it drains).
-    pump_logs(state, rt);
+    pump_logs(state, rt, now_ms);
     let backlog = ship_logs(state, pods, now_ms);
     for (op, e) in apply(rt, ops) {
         eprintln!("fleetr agent: {op:?} failed: {e:?}");
     }
-    reclaim_logs(node, pods, rt, state, &backlog);
+    reclaim_logs(node, pods, rt, state, &backlog, now_ms);
     collect_metrics(node, pods, rt, state, now_ms);
     writes
 }
@@ -377,21 +409,30 @@ fn collect_metrics<R: ContainerRuntime>(
         .metrics
         .lock()
         .expect("metrics collector lock poisoned");
-    if let Some(report) = metrics.collect_if_due(now_ms, node, state.capacity, &samples) {
-        if report.rejected > 0 {
-            eprintln!(
-                "fleetr agent: metrics collection rejected {} sample(s), {} total",
-                report.rejected,
-                metrics.rejected_total()
-            );
+    let persist_failed = match metrics.collect_if_due(now_ms, node, state.capacity, &samples) {
+        Some(report) => {
+            if report.rejected > 0 {
+                eprintln!(
+                    "fleetr agent: metrics collection rejected {} sample(s), {} total",
+                    report.rejected,
+                    metrics.rejected_total()
+                );
+            }
+            report.persist_failed
         }
+        None => false,
+    };
+    drop(metrics);
+    if persist_failed {
+        state.note_disk_error(now_ms);
     }
 }
 
 /// Drain every listed container's new output into its log segments.
-fn pump_logs<R: ContainerRuntime>(state: &mut SyncState, rt: &mut R) {
+fn pump_logs<R: ContainerRuntime>(state: &mut SyncState, rt: &mut R, now_ms: u64) {
     for (key, e) in state.logs.pump(rt) {
         eprintln!("fleetr agent: log pump for {key:?} failed: {e:?}");
+        state.note_disk_error(now_ms);
     }
 }
 
@@ -405,6 +446,7 @@ fn ship_logs(state: &mut SyncState, pods: &[Pod], now_ms: u64) -> BTreeSet<Strin
     let report = state.store.ship(&labels, now_ms);
     for e in &report.errors {
         eprintln!("fleetr agent: log shipping failed: {e}");
+        state.note_disk_error(now_ms);
     }
     report.backlog_pods
 }
@@ -420,6 +462,7 @@ fn reclaim_logs<R: ContainerRuntime>(
     rt: &R,
     state: &mut SyncState,
     backlog: &BTreeSet<String>,
+    now_ms: u64,
 ) {
     let mut keep: BTreeSet<String> = pods
         .iter()
@@ -432,6 +475,7 @@ fn reclaim_logs<R: ContainerRuntime>(
     keep.insert(STORE_DIR.to_string());
     for (pod, e) in state.logs.reclaim_except(&keep) {
         eprintln!("fleetr agent: log reclaim for {pod:?} failed: {e:?}");
+        state.note_disk_error(now_ms);
     }
 }
 
@@ -457,7 +501,7 @@ pub fn decide_tick<R: ContainerRuntime>(
     if lease.fenced(now_ms) {
         // Keep the final output of the containers fencing is about to stop.
         // No log reclaim here: without a Pod list, deletion is unknowable.
-        pump_logs(state, rt);
+        pump_logs(state, rt, now_ms);
         ship_logs(state, &[], now_ms);
         for (op, e) in apply(rt, fleetr_agent::sync::plan_fenced(&rt.list())) {
             eprintln!("fleetr agent: {op:?} failed: {e:?}");
@@ -946,11 +990,12 @@ async fn renew_lease(servers: &Servers, cfg: &AgentConfig, now_ms: u64) -> Resul
 /// publish failing delays the wake to the next tick's retry,
 /// with the connection held meanwhile.
 ///
-/// No caller notes disk errors into the sampler yet, so
-/// `disk_error_since_ms` stays `None` in the real binary until a
-/// volume/runtime failure path is wired to
-/// `ProcHostSampler::note_disk_error`; memory pressure is sampled
-/// from `/proc/meminfo` on every tick.
+/// Local disk failures from the tick (log pump/ship/reclaim,
+/// metrics snapshot persist) are noted into the sampler via
+/// [`note_pending_disk_error`] before this publish (fleetr#273),
+/// so `disk_error_since_ms` reflects real failures; network/API
+/// failures (lease renewal, this publish) never note. Memory
+/// pressure is sampled from `/proc/meminfo` on every tick.
 async fn publish_node_reports(
     servers: &Servers,
     node: Option<Node>,
@@ -1136,6 +1181,10 @@ pub async fn sync_once<R: ContainerRuntime>(
             .iter()
             .find(|n| n.metadata.name == servers_cfg.node)
             .cloned();
+        // Disk failures noted during this (or an earlier fenced /
+        // unaddressed) tick reach the sampler before it samples,
+        // so this publish can carry them (fleetr#273).
+        note_pending_disk_error(state, conditions);
         publish_node_reports(&servers, node, proxy, Some(conditions), now_ms).await;
     } else {
         proxy.clear();
@@ -1152,11 +1201,13 @@ pub async fn sync_once<R: ContainerRuntime>(
 /// keeps such a container registered, and the next agent start re-adopts
 /// and reconciles it. Bounded by the runtime's per-container stop grace.
 pub fn shutdown<R: ContainerRuntime>(rt: &mut R, state: &mut SyncState) -> usize {
-    pump_logs(state, rt);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    // Disk failures here still note into the state, but no publish
+    // follows shutdown, so they are only logged (fleetr#273).
+    pump_logs(state, rt, now_ms);
     ship_logs(state, &[], now_ms);
     // Final metrics snapshot (fleetr#265), so history up to the stop
     // survives the restart instead of only up to the last cadence
@@ -2082,6 +2133,83 @@ mod tests {
         assert_eq!(report.pods.len(), 1, "{report:?}");
         assert_eq!(report.pods[0].pod, "a");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A local disk failure in the tick (here the metrics snapshot
+    /// persist, aimed under a regular file so it cannot succeed)
+    /// is noted and reaches the published conditions report as
+    /// `disk_error_since_ms` (fleetr#273).
+    #[test]
+    fn disk_failure_in_tick_reaches_conditions_report() {
+        let root = log_root("disk-error-note");
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut pods = vec![pod("a", Some(NODE))];
+        let mut rt = FakeRuntime::default();
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        st.metrics = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metrics::MetricsCollector::restore_from(blocker.join("snapshot")),
+        ));
+        let r = Script::new(VecDeque::new(), true);
+        pass(&mut pods, &mut rt, &mut st, &r, 7_000);
+        assert_eq!(st.pending_disk_error_ms, Some(7_000));
+        // Earliest pending time wins, like the sampler itself.
+        st.note_disk_error(9_000);
+        assert_eq!(st.pending_disk_error_ms, Some(7_000));
+        let mut conditions = conditions_publisher("disk-error-note", 500);
+        note_pending_disk_error(&mut st, &mut conditions);
+        assert_eq!(st.pending_disk_error_ms, None);
+        let report = conditions.tick(7_000).expect("conditions report due");
+        assert_eq!(report.disk_error_since_ms, Some(7_000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A non-disk failure -- publishing Node reports to an
+    /// unreachable API server -- must not note a disk error
+    /// (fleetr#273): lease/publish failures are network failures.
+    #[test]
+    fn publish_failure_does_not_note_disk_error() {
+        use std::time::SystemTime;
+        let ca =
+            fleetr_pki::Ca::generate("fleetr-ca", SystemTime::now(), Duration::from_secs(3600))
+                .unwrap();
+        let agent_leaf = ca
+            .issue("agent-a", SystemTime::now(), Duration::from_secs(3600))
+            .unwrap();
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+        // Port 1 on loopback: nothing listens, the publish fails.
+        let servers = Servers(vec![Client::new(
+            "127.0.0.1:1".parse().unwrap(),
+            "node-1",
+            agent_tls,
+        )
+        .unwrap()]);
+        let node = Node {
+            metadata: ObjectMeta {
+                name: "agent-a".into(),
+                ..Default::default()
+            },
+            spec: NodeSpec {
+                capacity: Resources::default(),
+                unschedulable: false,
+            },
+            status: NodeStatus::default(),
+        };
+        let mut proxy = ServiceProxy::new();
+        let mut conditions = conditions_publisher("publish-failure", 500);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(publish_node_reports(
+            &servers,
+            Some(node),
+            &mut proxy,
+            Some(&mut conditions),
+            7_000,
+        ));
+        assert_eq!(conditions.conditions().disk_error, None);
     }
 
     #[test]
