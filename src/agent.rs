@@ -130,8 +130,9 @@ use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
     apply, plan_with_backoff, BackoffConfig, Caps, ConditionConfig, ConditionPublisher,
-    ContainerRuntime, ContainerState, ExecExecutor, ExecProbeRunner, LeaseRenewer, Op, PodLogs,
-    ProbeConfig, ProbeRunner, ProbeTracker, ProcHostSampler, RestartTracker, RunningContainer,
+    ContainerRuntime, ContainerState, ExecExecutor, ExecProbeRunner, LeaseRenewer, LogError, Op,
+    PodLogs, ProbeConfig, ProbeRunner, ProbeTracker, ProcHostSampler, RestartTracker,
+    RunningContainer, RuntimeError,
 };
 use fleetr_api::api::Error as ApiError;
 use fleetr_api::http::{At, Client, ClientError};
@@ -428,11 +429,33 @@ fn collect_metrics<R: ContainerRuntime>(
     }
 }
 
+/// Whether a log pump/reclaim failure is a local disk failure
+/// worth noting into the Node conditions sampler (fleetr#273).
+/// `Io` is a segment read/write/sync failure; `Corrupt` and `Gap`
+/// mean the on-disk segments themselves are damaged or missing,
+/// the same storage-integrity class. `BadName` is a naming
+/// problem, and `Runtime(NotFound)`/`AlreadyExists` mean the
+/// container vanished (or appeared) between listing and draining
+/// -- neither says anything about the disk, so neither notes.
+/// `Runtime(Other)` does note: in the OCI runtime adapter it
+/// wraps log-file I/O errors from `take_output` (open/metadata/
+/// seek/read of the container log file).
+fn log_error_is_disk_failure(e: &LogError) -> bool {
+    match e {
+        LogError::Io(_) | LogError::Corrupt { .. } | LogError::Gap { .. } => true,
+        LogError::BadName(_) => false,
+        LogError::Runtime(RuntimeError::Other(_)) => true,
+        LogError::Runtime(RuntimeError::NotFound(_) | RuntimeError::AlreadyExists(_)) => false,
+    }
+}
+
 /// Drain every listed container's new output into its log segments.
 fn pump_logs<R: ContainerRuntime>(state: &mut SyncState, rt: &mut R, now_ms: u64) {
     for (key, e) in state.logs.pump(rt) {
         eprintln!("fleetr agent: log pump for {key:?} failed: {e:?}");
-        state.note_disk_error(now_ms);
+        if log_error_is_disk_failure(&e) {
+            state.note_disk_error(now_ms);
+        }
     }
 }
 
@@ -446,6 +469,8 @@ fn ship_logs(state: &mut SyncState, pods: &[Pod], now_ms: u64) -> BTreeSet<Strin
     let report = state.store.ship(&labels, now_ms);
     for e in &report.errors {
         eprintln!("fleetr agent: log shipping failed: {e}");
+        // Ship errors are all local filesystem failures (reading
+        // source segments, writing the store), so all note.
         state.note_disk_error(now_ms);
     }
     report.backlog_pods
@@ -475,7 +500,9 @@ fn reclaim_logs<R: ContainerRuntime>(
     keep.insert(STORE_DIR.to_string());
     for (pod, e) in state.logs.reclaim_except(&keep) {
         eprintln!("fleetr agent: log reclaim for {pod:?} failed: {e:?}");
-        state.note_disk_error(now_ms);
+        if log_error_is_disk_failure(&e) {
+            state.note_disk_error(now_ms);
+        }
     }
 }
 
@@ -2162,6 +2189,103 @@ mod tests {
         assert_eq!(st.pending_disk_error_ms, None);
         let report = conditions.tick(7_000).expect("conditions report due");
         assert_eq!(report.disk_error_since_ms, Some(7_000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A log shipping/store failure in the tick notes a disk
+    /// error that reaches the published conditions report
+    /// (fleetr#273): the store root is a regular file, so shipping
+    /// the seeded source record cannot create its directory.
+    #[test]
+    fn ship_failure_in_tick_reaches_conditions_report() {
+        let root = log_root("ship-disk-error");
+        let source = root.join("a").join("c");
+        let mut writer = fleetr_agent::SegmentWriter::open(&source, LOG_CAPS).unwrap();
+        writer.append(b"hello\n").unwrap();
+        writer.sync().unwrap();
+        drop(writer);
+        std::fs::write(root.join(STORE_DIR), b"not a directory").unwrap();
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let pods = vec![pod("a", Some(NODE))];
+        ship_logs(&mut st, &pods, 7_000);
+        assert_eq!(st.pending_disk_error_ms, Some(7_000));
+        let mut conditions = conditions_publisher("ship-disk-error", 500);
+        note_pending_disk_error(&mut st, &mut conditions);
+        let report = conditions.tick(7_000).expect("conditions report due");
+        assert_eq!(report.disk_error_since_ms, Some(7_000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A container vanishing between listing and draining
+    /// (`Runtime(NotFound)` from `take_output`) is not a disk
+    /// failure and must not latch `disk_error_since_ms`
+    /// (fleetr#273 review). The classification of every other
+    /// variant is pinned alongside.
+    #[test]
+    fn pump_not_found_does_not_note_disk_error() {
+        /// Lists a container, then reports it gone on drain, like
+        /// the OCI runtime when the log path has vanished.
+        #[derive(Default)]
+        struct VanishedRuntime {
+            inner: FakeRuntime,
+        }
+        impl ContainerRuntime for VanishedRuntime {
+            fn start(
+                &mut self,
+                key: &ContainerKey,
+                spec: &Container,
+                host_network: bool,
+            ) -> Result<(), RuntimeError> {
+                self.inner.start(key, spec, host_network)
+            }
+            fn ensure_network(&mut self, network: Option<&PodNetwork>) -> Result<(), RuntimeError> {
+                self.inner.ensure_network(network)
+            }
+            fn stop(&mut self, key: &ContainerKey) -> Result<(), RuntimeError> {
+                self.inner.stop(key)
+            }
+            fn list(&self) -> Vec<RunningContainer> {
+                self.inner.list()
+            }
+            fn take_output(&mut self, key: &ContainerKey) -> Result<Vec<u8>, RuntimeError> {
+                Err(RuntimeError::NotFound(key.clone()))
+            }
+        }
+        let root = log_root("pump-not-found");
+        let mut st = state_with_logs(root.clone(), LOG_CAPS);
+        let mut rt = VanishedRuntime::default();
+        let spec = pod("a", Some(NODE)).spec.containers[0].clone();
+        rt.ensure_network(Some(
+            &PodNetwork::parse("10.244.0.0/24", DEFAULT_POD_MTU).unwrap(),
+        ))
+        .unwrap();
+        rt.start(&key(), &spec, false).unwrap();
+        pump_logs(&mut st, &mut rt, 7_000);
+        assert_eq!(st.pending_disk_error_ms, None);
+        // The rest of the classification, variant by variant.
+        assert!(log_error_is_disk_failure(&LogError::Io(
+            std::io::Error::from(std::io::ErrorKind::Other)
+        )));
+        assert!(log_error_is_disk_failure(&LogError::Corrupt {
+            segment: root.join("seg"),
+            pos: 0,
+        }));
+        assert!(log_error_is_disk_failure(&LogError::Gap {
+            expected: 1,
+            found: 2,
+        }));
+        assert!(log_error_is_disk_failure(&LogError::Runtime(
+            RuntimeError::Other("log file io".into())
+        )));
+        assert!(!log_error_is_disk_failure(&LogError::BadName(
+            "../evil".into()
+        )));
+        assert!(!log_error_is_disk_failure(&LogError::Runtime(
+            RuntimeError::NotFound(key())
+        )));
+        assert!(!log_error_is_disk_failure(&LogError::Runtime(
+            RuntimeError::AlreadyExists(key())
+        )));
         let _ = std::fs::remove_dir_all(&root);
     }
 
