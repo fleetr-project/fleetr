@@ -190,6 +190,17 @@ pub struct AgentConfig {
     /// true masquerades Pod traffic leaving the cluster; false still
     /// syncs the table, scoped to Pod-to-Pod with the rest dropped.
     pub nat_egress: bool,
+    /// Whether the runtime assigns bridge addresses on this host
+    /// (the slice gateway and the Service cluster-IP `/32`s): true
+    /// for the OCI runtime, false for the fake runtime
+    /// (`dev --with-agent`, `--runtime fake`), whose
+    /// `ensure_network` is a no-op and which has no bridge. When
+    /// false the agent attempts neither the gateway DNS bind nor
+    /// the cluster-IP proxy binds -- the addresses do not exist
+    /// here, so binding can only fail every tick (fleetr#287).
+    /// Ingress still binds its `0.0.0.0` port, which is how dev
+    /// serves it.
+    pub bridge_addresses: bool,
 }
 
 /// Default cluster Pod CIDR, as `fleetr server --pod-cidr`.
@@ -666,6 +677,21 @@ impl NetworkState {
             self.mismatch_ready_cleared = false;
         }
     }
+}
+
+/// The address the cluster DNS listener should bind this tick:
+/// the bridge gateway, which exists only once the bridge is
+/// ensured (`network_ready`) and only when the runtime assigns
+/// bridge addresses at all. With the fake runtime there is no
+/// gateway address on the host, so no bind is attempted
+/// (fleetr#287).
+fn dns_listen_addr(cfg: &AgentConfig, network: &NetworkState) -> Option<SocketAddr> {
+    if !cfg.bridge_addresses || !network.network_ready() {
+        return None;
+    }
+    network
+        .slice()
+        .map(|net| SocketAddr::from((net.gateway, 53)))
 }
 
 /// Why the slice disagrees with a live container, if it does: a running
@@ -1589,6 +1615,8 @@ pub async fn run_until<R: ContainerRuntime>(
     // listener (fleetr#245).
     let activity = std::sync::Arc::new(ActivityTracker::new());
     let mut proxy = ServiceProxy::with_shared(activity.clone(), indicators.clone());
+    // Fake runtime: no bridge, so no cluster-IP binds (fleetr#287).
+    proxy.set_bind_listeners(cfg.bridge_addresses);
     let mut dns = ClusterDns::new();
     // Node conditions (disk error, memory pressure) for
     // evacuation risk scoring (fleetr-agent#27), published into
@@ -1713,13 +1741,7 @@ pub async fn run_until<R: ContainerRuntime>(
             network.network_ready(),
             &mut proxy,
             &mut dns,
-            // The DNS listener binds the bridge gateway, which exists
-            // only once the bridge is ensured (network_ready).
-            network
-                .network_ready()
-                .then(|| network.slice())
-                .flatten()
-                .map(|net| std::net::SocketAddr::from((net.gateway, 53))),
+            dns_listen_addr(&cfg, &network),
             &mut ingress,
             &mut conditions,
             now,
@@ -2751,6 +2773,7 @@ mod tests {
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
+            bridge_addresses: true,
         };
         let mut rt = FakeRuntime::default();
         rt.ensure_network(Some(
@@ -3202,6 +3225,7 @@ mod tests {
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
+            bridge_addresses: true,
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         let mut fake = FakeRuntime::default();
@@ -3524,6 +3548,7 @@ mod tests {
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: false,
+            bridge_addresses: true,
         };
         let mut fake = FakeRuntime::default();
         // --no-nat-egress still syncs, with nat_enabled=false.
@@ -3676,6 +3701,7 @@ mod tests {
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
+            bridge_addresses: true,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
@@ -4111,6 +4137,7 @@ mod tests {
             pod_cidr: DEFAULT_POD_CIDR.into(),
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
+            bridge_addresses: true,
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         let mut fake = FakeRuntime::default();
@@ -4247,5 +4274,49 @@ mod tests {
         assert_eq!(got, b"aping");
         ingress.clear();
         proxy.clear();
+    }
+
+    /// fleetr#287: the DNS gateway bind is attempted only when the
+    /// runtime assigns bridge addresses and the bridge is ensured;
+    /// the fake runtime (`dev --with-agent`) never attempts it, so
+    /// dev produces no per-tick bind failure.
+    #[test]
+    fn dns_listen_addr_needs_bridge_addresses_and_ready_network() {
+        let mut cfg = AgentConfig {
+            node: NODE.into(),
+            servers: Vec::new(),
+            capacity: Resources {
+                cpu_millis: 1_000,
+                memory_bytes: 1_000_000,
+            },
+            tick: Duration::from_millis(200),
+            lease_ttl: Duration::from_millis(3_000),
+            log_dir: log_root("dns-addr"),
+            log_addr: "127.0.0.1:0".parse().unwrap(),
+            pod_mtu: DEFAULT_POD_MTU,
+            ingress_port: 0,
+            ingress_tls_port: 0,
+            ingress_tls_certs: Vec::new(),
+            node_address: None,
+            pod_cidr: DEFAULT_POD_CIDR.into(),
+            service_cidr: DEFAULT_SERVICE_CIDR.into(),
+            nat_egress: true,
+            bridge_addresses: true,
+        };
+        let mut network = NetworkState::default();
+        assert_eq!(dns_listen_addr(&cfg, &network), None, "no slice yet");
+        network.learn_slice(Some("10.244.0.0/24"), DEFAULT_POD_MTU);
+        assert!(network.network_ready());
+        assert_eq!(
+            dns_listen_addr(&cfg, &network),
+            Some("10.244.0.1:53".parse().unwrap()),
+            "real runtime binds the ensured gateway"
+        );
+        cfg.bridge_addresses = false;
+        assert_eq!(
+            dns_listen_addr(&cfg, &network),
+            None,
+            "fake runtime attempts no gateway bind"
+        );
     }
 }

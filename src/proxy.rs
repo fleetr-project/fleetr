@@ -482,7 +482,14 @@ pub struct ServiceProxy {
     /// would bury the transition that matters.
     sync_error: Option<String>,
     /// Last bind failure per listen address, logged on change only.
+    /// Kept across `clear()` so a repeated identical failure stays
+    /// one line until it changes or a bind succeeds (fleetr#287).
     bind_errors: BTreeMap<SocketAddr, String>,
+    /// Whether cluster-IP listeners may bind at all. False when the
+    /// runtime provides no bridge addresses (the fake runtime in
+    /// `dev --with-agent` / `--runtime fake`): the cluster IPs are
+    /// not local, so every bind would fail (fleetr#287).
+    bind_listeners: bool,
     /// Listen addresses currently refusing for lack of a ready endpoint,
     /// so entering/leaving that state is logged once, not per connection.
     refusing: BTreeSet<SocketAddr>,
@@ -521,11 +528,19 @@ impl ServiceProxy {
             last_published: None,
             sync_error: None,
             bind_errors: BTreeMap::new(),
+            bind_listeners: true,
             refusing: BTreeSet::new(),
             held: Arc::new(Mutex::new(BTreeMap::new())),
             wake_hold_cap: WAKE_HOLD_CAP,
             max_held: MAX_HELD_PER_SERVICE,
         }
+    }
+
+    /// Enable or disable binding cluster-IP listeners (see the
+    /// `bind_listeners` field). Disabling closes any bound listener
+    /// on the next reconcile.
+    pub fn set_bind_listeners(&mut self, bind: bool) {
+        self.bind_listeners = bind;
     }
 
     /// The shared activity tracker.
@@ -569,7 +584,10 @@ impl ServiceProxy {
         for (_, listener) in std::mem::take(&mut self.listeners) {
             listener.task.abort();
         }
-        self.bind_errors.clear();
+        // `bind_errors` deliberately survives, like the DNS
+        // listener's: resetting it would re-log an identical
+        // failure after every fence (fleetr#287). Stale addresses
+        // are pruned by the next reconcile's retain.
         self.refusing.clear();
         self.activity.clear();
         self.last_published = None;
@@ -602,6 +620,16 @@ impl ServiceProxy {
         rt: &mut R,
         now_ms: u64,
     ) {
+        if !self.bind_listeners {
+            // No bridge addresses on this host (fake runtime): do
+            // not attempt binds that can only fail, and report no
+            // proxied Services (fleetr#287).
+            for (_, listener) in std::mem::take(&mut self.listeners) {
+                listener.task.abort();
+            }
+            self.activity.sync_reporting(&BTreeSet::new(), now_ms);
+            return;
+        }
         let desired = desired_listeners(node, services, deployments);
         let cluster_ips: BTreeSet<Ipv4Addr> = desired
             .keys()
@@ -1903,5 +1931,48 @@ mod tests {
             .await;
         assert_eq!(fetch(addr).await, "web");
         assert_eq!(totals(&indicators), (3, 2));
+    }
+
+    /// fleetr#287: with listener binding disabled (fake runtime, no
+    /// bridge addresses) reconcile binds nothing and records no
+    /// bind error, however often it runs; re-enabling binds again.
+    /// And `clear()` keeps `bind_errors`, so an identical failure
+    /// after a fence does not log a second time.
+    #[tokio::test]
+    async fn disabled_binding_attempts_no_listener_and_clear_keeps_bind_errors() {
+        let a = backend("127.0.0.1", 0, "a").await;
+        let occupier = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = occupier.local_addr().unwrap().port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+        let svc = service_to(listen, &[("web-0", a)]);
+        let mut rt = FakeRuntime::default();
+
+        let mut proxy = ServiceProxy::new();
+        proxy.set_bind_listeners(false);
+        for _ in 0..3 {
+            proxy
+                .reconcile(NODE, std::slice::from_ref(&svc), &[], &mut rt)
+                .await;
+        }
+        assert!(proxy.listeners.is_empty(), "no bind attempted");
+        assert!(proxy.bind_errors.is_empty(), "no failure to log");
+
+        // Enabled against the occupied port: one recorded failure,
+        // kept across clear().
+        proxy.set_bind_listeners(true);
+        proxy
+            .reconcile(NODE, std::slice::from_ref(&svc), &[], &mut rt)
+            .await;
+        assert!(proxy.bind_errors.contains_key(&addr));
+        proxy.clear();
+        assert!(
+            proxy.bind_errors.contains_key(&addr),
+            "clear must not forget the failure (log-once)"
+        );
+        // The port frees up: the next tick binds and serves.
+        drop(occupier);
+        proxy.reconcile(NODE, &[svc], &[], &mut rt).await;
+        assert_eq!(fetch(addr).await, "a");
+        assert!(!proxy.bind_errors.contains_key(&addr));
     }
 }

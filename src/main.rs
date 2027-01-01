@@ -638,6 +638,9 @@ async fn main() {
                 pod_cidr: a.pod_cidr,
                 service_cidr: a.service_cidr,
                 nat_egress: !a.no_nat_egress,
+                // Only the OCI runtime creates the bridge whose
+                // gateway/cluster IPs the agent binds (fleetr#287).
+                bridge_addresses: matches!(a.runtime, RuntimeKind::Oci),
             };
             // Poll the leaf file alongside the agent loop so a renewal
             // written by `fleetr pki issue` is hot-swapped without a

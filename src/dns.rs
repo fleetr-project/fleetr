@@ -182,9 +182,12 @@ pub struct ClusterDns {
     /// agent; port 0 in tests) and the tasks serving it. A different
     /// requested address (a new slice) rebinds.
     bound: Option<(SocketAddr, SocketAddr, Vec<JoinHandle<()>>)>,
-    /// Last bind failure, logged on change only, like the proxy's: the
-    /// tick retries every few hundred milliseconds.
-    bind_error: Option<String>,
+    /// Last bind failure (address and message), logged on change
+    /// only, like the proxy's: the tick retries every few hundred
+    /// milliseconds. Kept across `clear()` so a repeated identical
+    /// failure stays one line until the error changes or a bind
+    /// succeeds (fleetr#287).
+    bind_error: Option<(SocketAddr, String)>,
 }
 
 impl ClusterDns {
@@ -207,7 +210,19 @@ impl ClusterDns {
                 task.abort();
             }
         }
-        self.bind_error = None;
+        // `bind_error` deliberately survives: `reconcile` clears
+        // before every rebind attempt, and resetting it here made
+        // the identical failure log again every tick (fleetr#287).
+    }
+
+    /// Record a bind failure; true when it should be logged (first
+    /// failure, or the address/message changed since the last one).
+    fn note_bind_failure(&mut self, addr: SocketAddr, message: String) -> bool {
+        if self.bind_error.as_ref() == Some(&(addr, message.clone())) {
+            return false;
+        }
+        self.bind_error = Some((addr, message));
+        true
     }
 
     /// One reconcile pass: replace the zone with the live Service set
@@ -239,12 +254,11 @@ impl ClusterDns {
             }
             Err(e) => {
                 let message = e.to_string();
-                if self.bind_error.as_deref() != Some(&message) {
+                if self.note_bind_failure(addr, message.clone()) {
                     eprintln!(
                         "fleetr agent: cluster DNS cannot bind {addr}: {message}; \
                          retrying on the next tick"
                     );
-                    self.bind_error = Some(message);
                 }
             }
         }
@@ -568,5 +582,39 @@ mod tests {
             assert_eq!(rcode(&udp_query(addr, "web").await), RCODE_NOERROR);
         }
         dns.clear();
+    }
+
+    /// fleetr#287: a repeated identical bind failure logs once, even
+    /// though `reconcile` clears before every attempt; a changed
+    /// address or message logs again, and a successful bind (which
+    /// takes `bind_error`) re-arms the log.
+    #[test]
+    fn repeated_identical_bind_failure_logs_once_across_clear() {
+        let mut dns = ClusterDns::new();
+        let addr: SocketAddr = "10.244.0.1:53".parse().unwrap();
+        let msg = "Can't assign requested address (os error 49)".to_string();
+        assert!(
+            dns.note_bind_failure(addr, msg.clone()),
+            "first failure logs"
+        );
+        dns.clear();
+        assert!(
+            !dns.note_bind_failure(addr, msg.clone()),
+            "identical failure after clear stays quiet"
+        );
+        assert!(
+            dns.note_bind_failure("10.244.1.1:53".parse().unwrap(), msg.clone()),
+            "a new slice gateway is a new failure"
+        );
+        assert!(
+            dns.note_bind_failure(
+                "10.244.1.1:53".parse().unwrap(),
+                "Permission denied (os error 13)".into()
+            ),
+            "a changed error logs again"
+        );
+        // A successful bind takes the error, so the next failure logs.
+        assert!(dns.bind_error.take().is_some());
+        assert!(dns.note_bind_failure(addr, msg));
     }
 }

@@ -668,6 +668,9 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 pod_cidr: agent::DEFAULT_POD_CIDR.into(),
                 service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),
                 nat_egress: true,
+                // Fake runtime: no bridge addresses to bind
+                // (fleetr#287).
+                bridge_addresses: false,
             };
             let binding = if node == AGENT {
                 None

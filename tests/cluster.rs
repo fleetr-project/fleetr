@@ -156,6 +156,9 @@ impl Cluster {
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
             service_cidr: self.service_cidr.clone(),
             nat_egress: true,
+            // The test service CIDR is loopback, so cluster-IP
+            // proxy binds succeed without a bridge (fleetr#287).
+            bridge_addresses: true,
         };
         tokio::spawn(agent::run(
             cfg,
