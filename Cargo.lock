@@ -1208,7 +1208,7 @@ source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#15113
 [[package]]
 name = "fleetr-pki"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#572a9f1cd5f9e0c86e465e40a5990f3041b04b70"
+source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#5537567ab1f9ffbb5471d3edd7839c66b8811cd9"
 dependencies = [
  "pem",
  "pkcs8",
