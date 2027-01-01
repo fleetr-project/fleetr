@@ -58,32 +58,16 @@ fn leaf_path(dir: &Path, identity: &str) -> io::Result<std::path::PathBuf> {
     Ok(dir.join(format!("{identity}.leaf")))
 }
 
-/// Serialize a leaf in the pre-PEM bundle format: not_after unix seconds
-/// (u64 BE), then length-prefixed identity, certificate and key.
+/// Decode the pre-PEM bundle format: not_after unix seconds (u64 BE), then
+/// length-prefixed (u32 BE) identity, certificate and key. The format stored
+/// no serial or usage; a decoded leaf reports serial 0 and [`Usage::Peer`],
+/// which is what `pki init` issued when it wrote bundles.
 ///
-/// shortcut: only kept so credential directories written before the PEM format
-/// still load through [`read_leaf`]; nothing writes this format any more.
-/// Revisit (delete) once no deployed directory predates the PEM format.
-pub fn encode_leaf(leaf: &Leaf) -> Vec<u8> {
-    let secs = leaf
-        .not_after
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mut out = secs.to_be_bytes().to_vec();
-    for part in [
-        leaf.identity.as_bytes(),
-        leaf.cert.as_ref(),
-        leaf.key.secret_pkcs8_der(),
-    ] {
-        out.extend((part.len() as u32).to_be_bytes());
-        out.extend(part);
-    }
-    out
-}
-
-/// Decode the pre-PEM bundle format written by [`encode_leaf`]. The format
-/// stored no serial or usage; a decoded leaf reports serial 0 and
-/// [`Usage::Peer`], which is what `pki init` issued when it wrote bundles.
+/// shortcut: decode-only. Nothing writes this format any more and there is
+/// deliberately no encoder, so no caller can start writing it again; this
+/// decoder exists only so credential directories written before the PEM
+/// format still load through [`read_leaf`]. Delete it (and the `read_leaf`
+/// fallback) once no deployed directory predates the PEM format.
 pub fn decode_leaf(b: &[u8]) -> io::Result<Leaf> {
     let secs = u64::from_be_bytes(
         b.get(..8)
@@ -203,8 +187,8 @@ pub fn read_ca_key_with(dir: &Path, passphrase: Option<&[u8]>) -> io::Result<Ca>
 }
 
 fn parse_leaf(bytes: &[u8]) -> io::Result<Leaf> {
-    // Current format is PEM text; fall back to the pre-PEM binary bundle so
-    // older credential directories keep working (see `encode_leaf`).
+    // Current format is PEM text; fall back to the decode-only pre-PEM
+    // binary bundle so older credential directories keep working.
     if let Ok(text) = std::str::from_utf8(bytes) {
         if let Ok(leaf) = Leaf::from_pem(text) {
             return Ok(leaf);
@@ -437,24 +421,36 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// A pre-PEM leaf bundle as literal bytes, written out by hand from the
+    /// documented layout (not produced by any encoder — there is none), so
+    /// the decoder's contract with already-deployed directories is pinned
+    /// independently: not_after 1893456000 (u64 BE), then length-prefixed
+    /// identity "node-1", certificate bytes and key bytes.
+    const LEGACY_LEAF: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x70, 0xdb, 0xd8, 0x80, // not_after secs
+        0x00, 0x00, 0x00, 0x06, b'n', b'o', b'd', b'e', b'-', b'1', // identity
+        0x00, 0x00, 0x00, 0x05, 0x30, 0x03, 0x02, 0x01, 0x05, // certificate
+        0x00, 0x00, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04, // key
+    ];
+
     #[test]
-    fn legacy_leaf_bundle_round_trips_and_rejects_truncation_and_trailing_bytes() {
-        let now = SystemTime::now();
-        let ca = Ca::generate("t", now, Duration::from_secs(3600)).unwrap();
-        let leaf = ca.issue("node-1", now, Duration::from_secs(600)).unwrap();
-        let bytes = encode_leaf(&leaf);
-        let back = decode_leaf(&bytes).unwrap();
+    fn legacy_leaf_bundle_decodes_the_literal_fixture_and_rejects_bad_lengths() {
+        let back = decode_leaf(LEGACY_LEAF).unwrap();
         assert_eq!(back.identity, "node-1");
-        assert_eq!(back.cert, leaf.cert);
-        assert_eq!(back.key.secret_pkcs8_der(), leaf.key.secret_pkcs8_der());
-        let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        assert_eq!(secs(back.not_after), secs(leaf.not_after));
-        for cut in 0..bytes.len() {
-            assert!(decode_leaf(&bytes[..cut]).is_err(), "cut at {cut}");
+        assert_eq!(back.serial, 0, "the bundle stored no serial");
+        assert_eq!(back.usage, Usage::Peer, "the bundle stored no usage");
+        assert_eq!(back.cert.as_ref(), &[0x30, 0x03, 0x02, 0x01, 0x05]);
+        assert_eq!(back.key.secret_pkcs8_der(), &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            back.not_after.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_893_456_000
+        );
+        for cut in 0..LEGACY_LEAF.len() {
+            assert!(decode_leaf(&LEGACY_LEAF[..cut]).is_err(), "cut at {cut}");
         }
-        let mut long = bytes.clone();
+        let mut long = LEGACY_LEAF.to_vec();
         long.push(0);
-        assert!(decode_leaf(&long).is_err());
+        assert!(decode_leaf(&long).is_err(), "trailing bytes are rejected");
     }
 
     #[test]
@@ -533,14 +529,13 @@ mod tests {
     fn read_leaf_still_loads_a_pre_pem_bundle() {
         let dir = temp_dir("legacy");
         std::fs::create_dir_all(&dir).unwrap();
-        let now = SystemTime::now();
-        let ca = Ca::generate("t", now, Duration::from_secs(3600)).unwrap();
-        let leaf = ca.issue("node-1", now, Duration::from_secs(600)).unwrap();
-        std::fs::write(dir.join("node-1.leaf"), encode_leaf(&leaf)).unwrap();
+        std::fs::write(dir.join("node-1.leaf"), LEGACY_LEAF).unwrap();
         let back = read_leaf(&dir, "node-1").unwrap();
         assert_eq!(back.identity, "node-1");
-        assert_eq!(back.cert, leaf.cert);
-        assert_eq!(back.key.secret_pkcs8_der(), leaf.key.secret_pkcs8_der());
+        assert_eq!(back.serial, 0);
+        assert_eq!(back.usage, Usage::Peer);
+        assert_eq!(back.cert.as_ref(), &[0x30, 0x03, 0x02, 0x01, 0x05]);
+        assert_eq!(back.key.secret_pkcs8_der(), &[0x01, 0x02, 0x03, 0x04]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
