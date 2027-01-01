@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "fleetr-ctrl"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#951703b1892740706c35fe25df122feffe4165b7"
+source = "git+https://github.com/fleetr-project/fleetr-ctrl?branch=main#617844852004654056542b8c4c52d678c2c210e9"
 dependencies = [
  "fleetr-api",
  "fleetr-sched",

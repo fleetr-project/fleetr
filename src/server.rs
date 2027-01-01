@@ -1194,6 +1194,10 @@ async fn control_loop(
             evacuation.as_mut(),
             &mut rollout,
             &indicators,
+            // No data-plane replica reporter yet (fleetr#300):
+            // empty reports write no Volume status, preserving
+            // the volume_ready fallback until the reporter lands.
+            &controller::NoVolumeReports,
         )
         .await
         {
