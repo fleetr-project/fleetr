@@ -23,8 +23,10 @@
 //! - Restart recovery reloads the committed segments into a
 //!   [`fleetr_logs::Ring`] and calls [`Aggregator::restore`] with the
 //!   persisted gaps; contradictory state (a lost segment file, an
-//!   unaccounted hole) refuses the stream with an error instead of
-//!   acking sequences that were never stored.
+//!   unaccounted hole, a present but corrupt `aggregator.json`)
+//!   refuses the stream with an error instead of acking sequences
+//!   that were never stored or deleting acked segments as orphans.
+//!   Only a missing commit means a fresh stream.
 //! - Retention is size + age over sealed segments, prefix-only, the
 //!   active segment kept, as in the node store; dropping a segment
 //!   drops its index entry with it and rebuilds the in-memory
@@ -323,10 +325,7 @@ impl AggregatorStore {
     /// protocol core. Contradictory state is an error, never a guess.
     fn load_stream(&self, pod: &str, container: &str) -> Result<StreamAgg, String> {
         let dir = self.stream_dir(pod, container);
-        let commit: StreamCommit = std::fs::read(dir.join("aggregator.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let commit = load_commit(&dir, pod, container)?;
         // Reconcile: files with no committed entry are uncommitted
         // appends or retention orphans; committed files may carry an
         // uncommitted tail past the entry size.
@@ -404,11 +403,7 @@ impl AggregatorStore {
                     continue;
                 }
             }
-            let commit: StreamCommit =
-                std::fs::read(self.stream_dir(&pod, &container).join("aggregator.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or_default();
+            let commit = load_commit(&self.stream_dir(&pod, &container), &pod, &container)?;
             for entry in &commit.entries {
                 index.add(IndexEntry {
                     pod: pod.clone(),
@@ -497,6 +492,29 @@ fn subdirs(root: &Path) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// Load the committed index/gaps for one stream. A missing commit is
+/// a fresh stream (nothing acked yet, so any segment files are
+/// uncommitted orphans for reconciliation). A present but unreadable
+/// or unparseable commit is an error: defaulting it to empty would
+/// delete the acked segments as orphans and re-ack stored sequences
+/// as new, so the stream is refused and its files left untouched.
+fn load_commit(dir: &Path, pod: &str, container: &str) -> Result<StreamCommit, String> {
+    let path = dir.join("aggregator.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "aggregator commit {} for {pod}/{container} is corrupt: {e}",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StreamCommit::default()),
+        Err(e) => Err(format!(
+            "aggregator commit {} for {pod}/{container} is unreadable: {e}",
+            path.display()
+        )),
+    }
 }
 
 /// Commit `aggregator.json` atomically: tmp file, sync, rename, so a
@@ -1195,6 +1213,50 @@ mod tests {
             stored_payloads(&store),
             vec![b"one\n".to_vec(), b"two\n".to_vec()]
         );
+    }
+
+    #[test]
+    fn corrupt_commit_refuses_stream_and_keeps_segments() {
+        let root = tmp("corrupt-commit");
+        let message = batch(0, &[b"one\n", b"two\n"], 1_000);
+        {
+            let store = AggregatorStore::new(&root, DEFAULT_CAPS);
+            store.receive(&message, &BTreeMap::new(), 2_000).unwrap();
+        }
+        let dir = root.join("web-0").join("main");
+        let segments_before: Vec<(PathBuf, Vec<u8>)> = segment_files(&dir)
+            .into_iter()
+            .map(|(_, path)| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        assert!(!segments_before.is_empty());
+        // The commit file is present but no longer parses. Treating
+        // it as an empty commit would delete the acked segments as
+        // orphans and re-ack seq 0..=1 as newly stored.
+        std::fs::write(dir.join("aggregator.json"), b"not json").unwrap();
+        let store = AggregatorStore::new(&root, DEFAULT_CAPS);
+        let err = store
+            .receive(&message, &BTreeMap::new(), 3_000)
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "unexpected error: {err}");
+        // Query must refuse too, not silently answer with no records.
+        let err = store
+            .query(&Query {
+                pod: Some("web-0".into()),
+                ..Query::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("corrupt"), "unexpected error: {err}");
+        for (path, bytes) in &segments_before {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                bytes,
+                "segment {} must survive a corrupt commit",
+                path.display()
+            );
+        }
     }
 
     #[tokio::test]
