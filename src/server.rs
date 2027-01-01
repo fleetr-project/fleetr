@@ -86,6 +86,18 @@ pub struct NodeConfig {
     /// in explicitly. Set the same value on every server:
     /// whichever node leads decides.
     pub evacuate: bool,
+    /// Cluster log aggregator listener (fleetr#293): when set, this
+    /// server accepts shipped log batches on the address and stores
+    /// them under `<data_dir>/log-aggregator`. `None` (the default)
+    /// runs no aggregator; agents ship only to configured endpoints.
+    pub log_aggregator: Option<LogAggregatorConfig>,
+}
+
+/// Where and how much the log aggregator on this server stores.
+#[derive(Debug, Clone, Copy)]
+pub struct LogAggregatorConfig {
+    pub addr: SocketAddr,
+    pub caps: crate::log_aggregator::AggregatorCaps,
 }
 
 impl NodeConfig {
@@ -104,6 +116,7 @@ impl NodeConfig {
             service_network: ServiceCidrConfig::default(),
             raft_heal: false,
             evacuate: false,
+            log_aggregator: None,
         }
     }
 }
@@ -736,6 +749,8 @@ pub struct Running {
     pub id: NodeId,
     pub api_addr: SocketAddr,
     pub peer_addr: SocketAddr,
+    /// Bound log aggregator address, when configured (fleetr#293).
+    pub log_aggregator_addr: Option<SocketAddr>,
     leader: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     server: Arc<Server>,
@@ -961,10 +976,27 @@ pub async fn start_with(
         cfg.service_network,
         cfg.evacuate,
     )));
+    // Cluster log aggregator (fleetr#293): agents ship node-store
+    // records here over mTLS; segments persist under the data dir.
+    let mut log_aggregator_addr = None;
+    if let Some(agg) = cfg.log_aggregator {
+        let listener = TcpListener::bind(agg.addr).await?;
+        log_aggregator_addr = listener.local_addr().ok();
+        let store = Arc::new(crate::log_aggregator::AggregatorStore::new(
+            cfg.data_dir.join("log-aggregator"),
+            agg.caps,
+        ));
+        tasks.push(tokio::spawn(crate::log_aggregator::serve(
+            listener,
+            tls.server.clone(),
+            store,
+        )));
+    }
     Ok(Running {
         id: cfg.id,
         api_addr,
         peer_addr,
+        log_aggregator_addr,
         leader,
         stopped,
         server,
@@ -1756,6 +1788,7 @@ mod tests {
             id: 1,
             api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            log_aggregator_addr: None,
             leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             server: Server::new(fleetr_api::api::Api::new()),

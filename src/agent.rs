@@ -212,6 +212,10 @@ pub struct AgentConfig {
     /// Ingress still binds its `0.0.0.0` port, which is how dev
     /// serves it.
     pub bridge_addresses: bool,
+    /// Cluster log aggregator endpoints as (address, certificate
+    /// identity), tried in order (fleetr#293); empty disables
+    /// shipping, and stored logs then live only on this Node.
+    pub log_aggregators: Vec<(SocketAddr, String)>,
 }
 
 /// Default cluster Pod CIDR, as `fleetr server --pod-cidr`.
@@ -1614,6 +1618,32 @@ pub async fn run_until<R: ContainerRuntime>(
             (None, None)
         }
     };
+    // Cluster log shipping (fleetr#293): its own task, bounded per
+    // pass, so a slow or dead aggregator never blocks the tick that
+    // pumps container output. The node store's retention is the
+    // backpressure while shipping falls behind.
+    let ship_task = if cfg.log_aggregators.is_empty() {
+        None
+    } else {
+        let (log_dir, endpoints, client_tls, tick) = (
+            cfg.log_dir.clone(),
+            cfg.log_aggregators.clone(),
+            tls.client.clone(),
+            cfg.tick,
+        );
+        Some(tokio::spawn(async move {
+            let mut every = tokio::time::interval(tick);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let report =
+                    crate::log_aggregator::ship_once(&log_dir, &endpoints, &client_tls, 4).await;
+                for e in &report.errors {
+                    eprintln!("fleetr agent: log aggregator shipping failed: {e}");
+                }
+            }
+        }))
+    };
     let clients: Vec<Client> = cfg
         .servers
         .iter()
@@ -1693,6 +1723,9 @@ pub async fn run_until<R: ContainerRuntime>(
             }
             _ = &mut stop => {
                 if let Some(task) = &log_task {
+                    task.abort();
+                }
+                if let Some(task) = &ship_task {
                     task.abort();
                 }
                 proxy.clear();
@@ -2806,6 +2839,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let mut rt = FakeRuntime::default();
         rt.ensure_network(Some(
@@ -3258,6 +3292,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let servers = Servers(vec![Client::new(addr, "node-1", agent_tls).unwrap()]);
         let mut fake = FakeRuntime::default();
@@ -3581,6 +3616,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: false,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let mut fake = FakeRuntime::default();
         // --no-nat-egress still syncs, with nat_enabled=false.
@@ -3734,6 +3770,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         // The container is already running, so one pass must report it.
@@ -4170,6 +4207,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let clients = vec![Client::new(addr, "node-1", agent_tls).unwrap()];
         let mut fake = FakeRuntime::default();
@@ -4334,6 +4372,7 @@ mod tests {
             service_cidr: DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         let mut network = NetworkState::default();
         assert_eq!(dns_listen_addr(&cfg, &network), None, "no slice yet");

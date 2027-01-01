@@ -13,6 +13,7 @@
 //! - [`checkpoint_transfer`]: checkpoint-image transfer between hosts (fleetr#286).
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - [`log_store`]: the node-local log store and its shipper (fleetr#144).
+//! - [`log_aggregator`]: the cluster log aggregator and node-store shipper (fleetr#293).
 //! - [`metrics`]: agent-side Pod/Node metrics collection and the top query (fleetr#146, fleetr#147).
 //! - [`migration_agent`]: agent-shell migration executor with durable dedupe (fleetr#291).
 //! - `oci_runtime` (Linux only): the agent's container runtime on `fleetr-runtime`.
@@ -28,6 +29,7 @@ pub mod dev;
 pub mod dns;
 pub mod indicators;
 pub mod ingress;
+pub mod log_aggregator;
 pub mod log_store;
 pub mod logs;
 pub mod metrics;

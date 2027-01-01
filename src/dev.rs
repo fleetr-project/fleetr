@@ -671,6 +671,7 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
                 // Fake runtime: no bridge addresses to bind
                 // (fleetr#287).
                 bridge_addresses: false,
+                log_aggregators: Vec::new(),
             };
             let binding = if node == AGENT {
                 None
