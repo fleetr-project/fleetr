@@ -51,18 +51,27 @@
 //! an [`IndicatorSource`] measurement into the verdict input
 //! reconcile rule 9 consumes, and persists the returned
 //! `RollbackState` across passes so a decided rollback emits
-//! exactly one action per rollout. Like the evacuation latch it is
-//! in-memory only and resets on leadership loss: a new leader has
-//! no previous template recorded, so it cannot roll back a rollout
-//! that started under the old leader (it records the current
-//! template as the baseline for the next change). Persisting it
-//! would need a status field on the Deployment, which is a
-//! fleetr-api change, not this wiring.
+//! exactly one action per rollout. Unlike the evacuation latch,
+//! the tracked rollout record also persists in the Deployment's
+//! `status.rollback` (fleetr-api#149, fleetr#279): the leader
+//! writes it back whenever it changes (a status-only CAS write,
+//! folded into the reconcile status write when one is already
+//! planned for the same Deployment; only Deployments declaring
+//! an analysis rule, or already carrying a record, persist one),
+//! and a leader that first sees a Deployment seeds its record
+//! from that status, so a rollout
+//! started under a previous leader can still be rolled back. A
+//! status value that fails to convert (wrong incarnation, state
+//! recorded for another rollout revision, malformed breach list)
+//! is treated as absent: the current template becomes the
+//! baseline, exactly the pre-persistence behavior, never a crash
+//! or a spurious rollback.
 
 use fleetr_api::http::{Client, ClientError};
 use fleetr_api::types::{
-    lowest_free_cluster_ip, parse_ipv4_cidr, AnalysisSpec, Deployment, DeploymentStatus, Endpoint,
-    Ingress, Kind, Lease, Node, Pod, PodTemplate, Service, Volume, VolumeClaim,
+    lowest_free_cluster_ip, parse_ipv4_cidr, AnalysisSpec, Deployment, DeploymentRollbackStatus,
+    DeploymentStatus, Endpoint, Ingress, Kind, Lease, Node, Pod, PodTemplate, Service, Volume,
+    VolumeClaim, MAX_ROLLBACK_BREACH_TIMES,
 };
 use fleetr_ctrl::{
     plan_evacuation, plan_volumes, reconcile_with_analysis, risk_score, Action, AnalysisVerdict,
@@ -207,6 +216,20 @@ pub enum Step {
     UpdateDeploymentStatus {
         name: String,
         status: DeploymentStatus,
+    },
+    /// Persist the tracked rollout record into the Deployment's
+    /// `status.rollback` (fleetr#279), preserving the rest of the
+    /// listed status. Planned only when the record differs from
+    /// the listed status (no churn when unchanged) and no other
+    /// step this pass already writes the same Deployment object:
+    /// it folds into a planned `UpdateDeploymentStatus` instead,
+    /// and defers past a `RollbackDeployment` spec write, whose
+    /// CAS expectation it would otherwise share -- and whose
+    /// exactly-once latch must not be persisted as emitted before
+    /// the spec write itself lands.
+    UpdateDeploymentRollbackStatus {
+        name: String,
+        rollback: DeploymentRollbackStatus,
     },
     /// Write a Service's status: its cluster IP (allocated in this pass
     /// when it had none) and its recomputed endpoint set.
@@ -427,7 +450,7 @@ fn plan_pass_with_rollout(
     pod_network: &PodCidrConfig,
     service_network: &ServiceCidrConfig,
     evacuation: Option<&mut Evacuation>,
-    rollout: Option<&mut RolloutAnalysis>,
+    mut rollout: Option<&mut RolloutAnalysis>,
 ) -> Vec<Step> {
     // Slice assignment rides along with every pass, ahead of reconcile:
     // a Node without a slice stays NotReady and unschedulable, so letting
@@ -449,7 +472,7 @@ fn plan_pass_with_rollout(
     let mut reconcile_steps = Vec::new();
     let mut status_steps = Vec::new();
     let (actions, next_analysis) = reconcile_with_analysis(s);
-    if let Some(rollout) = rollout {
+    if let Some(rollout) = &mut rollout {
         rollout.absorb(next_analysis);
     }
     for a in actions {
@@ -514,6 +537,59 @@ fn plan_pass_with_rollout(
                 name: mv.pod.clone(),
                 from_node: mv.from_node.clone(),
                 risk_score: mv.risk_score,
+            });
+        }
+    }
+    // Persist changed rollout records (fleetr#279). This rides
+    // along even while reconcile churns -- a breach accumulating
+    // during a rollout must reach status before leadership can
+    // move -- except past a rollback spec write for the same
+    // Deployment (see the step docs). When the reconcile status
+    // write for the Deployment will emit this pass, the record
+    // folds into it instead of planning a second write to the
+    // same object at the same listed resourceVersion.
+    if let Some(rollout) = rollout {
+        for d in &s.deployments {
+            // Only Deployments that declare an analysis rule --
+            // or already carry a record, which must stay current
+            // if the rule is removed and later re-declared --
+            // persist one. Writing a baseline template copy into
+            // every Deployment's status would be churn for
+            // Deployments that never opted in.
+            let opted_in = d
+                .spec
+                .rollout
+                .as_ref()
+                .and_then(|r| r.analysis.as_ref())
+                .is_some();
+            if !opted_in && d.status.rollback.is_none() {
+                continue;
+            }
+            let Some(desired) = rollout.persisted(&d.metadata.name) else {
+                continue;
+            };
+            if d.status.rollback.as_ref() == Some(&desired) {
+                continue; // unchanged: no write, no churn
+            }
+            if reconcile_steps.iter().any(|step| {
+                matches!(step, Step::RollbackDeployment { name, .. } if name == &d.metadata.name)
+            }) {
+                continue; // deferred to a later pass (see above)
+            }
+            if reconcile_steps.is_empty() {
+                if let Some(Step::UpdateDeploymentStatus { status, .. }) =
+                    status_steps.iter_mut().find(|step| {
+                        matches!(step, Step::UpdateDeploymentStatus { name, .. }
+                            if name == &d.metadata.name)
+                    })
+                {
+                    status.rollback = Some(desired);
+                    continue;
+                }
+            }
+            steps.push(Step::UpdateDeploymentRollbackStatus {
+                name: d.metadata.name.clone(),
+                rollback: desired,
             });
         }
     }
@@ -967,9 +1043,11 @@ struct TrackedRollout {
 
 /// The rollout-analysis wiring's across-pass state (fleetr#233):
 /// per-Deployment rollout revision, previous template and
-/// `RollbackState`. In-memory only (see the module docs); the
-/// control loop owns one while this server leads and resets it on
-/// leadership loss.
+/// `RollbackState`. The control loop owns one while this server
+/// leads and resets it on leadership loss; the record itself
+/// persists in each Deployment's `status.rollback` (fleetr#279,
+/// see the module docs), so resetting loses nothing a status
+/// write had already landed.
 #[derive(Debug, Default)]
 pub struct RolloutAnalysis {
     config: RollbackConfig,
@@ -1013,18 +1091,23 @@ impl RolloutAnalysis {
                     }
                 }
                 _ => {
-                    self.tracked.insert(
-                        name.clone(),
-                        TrackedRollout {
-                            create_revision: d.metadata.create_revision,
-                            template: d.spec.template.clone(),
-                            revision: d.metadata.resource_version,
-                            previous_revision: None,
-                            previous_template: None,
-                            rolled_back: false,
-                            state: RollbackState::default(),
-                        },
-                    );
+                    // First sight for this leader (or a same-name
+                    // recreate): seed from `status.rollback` when
+                    // it converts (fleetr#279), so a rollout
+                    // started under a previous leader keeps its
+                    // previous template and accumulated breaches.
+                    // An absent or unconvertible status records
+                    // the current template as the baseline.
+                    let seeded = tracked_from_status(d).unwrap_or_else(|| TrackedRollout {
+                        create_revision: d.metadata.create_revision,
+                        template: d.spec.template.clone(),
+                        revision: d.metadata.resource_version,
+                        previous_revision: None,
+                        previous_template: None,
+                        rolled_back: false,
+                        state: RollbackState::default(),
+                    });
+                    self.tracked.insert(name.clone(), seeded);
                 }
             }
         }
@@ -1107,6 +1190,100 @@ impl RolloutAnalysis {
         if let Some(t) = self.tracked.get_mut(name) {
             t.state.rollback_action_emitted = false;
         }
+    }
+
+    /// The `status.rollback` value `name`'s tracked record
+    /// persists as, or `None` when it is not tracked.
+    fn persisted(&self, name: &str) -> Option<DeploymentRollbackStatus> {
+        self.tracked.get(name).map(status_of)
+    }
+}
+
+/// One tracked record as its persisted `status.rollback` mirror
+/// (fleetr-api#149): field for field, with the analysis state's
+/// revision/decided/emitted latches flattened in.
+fn status_of(t: &TrackedRollout) -> DeploymentRollbackStatus {
+    DeploymentRollbackStatus {
+        create_revision: t.create_revision,
+        template: t.template.clone(),
+        revision: t.revision,
+        previous_revision: t.previous_revision,
+        previous_template: t.previous_template.clone(),
+        rolled_back: t.rolled_back,
+        state_revision: t.state.revision,
+        breach_times_ms: t.state.breach_times_ms.clone(),
+        decided: t.state.rollback_decided,
+        action_emitted: t.state.rollback_action_emitted,
+    }
+}
+
+/// Seed a tracked record from a Deployment's `status.rollback`
+/// (fleetr#279), or `None` when the status is absent or fails to
+/// convert -- wrong incarnation, analysis state recorded for a
+/// different rollout revision, an emitted latch without a
+/// decision, a malformed breach list, or a template with no
+/// containers (a partial/default block). The caller then falls
+/// back to the baseline behavior, so a bad status can neither
+/// crash the loop nor manufacture a rollback.
+///
+/// When the recorded template is no longer the spec template, the
+/// template changed after the record was written (for example
+/// while no leader was watching): that is the same transition
+/// `observe` applies in memory, with the recorded template as
+/// the previous one and a fresh analysis state, and a change
+/// back to the recorded previous template counts as a rollback
+/// landing. When it still matches, the record resumes as
+/// written, accumulated breaches and latches included.
+fn tracked_from_status(d: &Deployment) -> Option<TrackedRollout> {
+    let rb = d.status.rollback.as_ref()?;
+    if rb.create_revision != 0
+        && d.metadata.create_revision != 0
+        && rb.create_revision != d.metadata.create_revision
+    {
+        return None;
+    }
+    if rb.state_revision.is_some_and(|r| r != rb.revision)
+        || (rb.action_emitted && !rb.decided)
+        || rb.breach_times_ms.len() > MAX_ROLLBACK_BREACH_TIMES
+        || rb.breach_times_ms.windows(2).any(|w| w[0] > w[1])
+        || rb.template.spec.containers.is_empty()
+        || rb
+            .previous_template
+            .as_ref()
+            .is_some_and(|t| t.spec.containers.is_empty())
+    {
+        return None;
+    }
+    let create_revision = if d.metadata.create_revision != 0 {
+        d.metadata.create_revision
+    } else {
+        rb.create_revision
+    };
+    if rb.template == d.spec.template {
+        Some(TrackedRollout {
+            create_revision,
+            template: rb.template.clone(),
+            revision: rb.revision,
+            previous_revision: rb.previous_revision,
+            previous_template: rb.previous_template.clone(),
+            rolled_back: rb.rolled_back,
+            state: RollbackState {
+                revision: rb.state_revision,
+                breach_times_ms: rb.breach_times_ms.clone(),
+                rollback_decided: rb.decided,
+                rollback_action_emitted: rb.action_emitted,
+            },
+        })
+    } else {
+        Some(TrackedRollout {
+            create_revision,
+            template: d.spec.template.clone(),
+            revision: d.metadata.resource_version,
+            previous_revision: Some(rb.revision),
+            previous_template: Some(rb.template.clone()),
+            rolled_back: rb.previous_template.as_ref() == Some(&d.spec.template),
+            state: RollbackState::default(),
+        })
     }
 }
 
@@ -1294,6 +1471,26 @@ pub async fn run_pass(
                 deployment.status = status.clone();
                 client
                     .update_status(&deployment, Some("status"))
+                    .await
+                    .map(|_| ())
+            }
+            Step::UpdateDeploymentRollbackStatus { name, rollback } => {
+                let Some(deployment) = state.deployments.iter().find(|d| &d.metadata.name == name)
+                else {
+                    continue;
+                };
+                // Status-only CAS write, same pattern as
+                // UpdateDeploymentStatus: mutate the listed
+                // object so the counts and scale-to-zero state
+                // are preserved, at the listed resourceVersion,
+                // so a concurrent write conflicts, counts as a
+                // lost race, and the next pass re-plans the
+                // write from a fresh list (the record still
+                // differs from the listed status until it lands).
+                let mut deployment = deployment.clone();
+                deployment.status.rollback = Some(rollback.clone());
+                client
+                    .update_status(&deployment, Some("rollback-status"))
                     .await
                     .map(|_| ())
             }
@@ -1783,6 +1980,220 @@ mod tests {
         let restored = deployment_with_analysis("img", 10);
         let steps = rollout_pass(&mut tracker, &breach, &[restored], owned_pods(), 60);
         assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+    }
+
+    /// Apply a pass's Deployment status writes to `d`, as the
+    /// store would: the next pass lists the written status.
+    fn apply_status_writes(d: &mut Deployment, steps: &[Step]) {
+        for step in steps {
+            match step {
+                Step::UpdateDeploymentRollbackStatus { name, rollback }
+                    if name == &d.metadata.name =>
+                {
+                    d.status.rollback = Some(rollback.clone());
+                }
+                Step::UpdateDeploymentStatus { name, status } if name == &d.metadata.name => {
+                    d.status = status.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn rollback_status_writes(steps: &[Step]) -> Vec<&Step> {
+        steps
+            .iter()
+            .filter(|st| matches!(st, Step::UpdateDeploymentRollbackStatus { .. }))
+            .collect()
+    }
+
+    /// fleetr#279: the tracked rollout record persists in
+    /// `status.rollback`, so a fresh controller instance (a new
+    /// leader) resumes a rollout started under the old one and
+    /// still emits exactly one rollback for it. Unchanged state
+    /// plans no write, and a status that fails to convert is
+    /// treated as absent instead of manufacturing a rollback.
+    /// Without the write-back the breach list never reaches
+    /// status; without the seeding the new leader re-baselines
+    /// on `img2` and the third breach rolls back nothing.
+    #[test]
+    fn persisted_rollback_state_survives_leader_change() {
+        let breach = Fixed(Some(IndicatorMeasurement {
+            value: Some(0.5),
+            samples: 1_000,
+        }));
+        // Old leader: baseline `img`, rollout to `img2`, two of
+        // the three breaches accumulate and persist each pass.
+        let mut tracker = RolloutAnalysis::default();
+        let mut before = deployment_with_analysis("img", 1);
+        let previous_template = before.spec.template.clone();
+        let steps = rollout_pass(
+            &mut tracker,
+            &breach,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        apply_status_writes(&mut before, &steps);
+        assert!(
+            before.status.rollback.is_some(),
+            "baseline record persisted: {steps:?}"
+        );
+        // The template edit carries the stored status over.
+        let mut after = deployment_with_analysis("img2", 2);
+        after.status = before.status.clone();
+        for now in [10, 20] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &breach,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            assert!(rollbacks(&steps).is_empty(), "now={now}: {steps:?}");
+            apply_status_writes(&mut after, &steps);
+            after.metadata.resource_version += 7;
+        }
+        let persisted = after.status.rollback.clone().expect("record persisted");
+        assert_eq!(persisted.breach_times_ms, vec![10, 20]);
+        assert_eq!(persisted.previous_template, Some(previous_template.clone()));
+        assert_eq!(persisted.revision, 2);
+
+        // New leader, fresh tracker: the third breach decides,
+        // emitting exactly one rollback to the recorded previous
+        // template from rollout revision 2. The emitted latch is
+        // not persisted ahead of the rollback spec write itself,
+        // so this pass plans no rollback-status write.
+        let mut tracker = RolloutAnalysis::default();
+        let steps = rollout_pass(
+            &mut tracker,
+            &breach,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            30,
+        );
+        assert_eq!(
+            rollbacks(&steps),
+            vec![&Step::RollbackDeployment {
+                name: "web".into(),
+                from_revision: 2,
+                to_revision: Some(1),
+                template: previous_template.clone(),
+            }],
+            "{steps:?}"
+        );
+        assert!(
+            rollback_status_writes(&steps).is_empty(),
+            "status write defers past the rollback write: {steps:?}"
+        );
+        // Further breaches do not re-emit.
+        let steps = rollout_pass(
+            &mut tracker,
+            &breach,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            40,
+        );
+        assert!(rollbacks(&steps).is_empty(), "{steps:?}");
+
+        // Unchanged state produces no write: a fresh leader
+        // seeding from the persisted record, with no measurement
+        // to change it, plans no rollback-status write.
+        let mut tracker = RolloutAnalysis::default();
+        let steps = rollout_pass(
+            &mut tracker,
+            &NoIndicators,
+            std::slice::from_ref(&after),
+            owned_pods(),
+            50,
+        );
+        assert!(
+            rollback_status_writes(&steps).is_empty(),
+            "unchanged record must not churn: {steps:?}"
+        );
+
+        // A status that fails to convert (analysis state recorded
+        // for another rollout revision, decision latched) is
+        // treated as absent: the current template is the
+        // baseline, so sustained breaches roll back nothing.
+        let mut bogus = deployment_with_analysis("img2", 2);
+        bogus.status.rollback = Some(DeploymentRollbackStatus {
+            create_revision: 1,
+            template: bogus.spec.template.clone(),
+            revision: 2,
+            previous_revision: Some(1),
+            previous_template: Some(previous_template),
+            rolled_back: false,
+            state_revision: Some(99),
+            breach_times_ms: vec![1, 2],
+            decided: true,
+            action_emitted: false,
+        });
+        let mut tracker = RolloutAnalysis::default();
+        for now in [10, 20, 30] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &breach,
+                std::slice::from_ref(&bogus),
+                owned_pods(),
+                now,
+            );
+            assert!(
+                rollbacks(&steps).is_empty(),
+                "unconvertible status must not roll back, now={now}: {steps:?}"
+            );
+            apply_status_writes(&mut bogus, &steps);
+        }
+    }
+
+    /// fleetr#279: a template change that lands while no leader
+    /// is watching still rolls back. The old leader persisted
+    /// only the `img` baseline; the new leader first sees `img2`
+    /// with that baseline in status and records `img` as the
+    /// previous template instead of re-baselining on `img2`.
+    #[test]
+    fn template_change_between_leaders_keeps_previous_template() {
+        let breach = Fixed(Some(IndicatorMeasurement {
+            value: Some(0.5),
+            samples: 1_000,
+        }));
+        let mut tracker = RolloutAnalysis::default();
+        let mut before = deployment_with_analysis("img", 1);
+        let previous_template = before.spec.template.clone();
+        let steps = rollout_pass(
+            &mut tracker,
+            &NoIndicators,
+            std::slice::from_ref(&before),
+            owned_pods(),
+            0,
+        );
+        apply_status_writes(&mut before, &steps);
+
+        let mut after = deployment_with_analysis("img2", 2);
+        after.status = before.status.clone();
+        let mut tracker = RolloutAnalysis::default();
+        let mut emitted = Vec::new();
+        for now in [10, 20, 30] {
+            let steps = rollout_pass(
+                &mut tracker,
+                &breach,
+                std::slice::from_ref(&after),
+                owned_pods(),
+                now,
+            );
+            emitted.extend(rollbacks(&steps).into_iter().cloned());
+            apply_status_writes(&mut after, &steps);
+            after.metadata.resource_version += 7;
+        }
+        assert_eq!(
+            emitted,
+            vec![Step::RollbackDeployment {
+                name: "web".into(),
+                from_revision: 2,
+                to_revision: Some(1),
+                template: previous_template,
+            }]
+        );
     }
 
     /// fleetr#236: a breaching series measured through the real
