@@ -48,15 +48,12 @@
 //!
 //! A stored record's `ts_ms` is the source record's capture time
 //! (`captured_ms`, fleetr-agent#63) when it carries one; untimed
-//! legacy/v1 records fall back to ship time. The stream maps
-//! stdout/stderr through exactly. shortcut: `fleetr_logs::Stream` has
-//! no merged variant, so a source record tagged `Merged` (what the
-//! agent pump records today, because the runtime drain merges
-//! stdout/stderr) and an untagged legacy record are both stored as
-//! stdout — that attribution is lossy, not a claim the bytes came from
-//! stdout. Adding a merged variant to the stored format is
-//! fleetr-project/fleetr-logs#5; until it lands, only records the
-//! writer explicitly tagged stderr read back as stderr.
+//! legacy/v1 records fall back to ship time. The stream maps through
+//! exactly, including `Merged` (what the agent pump records today,
+//! because the runtime drain merges stdout/stderr), which is stored
+//! as `fleetr_logs::Stream::Merged` rather than misattributed to
+//! stdout. Only an untagged legacy/v1 record is stored as stdout,
+//! because its stream is genuinely unknown.
 
 use fleetr_logs::{IndexEntry, Query, Record, SegmentSummary, SparseIndex, Stream};
 use serde::{Deserialize, Serialize};
@@ -609,16 +606,14 @@ impl LogStore {
     }
 }
 
-/// The stored stream for a source record's stream tag. Stdout and
-/// stderr map through exactly; `Merged` and untagged (legacy/v1)
-/// records are stored as stdout because `fleetr_logs::Stream` has no
-/// merged variant yet — lossy attribution, documented at module level.
+/// The stored stream for a source record's stream tag. Stdout,
+/// stderr and merged map through exactly; an untagged (legacy/v1)
+/// record is stored as stdout because its stream is unknown.
 fn stored_stream(stream: Option<fleetr_agent::logseg::Stream>) -> Stream {
     match stream {
         Some(fleetr_agent::logseg::Stream::Stderr) => Stream::Stderr,
-        Some(fleetr_agent::logseg::Stream::Stdout)
-        | Some(fleetr_agent::logseg::Stream::Merged)
-        | None => Stream::Stdout,
+        Some(fleetr_agent::logseg::Stream::Merged) => Stream::Merged,
+        Some(fleetr_agent::logseg::Stream::Stdout) | None => Stream::Stdout,
     }
 }
 
@@ -805,6 +800,16 @@ mod tests {
     }
 
     #[test]
+    fn stored_stream_maps_each_tag() {
+        use fleetr_agent::logseg::Stream as SourceStream;
+        assert_eq!(stored_stream(Some(SourceStream::Stdout)), Stream::Stdout);
+        assert_eq!(stored_stream(Some(SourceStream::Stderr)), Stream::Stderr);
+        assert_eq!(stored_stream(Some(SourceStream::Merged)), Stream::Merged);
+        // Untagged legacy/v1: stream genuinely unknown, stored as stdout.
+        assert_eq!(stored_stream(None), Stream::Stdout);
+    }
+
+    #[test]
     fn shipped_records_keep_capture_time_and_stream() {
         use fleetr_agent::logseg::Stream as SourceStream;
         let root = tmp("capture-time");
@@ -819,7 +824,8 @@ mod tests {
             300,
             SourceStream::Merged,
         );
-        // Untimed legacy record: no capture time, no stream tag.
+        // Untimed record via the plain append path: no capture time,
+        // tagged Merged (the writer cannot tell the streams apart).
         emit(&root, "web-0", "main", b"legacy\n");
         let store = LogStore::new(&root);
         let report = store.ship(&BTreeMap::new(), 10_000);
@@ -840,11 +846,11 @@ mod tests {
                 // Capture time, not ship time; stderr stays stderr.
                 (b"err\n".as_slice(), 100, Stream::Stderr),
                 (b"out\n".as_slice(), 200, Stream::Stdout),
-                // Merged has no stored variant yet: stored as stdout,
-                // the documented lossy mapping.
-                (b"merged\n".as_slice(), 300, Stream::Stdout),
-                // Untimed falls back to ship time and stdout.
-                (b"legacy\n".as_slice(), 10_000, Stream::Stdout),
+                // Merged reads back as merged, not stdout.
+                (b"merged\n".as_slice(), 300, Stream::Merged),
+                // Untimed falls back to ship time; its Merged tag is
+                // stored as merged, not stdout.
+                (b"legacy\n".as_slice(), 10_000, Stream::Merged),
             ]
         );
         // A past window around one capture time returns only it, even
