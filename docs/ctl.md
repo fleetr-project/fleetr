@@ -247,14 +247,14 @@ already reclaimed and expired from the store each say so. There is no
 `--tail` yet.
 
 `--since`/`--until` (RFC 3339 or epoch milliseconds, inclusive bounds over
-the stored records' ship timestamps) and repeatable `-l`/`--selector
+the records' capture timestamps) and repeatable `-l`/`--selector
 KEY=VALUE` (every pair must match the labels snapshotted with the stored
 segment) make it a historical query over the node-local store instead of
 the live fetch: it also answers for a deleted Pod (the API asks every Node
 with a registered log address and concatenates the matches), and prints
 nothing when nothing matches. Records not yet shipped by the agent tick
-(at most one tick behind) are invisible to a query; the plain form still
-serves them live. `-f` is live-only and cannot be combined with the query
+are included too, filtered by their capture timestamp (untimed legacy
+records are treated as captured at query time). `-f` is live-only and cannot be combined with the query
 flags.
 
 `-f`/`--follow` prints the existing output once, then keeps printing new
