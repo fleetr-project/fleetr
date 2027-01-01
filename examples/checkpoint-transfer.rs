@@ -20,7 +20,7 @@
 //! (docs/live-migration.md "Security"); this example exists to prove
 //! the cross-host leg by hand until that wiring lands.
 
-use fleetr::checkpoint_transfer::{receive_image_dir, send_image_dir};
+use fleetr::checkpoint_transfer::{receive_image_dir, send_image_dir, IMAGE_MARKER};
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -43,7 +43,11 @@ fn main() -> io::Result<()> {
             // operator hears about stale files immediately instead of
             // after the sender has streamed an image at a closed
             // socket. `receive_image_dir` enforces the same rule.
-            if std::fs::read_dir(dir)?.next().is_some() {
+            // A destination holding only the `ImageDir` ownership
+            // marker is fresh, not stale (see `receive_image_dir`).
+            let stale = std::fs::read_dir(dir)?
+                .any(|entry| entry.map(|e| e.file_name() != IMAGE_MARKER).unwrap_or(true));
+            if stale {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(

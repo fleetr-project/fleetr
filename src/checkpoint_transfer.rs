@@ -34,6 +34,13 @@
 //! checkpoint image is process memory. The sender likewise refuses
 //! an empty image and any entry that is not a regular file, so an
 //! incomplete image is never acknowledged as verified.
+//!
+//! `fleetr_runtime`'s `ImageDir` marks a directory it owns with a
+//! `.fleetr-checkpoint-image` file. That marker is ownership
+//! metadata, not image data: the sender never transfers it, the
+//! receiver accepts a destination holding only its own marker (and
+//! keeps that marker), and an incoming file with the marker's name
+//! is refused so a sender can never overwrite the target's marker.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -42,6 +49,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"FLCKPT01";
+/// Ownership marker `fleetr_runtime::checkpoint::ImageDir::create`
+/// writes into every image directory it creates. It is not image
+/// data and is never transferred (see module docs).
+pub const IMAGE_MARKER: &str = ".fleetr-checkpoint-image";
 const MAX_FILES: u32 = 10_000;
 const MAX_NAME_LEN: usize = 255;
 /// Sanity ceiling for one image file; a checkpoint larger than this
@@ -118,6 +129,11 @@ pub fn send_image_dir<S: Read + Write>(stream: &mut S, dir: &Path) -> io::Result
             )));
         }
         validate_name(&name)?;
+        if name == IMAGE_MARKER {
+            // Ownership metadata of the source directory, not image
+            // data; the target keeps its own marker.
+            continue;
+        }
         names.push(name);
     }
     if names.is_empty() {
@@ -216,6 +232,11 @@ fn receive_inner<S: Read + Write>(stream: &mut S, staging: &Path) -> io::Result<
         let name = String::from_utf8(name_bytes)
             .map_err(|_| invalid("checkpoint file name is not UTF-8".into()))?;
         validate_name(&name)?;
+        if name == IMAGE_MARKER {
+            return Err(invalid(format!(
+                "checkpoint image must not contain the {IMAGE_MARKER}                  ownership marker; it is never transferred"
+            )));
+        }
         if !seen.insert(name.clone()) {
             return Err(invalid(format!("duplicate checkpoint file {name}")));
         }
@@ -283,9 +304,11 @@ fn send_ack<S: Write>(stream: &mut S, result: &io::Result<TransferReport>) -> io
     }
 }
 
-/// Receive an image into `dst`, which must already exist and be empty
-/// (the caller owns creating it, e.g. `fleetr_runtime`'s
-/// `ImageDir::create`). A non-empty destination is refused before
+/// Receive an image into `dst`, which must already exist and hold no
+/// image files yet (the caller owns creating it, e.g.
+/// `fleetr_runtime`'s `ImageDir::create`, whose ownership marker is
+/// the one entry allowed and is kept). A destination with any other
+/// entry is refused before
 /// anything is read, so stale files from an earlier image can never
 /// mix into the received one. Files are staged beside `dst` and
 /// moved in only after the whole image verifies; on failure `dst`
@@ -305,11 +328,28 @@ pub fn receive_image_dir<S: Read + Write>(
         let _ = send_ack(stream, &result);
         return result;
     }
-    match fs::read_dir(dst).and_then(|mut entries| entries.next().transpose()) {
-        Ok(Some(_)) => {
+    // The destination must hold no image files yet. The one allowed
+    // entry is the `ImageDir` ownership marker: `ImageDir::create`
+    // writes it into the fresh destination before the transfer, so
+    // refusing it would break the normal path. Anything else (or a
+    // marker that is not a regular file) is a stale image.
+    let existing = fs::read_dir(dst).and_then(|entries| {
+        let mut stale: Option<String> = None;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != IMAGE_MARKER || !entry.metadata()?.is_file() {
+                stale = Some(name);
+                break;
+            }
+        }
+        Ok(stale)
+    });
+    match existing {
+        Ok(Some(name)) => {
             let result = Err(invalid(format!(
-                "checkpoint destination {} is not empty; refusing to mix \
-                 a received image with existing files",
+                "checkpoint destination {} is not empty (found {name}); \
+                 refusing to mix a received image with existing files",
                 dst.display()
             )));
             let _ = send_ack(stream, &result);
@@ -651,6 +691,68 @@ mod tests {
             "no new file may be installed"
         );
         assert_no_staging_left(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_dir_marker_on_both_sides_transfers() {
+        // Regression (fleetr#286 review): `ImageDir::create` writes
+        // the ownership marker into both the source image and the
+        // fresh destination, so the non-empty refusal fired on the
+        // normal path and the gated E2E sender saw ConnectionReset.
+        let root = temp_dir("marker-both-sides");
+        let src = root.join("node-a-image");
+        let dst = root.join("node-b-image");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join(IMAGE_MARKER), b"source marker").unwrap();
+        fs::write(src.join("core.img"), b"process memory").unwrap();
+        fs::write(dst.join(IMAGE_MARKER), b"target marker").unwrap();
+
+        let (addr, receiver) = spawn_receiver(dst.clone());
+        let mut stream = TcpStream::connect(addr).expect("connect receiver");
+        let sent = send_image_dir(&mut stream, &src).expect("send image");
+        let received = receiver.join().expect("receiver thread").expect("receive");
+        assert_eq!(sent, received);
+        assert_eq!(sent.files, 1, "the marker is not transferred");
+        assert_eq!(fs::read(dst.join("core.img")).unwrap(), b"process memory");
+        assert_eq!(
+            fs::read(dst.join(IMAGE_MARKER)).unwrap(),
+            b"target marker",
+            "the target keeps its own ownership marker"
+        );
+        assert_no_staging_left(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn marker_only_source_is_empty_and_stale_beside_marker_is_refused() {
+        let root = temp_dir("marker-only");
+        let src = root.join("node-a-image");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(IMAGE_MARKER), b"source marker").unwrap();
+        let mut sink = io::Cursor::new(Vec::new());
+        let err = send_image_dir(&mut sink, &src).expect_err("a marker alone is not an image");
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        // A stale file next to the destination marker is still a
+        // stale image, not a fresh ImageDir.
+        fs::write(src.join("core.img"), b"new image").unwrap();
+        let dst = root.join("node-b-image");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join(IMAGE_MARKER), b"target marker").unwrap();
+        fs::write(dst.join("stale-old.img"), b"old image").unwrap();
+        let (addr, receiver) = spawn_receiver(dst.clone());
+        let mut stream = TcpStream::connect(addr).expect("connect receiver");
+        send_image_dir(&mut stream, &src)
+            .expect_err("sender must learn the destination was refused");
+        let err = receiver
+            .join()
+            .expect("receiver thread")
+            .expect_err("stale file beside the marker must be refused");
+        assert!(err.to_string().contains("stale-old.img"), "{err}");
+        assert!(!dst.join("core.img").exists());
+        assert_eq!(fs::read(dst.join(IMAGE_MARKER)).unwrap(), b"target marker");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -307,8 +307,11 @@ corruption, truncation, and path-traversal rejections are unit
 tests that run without CRIU, as are its completeness and hygiene
 rules: the sender refuses an empty image and any non-regular entry
 (a symlink or subdirectory is never silently skipped), the receiver
-refuses a zero file count and a non-empty destination (stale files
-never mix into a received image), and received files are
+refuses a zero file count and a destination holding anything but
+the `ImageDir` ownership marker `.fleetr-checkpoint-image` (stale
+files never mix into a received image; the marker itself is
+ownership metadata, is never transferred, and the target keeps its
+own), and received files are
 owner-only (`0600`), since a checkpoint image is process memory.
 
 Honest limits that remain: both Nodes are still simulated
