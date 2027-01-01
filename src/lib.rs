@@ -7,6 +7,7 @@
 //! - [`dns`]: the agent-local cluster DNS server for Service names.
 //! - [`ingress`]: the agent's HTTP/HTTPS Ingress controller (TLS termination by SNI).
 //! - [`proxy`]: the agent's userspace Service proxy.
+//! - [`request_metrics`]: server-side ingest of API request counters (fleetr#302).
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
 //! - [`backup`]: offline backup/restore of a server data directory.
@@ -38,4 +39,5 @@ pub mod migration_agent;
 pub mod oci_runtime;
 pub mod peer;
 pub mod proxy;
+pub mod request_metrics;
 pub mod server;

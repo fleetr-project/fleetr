@@ -14,6 +14,7 @@ use crate::controller::{
 };
 use crate::indicators::{IngestedIndicators, REFRESH_INTERVAL_MS};
 use crate::peer::{self, node_identity};
+use crate::request_metrics::RequestMetricsIngester;
 use fleetr_api::api::{Audit, Reader};
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
@@ -808,6 +809,7 @@ pub struct Running {
     leader: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     server: Arc<Server>,
+    request_metrics: Arc<Mutex<RequestMetricsIngester>>,
     tick: Duration,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -815,6 +817,13 @@ pub struct Running {
 impl Running {
     pub fn is_leader(&self) -> bool {
         self.leader.load(Ordering::SeqCst)
+    }
+
+    /// The ingester holding this node's API request counters as
+    /// queryable metric series (fleetr#302); the tick task polls
+    /// `Server::request_metrics` into it on the collection cadence.
+    pub fn request_metrics_ingester(&self) -> Arc<Mutex<RequestMetricsIngester>> {
+        self.request_metrics.clone()
     }
 
     /// Run until a task ends (they only end on a fatal listener error).
@@ -1023,13 +1032,35 @@ pub async fn start_with(
         }
         Wire::Local(route) => tasks.extend(route(server.clone(), outbox_rx)),
     }
+    // API request counters (fleetr#302): polled from the API server
+    // on the tick task below, gated to the metrics collection
+    // cadence inside the ingester, and queryable through
+    // `Running::request_metrics_ingester`.
+    let request_metrics = Arc::new(Mutex::new(RequestMetricsIngester::new(node_identity(
+        cfg.id,
+    ))));
     tasks.push(tokio::spawn({
         let (s, tick, stopped) = (server.clone(), cfg.tick, stopped.clone());
+        let request_metrics = request_metrics.clone();
         async move {
             let mut every = tokio::time::interval(tick);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
+                // Ingest failures are counted and logged inside the
+                // ingester; they never stop the tick loop.
+                let now = now_ms();
+                let due = request_metrics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_due(now);
+                if due {
+                    let snapshot = s.request_metrics();
+                    request_metrics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ingest_if_due(now, &snapshot);
+                }
                 if let Err(e) = s.tick() {
                     if stopped.load(Ordering::SeqCst) {
                         return; // dropped while ticking: not a disk failure
@@ -1072,6 +1103,7 @@ pub async fn start_with(
         leader,
         stopped,
         server,
+        request_metrics,
         tick: cfg.tick,
         tasks,
     })
@@ -1870,6 +1902,7 @@ mod tests {
             leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             server: Server::new(fleetr_api::api::Api::new()),
+            request_metrics: Arc::new(Mutex::new(RequestMetricsIngester::new("node-1"))),
             tick: Duration::from_millis(50),
             tasks: vec![task],
         };
