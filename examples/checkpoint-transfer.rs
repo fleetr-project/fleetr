@@ -32,6 +32,26 @@ fn main() -> io::Result<()> {
         Some("recv") => {
             let (addr, dir) = (arg(&args, 2, "listen address"), arg(&args, 3, "image dir"));
             std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // A checkpoint image is process memory; the destination
+                // directory is owner-only, like the received files.
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            // Refuse a non-empty destination before listening, so the
+            // operator hears about stale files immediately instead of
+            // after the sender has streamed an image at a closed
+            // socket. `receive_image_dir` enforces the same rule.
+            if std::fs::read_dir(dir)?.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "checkpoint destination {dir} is not empty; refusing to mix \
+                         a received image with existing files"
+                    ),
+                ));
+            }
             let listener = TcpListener::bind(addr)?;
             eprintln!(
                 "checkpoint-transfer: listening on {addr} for one image into {dir} \

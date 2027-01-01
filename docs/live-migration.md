@@ -304,7 +304,12 @@ path: a dead transfer receiver makes the orchestration discard the
 target and resume the source from its own checkpoint, endpoint
 unmoved, counter sequence consecutive. The transfer protocol's
 corruption, truncation, and path-traversal rejections are unit
-tests that run without CRIU.
+tests that run without CRIU, as are its completeness and hygiene
+rules: the sender refuses an empty image and any non-regular entry
+(a symlink or subdirectory is never silently skipped), the receiver
+refuses a zero file count and a non-empty destination (stale files
+never mix into a received image), and received files are
+owner-only (`0600`), since a checkpoint image is process memory.
 
 Honest limits that remain: both Nodes are still simulated
 directories on one CI host, so the socket is loopback, the Pod IP
