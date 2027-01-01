@@ -136,10 +136,11 @@ fn verify_leaf(trust: &Trust, leaf: &Leaf) -> Result<(), fleetr_pki::Error> {
     match leaf.usage {
         Usage::Server => trust.verify_server(&leaf.cert, &leaf.identity, now),
         Usage::Client => trust.verify_client(&leaf.cert, now),
-        // `Tls` presents a node/agent/admin leaf, never a Pod leaf: the
-        // non-Pod verifiers reject a Pod-marked certificate, so a Pod leaf
-        // copied into this file is refused here rather than presented.
-        Usage::Peer | Usage::Pod => {
+        // `Tls` presents a node/agent/admin leaf, never a Pod or Service
+        // leaf: the non-Pod/non-Service verifiers reject a Pod- or
+        // Service-marked certificate, so such a leaf copied into this
+        // file is refused here rather than presented.
+        Usage::Peer | Usage::Pod | Usage::Service => {
             trust.verify_server(&leaf.cert, &leaf.identity, now)?;
             trust.verify_client(&leaf.cert, now)
         }
@@ -1101,6 +1102,50 @@ async fn control_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_new_refuses_pod_and_service_leaves() {
+        // `Tls` presents a node/agent/admin leaf (fleetr#281): a Pod or
+        // Service leaf from the same CA, copied into the node bundle,
+        // must be refused rather than presented, while a Peer leaf
+        // from that CA is accepted (the control).
+        let now = SystemTime::now();
+        let ca = fleetr_pki::Ca::generate("fleetr-test", now, Duration::from_secs(3600)).unwrap();
+        let peer = ca.issue("node-1", now, Duration::from_secs(600)).unwrap();
+        Tls::new(ca.cert(), &peer).unwrap();
+
+        let pod = ca
+            .issue_pod(
+                &fleetr_pki::PodIdentity::new("web-0", 7).unwrap(),
+                now,
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        assert_eq!(pod.usage, Usage::Pod);
+        assert!(
+            Tls::new(ca.cert(), &pod).is_err(),
+            "Pod leaf refused by Tls::new"
+        );
+
+        let service = ca
+            .issue_service(
+                &fleetr_pki::ServiceIdentity::new("web").unwrap(),
+                now,
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        assert_eq!(service.usage, Usage::Service);
+        assert!(
+            Tls::new(ca.cert(), &service).is_err(),
+            "Service leaf refused by Tls::new"
+        );
+        // The swap path shares `verify_leaf`, so it refuses it too.
+        let tls = Tls::new(ca.cert(), &peer).unwrap();
+        assert!(
+            tls.swap_leaf(&service).is_err(),
+            "Service leaf refused by swap_leaf"
+        );
+    }
 
     fn membership(voters: &[u64], learners: &[u64]) -> Membership {
         Membership {
