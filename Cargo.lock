@@ -1193,7 +1193,7 @@ dependencies = [
 [[package]]
 name = "fleetr-logs"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-logs?branch=main#4adbe431480163c4a7904176c2133af7efde67e4"
+source = "git+https://github.com/fleetr-project/fleetr-logs?branch=main#3ed49c32315aa0451486d0152eb234dfd845728b"
 
 [[package]]
 name = "fleetr-metrics"
