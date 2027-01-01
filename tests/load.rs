@@ -315,6 +315,7 @@ impl Cluster {
             // Loopback service CIDR: proxy binds succeed
             // without a bridge (fleetr#287).
             bridge_addresses: true,
+            log_aggregators: Vec::new(),
         };
         tokio::spawn(agent::run(
             cfg,

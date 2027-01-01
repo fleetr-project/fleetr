@@ -174,6 +174,21 @@ struct ServerArgs {
     /// Disable automatic evacuation (the default).
     #[arg(long = "no-evacuate", overrides_with = "evacuate")]
     no_evacuate: bool,
+    /// Address the cluster log aggregator accepts shipped log batches
+    /// on (fleetr#293); unset runs no aggregator on this server.
+    /// Agents point --log-aggregator at it. Stored segments live
+    /// under <data-dir>/log-aggregator.
+    #[arg(long)]
+    log_aggregator_addr: Option<SocketAddr>,
+    /// Aggregator segment size cap per stream, in bytes.
+    #[arg(long, default_value_t = fleetr::log_aggregator::DEFAULT_CAPS.segment_bytes)]
+    log_aggregator_segment_bytes: usize,
+    /// Aggregator retention cap per stream, in bytes.
+    #[arg(long, default_value_t = fleetr::log_aggregator::DEFAULT_CAPS.total_bytes)]
+    log_aggregator_total_bytes: usize,
+    /// Aggregator age retention per stream, in milliseconds.
+    #[arg(long, default_value_t = fleetr::log_aggregator::DEFAULT_CAPS.max_age_ms)]
+    log_aggregator_max_age_ms: u64,
 }
 
 #[derive(Args)]
@@ -380,6 +395,11 @@ struct AgentArgs {
     /// forwarded Pod traffic dropped.
     #[arg(long)]
     no_nat_egress: bool,
+    /// Cluster log aggregator as ADDR=IDENTITY (for example
+    /// 127.0.0.1:7100=node-1). Repeatable; tried in order. Unset
+    /// disables shipping and stored logs live only on this Node.
+    #[arg(long = "log-aggregator", value_parser = parse_server)]
+    log_aggregators: Vec<(SocketAddr, String)>,
 }
 
 /// Validate `--pod-cidr` / `--node-cidr-mask` / `--service-cidr` at
@@ -562,6 +582,16 @@ async fn main() {
             cfg.service_network = service_network;
             cfg.raft_heal = a.raft_heal;
             cfg.evacuate = a.evacuate;
+            cfg.log_aggregator = a
+                .log_aggregator_addr
+                .map(|addr| server::LogAggregatorConfig {
+                    addr,
+                    caps: fleetr::log_aggregator::AggregatorCaps {
+                        segment_bytes: a.log_aggregator_segment_bytes,
+                        total_bytes: a.log_aggregator_total_bytes,
+                        max_age_ms: a.log_aggregator_max_age_ms,
+                    },
+                });
             // Shares the leaf resolver with the running node, so the
             // reload poll below swaps into its live configs.
             let tls_reload = tls.clone();
@@ -641,6 +671,7 @@ async fn main() {
                 // Only the OCI runtime creates the bridge whose
                 // gateway/cluster IPs the agent binds (fleetr#287).
                 bridge_addresses: matches!(a.runtime, RuntimeKind::Oci),
+                log_aggregators: a.log_aggregators,
             };
             // Poll the leaf file alongside the agent loop so a renewal
             // written by `fleetr pki issue` is hot-swapped without a

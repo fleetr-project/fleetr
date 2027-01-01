@@ -11,10 +11,11 @@
 //! reclaimed with the Pod, so a deleted Pod's logs stay queryable
 //! ([`LogStore::query`], and the `ctl logs` fallback in [`crate::logs`])
 //! until store retention drops them. This is the node tier of
-//! `docs/log-platform.md` in the fleetr-logs repo; shipping onward to a
-//! cluster aggregator is not wired yet (shortcut: the store lives on the
-//! Node that ran the Pod, so losing the Node loses its stored logs; add
-//! the aggregator transport when a second Node must answer for them).
+//! `docs/log-platform.md` in the fleetr-logs repo; the shipper in
+//! [`crate::log_aggregator`] forwards stored records onward to the
+//! cluster aggregator (fleetr#293) when the agent is configured with
+//! aggregator endpoints, tracking the aggregator's ack per stream in
+//! the stream state so stored logs survive the Node that ran the Pod.
 //!
 //! Bounds and drop policy:
 //!
@@ -93,6 +94,11 @@ pub const STORE_CAPS: StoreCaps = StoreCaps {
     ship_bytes_per_tick: 4 << 20,
 };
 
+/// What [`LogStore::load_ring`] hands the aggregator shipper: the
+/// stored ring, the persisted aggregator ack, and the last known
+/// Pod labels.
+pub type AggregatorSource = (fleetr_logs::Ring, Option<u64>, BTreeMap<String, String>);
+
 /// Outcome of one [`LogStore::ship`] pass.
 #[derive(Debug, Default)]
 pub struct ShipReport {
@@ -132,6 +138,11 @@ struct StreamState {
     /// Last known Pod labels; index entries snapshot these at segment
     /// creation, so relabelling does not rewrite history.
     labels: BTreeMap<String, String>,
+    /// Highest stored sequence the cluster aggregator has acked
+    /// (fleetr#293), `None` until the first ack. The aggregator
+    /// shipper resumes from here after a restart or disconnect.
+    #[serde(default)]
+    aggregator_acked_seq: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -584,6 +595,82 @@ impl LogStore {
             out.push((container, payload));
         }
         Ok(out)
+    }
+
+    /// Every stored `(pod, container)` stream, for the aggregator
+    /// shipper ([`crate::log_aggregator::ship_once`]).
+    pub fn streams(&self) -> Vec<(String, String)> {
+        scan_streams(&self.root(), false).into_iter().collect()
+    }
+
+    /// Whether the aggregator still owes this stream an ack: the
+    /// persisted index's newest sequence is past the persisted ack.
+    /// Cheap (two small JSON reads, no segment scan) so the shipper
+    /// can skip caught-up streams every pass; a missing or stale
+    /// index answers `true` and the ring load decides exactly.
+    pub fn aggregator_pending(&self, pod: &str, container: &str) -> bool {
+        let dir = self.stream_dir(pod, container);
+        let state = load_state(&dir);
+        let entries: Vec<StoredEntry> = match std::fs::read(dir.join("index.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(entries) => entries,
+            None => return true,
+        };
+        let newest = entries.iter().map(|e| e.base_seq + e.count).max();
+        match (newest, state.aggregator_acked_seq) {
+            (None, _) => false,
+            (Some(next), None) => next > 0,
+            (Some(next), Some(acked)) => acked + 1 < next,
+        }
+    }
+
+    /// One stored stream as a [`fleetr_logs::Ring`] for the
+    /// aggregator shipper, with the persisted aggregator ack and the
+    /// stream's last known labels. Segment files load verbatim
+    /// (corrupt frames keep their sequence position, so the
+    /// aggregator records them as permanent gaps); a torn tail is
+    /// left for the next ship pass to truncate and is not exported.
+    /// The ring never drops on load: node retention already bounded
+    /// what is on disk, and a dropped un-acked range must reach the
+    /// shipper as a gap report, not vanish here.
+    pub fn load_ring(&self, pod: &str, container: &str) -> Result<AggregatorSource, String> {
+        let dir = self.stream_dir(pod, container);
+        let state = load_state(&dir);
+        let mut ring = fleetr_logs::Ring::new(
+            pod,
+            container,
+            fleetr_logs::Caps {
+                segment_bytes: self.caps.segment_bytes,
+                total_bytes: usize::MAX,
+            },
+        );
+        let mut files = segment_files(&dir);
+        files.sort();
+        for (base, path) in files {
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("reading stored segment failed: {e}"))?;
+            ring.load_segment_bytes(base, &bytes)
+                .map_err(|e| format!("loading stored segment failed: {e:?}"))?;
+        }
+        Ok((ring, state.aggregator_acked_seq, state.labels))
+    }
+
+    /// Persist the aggregator's ack for one stream (fleetr#293), so
+    /// shipping resumes after it instead of re-sending acked records.
+    pub fn record_aggregator_ack(
+        &self,
+        pod: &str,
+        container: &str,
+        acked_seq: Option<u64>,
+    ) -> Result<(), String> {
+        let dir = self.stream_dir(pod, container);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("creating store directory failed: {e}"))?;
+        let mut state = load_state(&dir);
+        state.aggregator_acked_seq = acked_seq;
+        save_json(&dir.join("state.json"), &state)
     }
 
     /// The stored output of one Pod, containers in name order, or `None`
