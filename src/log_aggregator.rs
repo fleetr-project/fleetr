@@ -43,8 +43,8 @@
 //! shortcut: the aggregator does not check that the shipping Node
 //! was assigned the Pod (the design's assignment check); any agent
 //! identity can ship any stream until the aggregator can read
-//! assignments. Add the check when the API log route (child 4)
-//! gives it a store handle.
+//! assignments. The read side is wired (fleetr#296); add the check
+//! when the aggregator gets a way to read assignments.
 //!
 //! Shipping side: [`ship_once`] drives one bounded pass from the
 //! node-local store ([`crate::log_store`]) to the configured
@@ -394,7 +394,8 @@ impl AggregatorStore {
 
     /// Records matching `query` from the persisted segments, via the
     /// sparse index, exactly as the node store answers. This is the
-    /// read side the API log route (child 4) will serve from.
+    /// read side the API log route serves from through
+    /// [`crate::logs::AggregatorLogFetcher`] (fleetr#296).
     pub fn query(&self, query: &Query) -> Result<Vec<Record>, String> {
         let mut index = SparseIndex::new();
         for (pod, container) in scan_streams(&self.root) {

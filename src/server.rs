@@ -905,10 +905,25 @@ pub async fn start_with(
     // operator deleted — stays `admin`-only until `admin` writes policy;
     // startup never reseeds it.
     server.set_rbac_from_store(RbacMode::Enforce);
-    // Pod logs: the API route dials the bound Node's agent through this fetcher.
-    server.set_log_fetcher(Arc::new(crate::logs::AgentLogFetcher::new(
-        tls.client.clone(),
-    )));
+    // Pod logs: the API route dials the bound Node's agent through this
+    // fetcher. With the cluster log aggregator configured, the same
+    // store the shipping listener below writes is the fetcher's
+    // fallback read side (fleetr#296), so shipped logs answer when
+    // the agent cannot.
+    let aggregator_store = cfg.log_aggregator.map(|agg| {
+        Arc::new(crate::log_aggregator::AggregatorStore::new(
+            cfg.data_dir.join("log-aggregator"),
+            agg.caps,
+        ))
+    });
+    let agent_fetcher = Arc::new(crate::logs::AgentLogFetcher::new(tls.client.clone()));
+    match &aggregator_store {
+        Some(store) => server.set_log_fetcher(Arc::new(crate::logs::AggregatorLogFetcher::new(
+            agent_fetcher,
+            store.clone(),
+        ))),
+        None => server.set_log_fetcher(agent_fetcher),
+    }
     // Metrics top: the API route fans out to every Node's agent
     // through this fetcher (fleetr#147).
     server.set_metrics_fetcher(Arc::new(crate::metrics::AgentMetricsFetcher::new(
@@ -979,13 +994,9 @@ pub async fn start_with(
     // Cluster log aggregator (fleetr#293): agents ship node-store
     // records here over mTLS; segments persist under the data dir.
     let mut log_aggregator_addr = None;
-    if let Some(agg) = cfg.log_aggregator {
+    if let (Some(agg), Some(store)) = (cfg.log_aggregator, aggregator_store) {
         let listener = TcpListener::bind(agg.addr).await?;
         log_aggregator_addr = listener.local_addr().ok();
-        let store = Arc::new(crate::log_aggregator::AggregatorStore::new(
-            cfg.data_dir.join("log-aggregator"),
-            agg.caps,
-        ));
         tasks.push(tokio::spawn(crate::log_aggregator::serve(
             listener,
             tls.server.clone(),
