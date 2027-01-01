@@ -40,11 +40,17 @@
 //! is therefore member-or-agent: a single-SAN CA leaf that is not
 //! `admin`. Admin is refused, so shipping has the same one door
 //! shape as fetching, in the opposite direction.
-//! shortcut: the aggregator does not check that the shipping Node
-//! was assigned the Pod (the design's assignment check); any agent
-//! identity can ship any stream until the aggregator can read
-//! assignments. The read side is wired (fleetr#296); add the check
-//! when the aggregator gets a way to read assignments.
+//! On top of that, the assignment check (fleetr#298): a batch for a
+//! Pod that exists bound to a different Node than the shipping
+//! identity is refused and nothing is stored, so one agent cannot
+//! forge another Node's Pod logs. The server shell supplies the
+//! assignment lookup from live stored state. Residual, explicitly:
+//! a Pod absent from the store (or present but unbound) is still
+//! accepted from any agent identity, because agents ship the
+//! backlog of deleted Pods and those logs are exactly what the
+//! aggregator fallback (fleetr#296) exists to serve; a forged
+//! stream for a nonexistent Pod name therefore cannot be told apart
+//! from a deleted Pod's backlog.
 //!
 //! Shipping side: [`ship_once`] drives one bounded pass from the
 //! node-local store ([`crate::log_store`]) to the configured
@@ -726,17 +732,45 @@ fn peer_identity(cert_der: &[u8]) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Pod assignment lookup the server shell supplies: given a Pod
+/// name, the Node it is currently bound to (`spec.node_name`), or
+/// `None` when the Pod is absent from the store or unbound. Called
+/// per batch, so it must read live assignments, not a startup
+/// snapshot.
+pub type AssignmentLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The assignment check (fleetr#298): `Err` when `pod` exists bound
+/// to a Node other than the shipping identity. Bound to the
+/// shipper, absent, and unbound Pods all pass (see module docs for
+/// the absent-Pod residual).
+fn check_assignment(shipper: &str, pod: &str, assignment: &AssignmentLookup) -> Result<(), String> {
+    match assignment(pod) {
+        Some(node) if node != shipper => Err(format!(
+            "Pod {pod} is assigned to Node {node}, not to shipping identity {shipper}; \
+             batch refused"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Serve shipped log batches on `listener` forever, answering each
 /// frame with the protocol core's response. Connections without a
-/// member-or-agent certificate are dropped unanswered.
-pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, store: Arc<AggregatorStore>) {
+/// member-or-agent certificate are dropped unanswered. A batch
+/// failing the assignment check (see [`check_assignment`]) is
+/// answered with an error and nothing is stored.
+pub async fn serve(
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    store: Arc<AggregatorStore>,
+    assignment: AssignmentLookup,
+) {
     let acceptor = TlsAcceptor::from(tls);
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let (acceptor, store) = (acceptor.clone(), store.clone());
+        let (acceptor, store, assignment) = (acceptor.clone(), store.clone(), assignment.clone());
         tokio::spawn(async move {
             let Ok(Ok(mut stream)) = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await
             else {
@@ -748,8 +782,8 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, store: Arc<Agg
                 .peer_certificates()
                 .and_then(|certs| certs.first())
                 .and_then(|leaf| peer_identity(leaf.as_ref()));
-            match identity.as_deref() {
-                Some(name) if name != "admin" => {}
+            let shipper = match identity.as_deref() {
+                Some(name) if name != "admin" => name.to_string(),
                 _ => {
                     eprintln!(
                         "fleetr aggregator: dropping ship connection without a \
@@ -759,7 +793,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, store: Arc<Agg
                     let _ = stream.shutdown().await;
                     return;
                 }
-            }
+            };
             loop {
                 let body = tokio::time::timeout(IO_TIMEOUT, read_frame(&mut stream)).await;
                 let Ok(Ok(Some(body))) = body else {
@@ -767,8 +801,17 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, store: Arc<Agg
                 };
                 let wire = match decode_request(&body) {
                     Ok((message, labels)) => {
-                        match store.receive(&message, &labels, crate::server::now_ms()) {
-                            Ok(response) => encode_response(&response),
+                        let pod = match &message {
+                            ShipMessage::Batch(b) => &b.pod,
+                            ShipMessage::Dropped(d) => &d.pod,
+                        };
+                        match check_assignment(&shipper, pod, &assignment) {
+                            Ok(()) => {
+                                match store.receive(&message, &labels, crate::server::now_ms()) {
+                                    Ok(response) => encode_response(&response),
+                                    Err(error) => WireResponse::Error { error },
+                                }
+                            }
                             Err(error) => WireResponse::Error { error },
                         }
                     }
@@ -946,6 +989,10 @@ mod tests {
     }
 
     fn batch(base_seq: u64, payloads: &[&[u8]], ts_ms: u64) -> ShipMessage {
+        batch_for("web-0", base_seq, payloads, ts_ms)
+    }
+
+    fn batch_for(pod: &str, base_seq: u64, payloads: &[&[u8]], ts_ms: u64) -> ShipMessage {
         let mut bytes = Vec::new();
         for (i, payload) in payloads.iter().enumerate() {
             bytes.extend(
@@ -953,7 +1000,7 @@ mod tests {
                     seq: base_seq + i as u64,
                     ts_ms: ts_ms + i as u64,
                     stream: Stream::Stdout,
-                    pod: "web-0".into(),
+                    pod: pod.into(),
                     container: "main".into(),
                     payload: payload.to_vec(),
                 })
@@ -961,7 +1008,7 @@ mod tests {
             );
         }
         ShipMessage::Batch(ShipBatch {
-            pod: "web-0".into(),
+            pod: pod.into(),
             container: "main".into(),
             base_seq,
             count: payloads.len(),
@@ -970,9 +1017,13 @@ mod tests {
     }
 
     fn stored_payloads(store: &AggregatorStore) -> Vec<Vec<u8>> {
+        stored_payloads_for(store, "web-0")
+    }
+
+    fn stored_payloads_for(store: &AggregatorStore, pod: &str) -> Vec<Vec<u8>> {
         store
             .query(&Query {
-                pod: Some("web-0".into()),
+                pod: Some(pod.into()),
                 ..Query::default()
             })
             .unwrap()
@@ -1261,6 +1312,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_check_refuses_other_nodes_pod_and_accepts_bound_and_absent() {
+        use std::time::SystemTime;
+        // web-0 is bound to agent-b, web-1 to the shipper agent-a,
+        // and gone-0 is absent (deleted Pod backlog).
+        let assignment: AssignmentLookup = Arc::new(|pod| match pod {
+            "web-0" => Some("agent-b".to_string()),
+            "web-1" => Some("agent-a".to_string()),
+            _ => None,
+        });
+        let agg_root = tmp("assignment-agg");
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(AggregatorStore::new(&agg_root, DEFAULT_CAPS));
+        tokio::spawn(serve(listener, server_tls, store.clone(), assignment));
+
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+        let mut stream = dial(addr, "node-1", &agent_tls).await.unwrap();
+        async fn ship(
+            stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+            message: ShipMessage,
+        ) -> Result<Response, String> {
+            let body = encode_request(&message, &BTreeMap::new());
+            stream.write_all(&frame(&body)).await.unwrap();
+            stream.flush().await.unwrap();
+            let answer = read_frame(stream).await.unwrap().unwrap();
+            let wire: WireResponse = serde_json::from_slice(&answer).unwrap();
+            decode_response(wire)
+        }
+
+        // Bound to another Node: refused with an error, nothing stored.
+        let refused = ship(&mut stream, batch_for("web-0", 0, &[b"forged\n"], 1_000)).await;
+        let err = refused.unwrap_err();
+        assert!(
+            err.contains("assigned to Node agent-b"),
+            "unexpected: {err}"
+        );
+        assert!(
+            stored_payloads_for(&store, "web-0").is_empty(),
+            "a refused batch must store nothing"
+        );
+
+        // Bound to the shipper: stored.
+        let accepted = ship(&mut stream, batch_for("web-1", 0, &[b"mine\n"], 1_000)).await;
+        assert!(
+            matches!(accepted, Ok(Response::Ack { stored: 1, .. })),
+            "bound Pod batch must be acked stored: {accepted:?}"
+        );
+        assert_eq!(
+            stored_payloads_for(&store, "web-1"),
+            vec![b"mine\n".to_vec()]
+        );
+
+        // Absent Pod (deleted backlog): stored, the documented residual.
+        let absent = ship(&mut stream, batch_for("gone-0", 0, &[b"backlog\n"], 1_000)).await;
+        assert!(
+            matches!(absent, Ok(Response::Ack { stored: 1, .. })),
+            "absent Pod batch must be acked stored: {absent:?}"
+        );
+        assert_eq!(
+            stored_payloads_for(&store, "gone-0"),
+            vec![b"backlog\n".to_vec()]
+        );
+    }
+
+    #[tokio::test]
     async fn ship_once_over_mutual_tls_and_admin_refused() {
         use std::time::SystemTime;
         // Node store with two shipped records (fleetr#144 tier).
@@ -1295,7 +1417,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let store = Arc::new(AggregatorStore::new(&agg_root, DEFAULT_CAPS));
-        tokio::spawn(serve(listener, server_tls, store.clone()));
+        tokio::spawn(serve(
+            listener,
+            server_tls,
+            store.clone(),
+            Arc::new(|_| None),
+        ));
 
         // The agent identity ships; acked_seq persists in the node
         // store, so a second pass sends nothing.
