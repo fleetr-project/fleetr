@@ -31,10 +31,13 @@
 //! `take_output` returns the error once, so it lands in the Pod logs. The
 //! next backoff-delayed start retries the unpack from scratch.
 //!
-//! Container stdout/stderr lands in the runtime's per-container log file;
-//! the agent drains it into per-Pod log segments every tick through
-//! `take_output`, which truncates the file after draining so neither the
-//! segments (capped) nor the runtime log file grows without bound.
+//! Container stdout/stderr is captured by the runtime through a FIFO
+//! reader thread into its bounded per-container log file
+//! (fleetr-runtime#67); the agent drains it into per-Pod log segments
+//! every tick through `take_output`, which delegates to the runtime's
+//! exactly-once drain, so neither the segments (capped) nor the
+//! runtime log file grows without bound and no output is lost or
+//! duplicated between drains.
 //!
 //! Restart adoption (fleetr#30): `fleetr_runtime::Runtime::new` re-adopts
 //! the containers a previous agent left running (fleetr-runtime#12), but
@@ -126,7 +129,7 @@ use fleetr_runtime::{
     ExecError, ExecOutput, Info, Ipv4Net, Limits, Network, Runtime, Spec, State, Stats,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -174,7 +177,9 @@ pub(crate) trait InnerRuntime {
     fn list(&self) -> Vec<Info>;
     /// Current cgroup usage of container `id` (fleetr#146).
     fn stats(&self, id: &str) -> Option<Stats>;
-    fn log_path(&self, id: &str) -> Option<PathBuf>;
+    /// Drain output written since the last drain, exactly once
+    /// (fleetr-runtime#67).
+    fn take_log_output(&self, id: &str) -> std::io::Result<Vec<u8>>;
     /// Idempotently create the Pod bridge holding `gateway` for `slice`.
     fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()>;
     /// Make the bridge's cluster-IP `/32`s exactly `desired`; returns
@@ -224,8 +229,8 @@ impl InnerRuntime for Runtime {
         Runtime::stats(self, id)
     }
 
-    fn log_path(&self, id: &str) -> Option<PathBuf> {
-        Runtime::log_path(self, id)
+    fn take_log_output(&self, id: &str) -> std::io::Result<Vec<u8>> {
+        Runtime::take_log_output(self, id)
     }
 
     fn ensure_bridge(&self, slice: Ipv4Net, gateway: Ipv4Addr, mtu: u32) -> std::io::Result<()> {
@@ -300,8 +305,6 @@ pub struct OciRuntime<R = Runtime> {
     /// so ids are non-zero, distinct within this process, and (short
     /// of a clock/pid collision) distinct from a previous agent's.
     next_incarnation: u64,
-    /// How much of each container's log file `take_output` already returned.
-    read: BTreeMap<ContainerKey, u64>,
     /// Where `specs` is persisted for restart adoption; `None` in tests
     /// that stub the inner runtime without a state dir.
     specs_path: Option<PathBuf>,
@@ -1215,7 +1218,6 @@ impl<R> OciRuntime<R> {
             layout_digests,
             incarnations,
             next_incarnation: incarnation_seed(),
-            read: BTreeMap::new(),
             specs_path: Some(path),
             state_dir,
             failed: BTreeMap::new(),
@@ -1300,7 +1302,6 @@ impl<R> OciRuntime<R> {
             layout_digests: BTreeMap::new(),
             incarnations: BTreeMap::new(),
             next_incarnation: incarnation_seed(),
-            read: BTreeMap::new(),
             specs_path: None,
             state_dir: None,
             failed: BTreeMap::new(),
@@ -1715,7 +1716,6 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             return fail(self, format!("start container: {e}"));
         }
         self.reservations.remove(&key.pod);
-        self.read.insert(key.clone(), 0);
         Ok(())
     }
 
@@ -1748,7 +1748,6 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
         self.digests.remove(key);
         self.layout_digests.remove(key);
         self.incarnations.remove(key);
-        self.read.remove(key);
         self.remove_unpacked(key);
         self.prune_layouts();
         // Best effort: the container is already stopped, and a stale
@@ -1875,37 +1874,18 @@ impl<R: InnerRuntime> ContainerRuntime for OciRuntime<R> {
             failed.reported = true;
             return Ok(format!("fleetr agent: start failed: {}\n", failed.error).into_bytes());
         }
-        let path = self
-            .inner()
-            .log_path(&id(key))
-            .ok_or_else(|| RuntimeError::NotFound(key.clone()))?;
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(other)?;
-        let done = self.read.entry(key.clone()).or_insert(0);
-        // The file shrank under us (truncated elsewhere): start over rather
-        // than seeking past the end and missing output forever.
-        if f.metadata().map_err(other)?.len() < *done {
-            *done = 0;
-        }
-        f.seek(SeekFrom::Start(*done)).map_err(other)?;
-        let mut out = Vec::new();
-        f.read_to_end(&mut out).map_err(other)?;
-        *done += out.len() as u64;
-        // Truncate after draining: the container's stdout is opened in
-        // append mode, so its next write lands at the new end (offset 0)
-        // and the runtime log file stays bounded by one tick of output
-        // instead of growing for the container's whole life. Best effort:
-        // on failure `done` already covers the drained bytes, so the next
-        // drain returns only new output and retries the truncate.
-        // shortcut: output written between the read above and this truncate
-        // is lost (the copytruncate race); a pipe drained by a reader
-        // thread in fleetr-runtime would close it if that ever matters.
-        if f.set_len(0).is_ok() {
-            *done = 0;
-        }
+        // The runtime drains its bounded log file exactly once
+        // under the same lock its reader thread appends with
+        // (fleetr-runtime#67), so there is no offset to track here
+        // and no copytruncate race. An unknown container is
+        // NotFound, matching the agent's drain-before-stop flow.
+        let out = self.inner().take_log_output(&id(key)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                RuntimeError::NotFound(key.clone())
+            } else {
+                other(e)
+            }
+        })?;
         Ok(out)
     }
 }
@@ -2011,8 +1991,10 @@ mod tests {
         started_limits: Vec<Limits>,
         /// The full spec of every successful start, in order.
         started: Vec<Spec>,
-        /// Log file reported for every container, if set.
-        log: Option<PathBuf>,
+        /// Undrained container output the fake hands out through
+        /// `take_log_output`; shared so a test can append between
+        /// drains, like a running container would.
+        log_output: Arc<std::sync::Mutex<Vec<u8>>>,
         /// Record claims maintained from starts/stops, as the real
         /// runtime's record rescan would report them.
         records: Vec<RecordAllocation>,
@@ -2113,8 +2095,14 @@ mod tests {
             self.stats.get(id).copied()
         }
 
-        fn log_path(&self, _id: &str) -> Option<PathBuf> {
-            self.log.clone()
+        fn take_log_output(&self, id: &str) -> std::io::Result<Vec<u8>> {
+            if !self.containers.contains_key(id) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    id.to_string(),
+                ));
+            }
+            Ok(std::mem::take(&mut *self.log_output.lock().unwrap()))
         }
 
         fn ensure_bridge(
@@ -2337,41 +2325,30 @@ mod tests {
     }
 
     #[test]
-    fn take_output_drains_once_and_truncates_the_runtime_log() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("fleetr-oci-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("log");
-        std::fs::write(&log, b"first\n").unwrap();
+    fn take_output_delegates_to_runtime_drain_exactly_once() {
+        let output = Arc::new(std::sync::Mutex::new(b"first\n".to_vec()));
         let mut rt = OciRuntime::from_inner(FakeRuntime {
-            log: Some(log.clone()),
+            log_output: Arc::clone(&output),
             ..FakeRuntime::default()
         });
+        // Unknown container: NotFound, so the agent's drain flow
+        // treats a vanished container as gone, not as a disk error.
+        assert!(matches!(
+            rt.take_output(&key()),
+            Err(RuntimeError::NotFound(_))
+        ));
         rt.start(&key(), &spec(), true).unwrap();
 
         assert_eq!(rt.take_output(&key()).unwrap(), b"first\n");
-        // Drained output is truncated away, so the runtime log file cannot
-        // grow for the container's whole life; nothing is returned twice.
-        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
-        assert!(rt.take_output(&key()).unwrap().is_empty());
+        assert!(rt.take_output(&key()).unwrap().is_empty(), "nothing twice");
 
-        // Append-mode writes after the truncate land at offset 0 and are
-        // drained exactly once.
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&log)
-            .unwrap()
-            .write_all(b"second\n")
-            .unwrap();
+        // Output written between drains is returned by the next one,
+        // exactly once (fleetr-runtime#67: the runtime's drain is
+        // coordinated with its reader thread, no offset/truncate
+        // bookkeeping lives in the adapter any more).
+        output.lock().unwrap().extend_from_slice(b"second\n");
         assert_eq!(rt.take_output(&key()).unwrap(), b"second\n");
         assert!(rt.take_output(&key()).unwrap().is_empty());
-
-        // A file truncated elsewhere (shorter than the drained offset if
-        // the truncate above had failed) does not wedge later drains.
-        std::fs::write(&log, b"x").unwrap();
-        assert_eq!(rt.take_output(&key()).unwrap(), b"x");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn specs_dir(name: &str) -> PathBuf {
