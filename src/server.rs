@@ -1035,7 +1035,10 @@ async fn control_loop(
     // new leader re-derives it from fresh condition reports.
     let mut evacuation = evacuate.then(Evacuation::default);
     // Rollout-analysis state (fleetr#233) likewise lives here and
-    // resets on leadership loss. Its indicator source
+    // resets on leadership loss; the tracked record itself
+    // persists in each Deployment's `status.rollback`
+    // (fleetr#279), so the next leader reseeds from status. Its
+    // indicator source
     // (fleetr#236) is fed by fetching every agent's cumulative
     // Ingress counters at most every REFRESH_INTERVAL_MS; see
     // crate::indicators for where the series live and why.
@@ -1404,6 +1407,7 @@ mod tests {
     #[test]
     fn peer_signals_reads_node_conditions_and_peer_health_reports() {
         use fleetr_api::cluster::Host as _;
+        use fleetr_api::policy::Verb;
         use fleetr_api::types::{NodeSpec, NodeStatus, ObjectMeta, Resources};
         // Three real members with manual message delivery, so the
         // Node objects land in the leader's store through Raft
@@ -1487,6 +1491,19 @@ mod tests {
                 }),
             },
         };
+        // Create each Node, then publish its conditions as a
+        // status write at the created version, exactly as an
+        // agent's conditions publish lands: a create resets
+        // status (fleetr-api#141), so conditions carried by the
+        // create itself would not survive.
+        let submit = |nodes: &mut [Tracked], write: Write| {
+            let (_, out) = nodes[leader].submit(write).unwrap();
+            let mut queue: std::collections::VecDeque<Envelope> = out.messages.into();
+            while let Some(env) = queue.pop_front() {
+                let to = (env.to - 1) as usize;
+                queue.extend(nodes[to].receive(env).unwrap().messages);
+            }
+        };
         for (id, reported_at_ms) in [
             (fresh_peer, now),
             (stale_peer, now - CONDITIONS_FRESH_MS - 1),
@@ -1497,27 +1514,61 @@ mod tests {
                 now,
             )
             .unwrap();
-            let (_, out) = nodes[leader].submit(write).unwrap();
-            let mut queue: std::collections::VecDeque<Envelope> = out.messages.into();
-            while let Some(env) = queue.pop_front() {
-                let to = (env.to - 1) as usize;
-                queue.extend(nodes[to].receive(env).unwrap().messages);
-            }
+            submit(&mut nodes, write);
         }
         // Drive until both Node objects are readable from the
         // leader's store (the writes committed and applied).
+        let mut created = Vec::new();
+        for _ in 0..100 {
+            drive(&mut nodes, 1);
+            let reader = Reader::new(nodes[leader].member.store());
+            if let (Ok(fresh), Ok(stale)) = (
+                reader.get::<Node>(&node_identity(fresh_peer), None),
+                reader.get::<Node>(&node_identity(stale_peer), None),
+            ) {
+                created = vec![fresh, stale];
+                break;
+            }
+        }
+        assert_eq!(created.len(), 2, "Node creates never landed");
+        for (mut node, reported_at_ms) in created
+            .into_iter()
+            .zip([now, now - CONDITIONS_FRESH_MS - 1])
+        {
+            node.status = node_with_conditions(
+                if node.metadata.name == node_identity(fresh_peer) {
+                    fresh_peer
+                } else {
+                    stale_peer
+                },
+                reported_at_ms,
+            )
+            .status;
+            let write = Write::put_as(
+                Verb::Status,
+                node,
+                Audit::new("admin", Some("peer_signals test")),
+                now,
+            )
+            .unwrap();
+            submit(&mut nodes, write);
+        }
+        // Drive until both conditions reports are readable.
         let mut landed = false;
         for _ in 0..100 {
             drive(&mut nodes, 1);
             let reader = Reader::new(nodes[leader].member.store());
-            if reader.get::<Node>(&node_identity(fresh_peer), None).is_ok()
-                && reader.get::<Node>(&node_identity(stale_peer), None).is_ok()
-            {
+            let has_conditions = |id: NodeId| {
+                reader
+                    .get::<Node>(&node_identity(id), None)
+                    .is_ok_and(|n| n.status.conditions.is_some())
+            };
+            if has_conditions(fresh_peer) && has_conditions(stale_peer) {
                 landed = true;
                 break;
             }
         }
-        assert!(landed, "Node writes never landed in the leader's store");
+        assert!(landed, "Node conditions never landed in the leader's store");
 
         // The stale peer also reports a snapshot it failed to
         // install; no further driving, so no AppendResp proof can
