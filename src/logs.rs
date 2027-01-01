@@ -448,7 +448,7 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
 
 /// [`read_pod_logs`] with a historical query (fleetr#145). The empty query
 /// is the plain live fetch. A non-empty query reads the node-local log
-/// store — records whose ship timestamp is inside the inclusive window
+/// store — records whose capture timestamp is inside the inclusive window
 /// and whose segment label snapshot carries every selector pair — plus,
 /// per container in name order after that container's shipped records,
 /// the not-yet-shipped source records past the shipper's persisted
@@ -458,19 +458,19 @@ pub fn read_pod_logs(log_dir: &Path, pod: &str) -> Result<String, String> {
 /// Node never held — is `Ok("")`, not an error, so the API's deleted-Pod
 /// fan-out can ask every Node and concatenate.
 ///
-/// shortcut: unshipped records carry no capture timestamp (the source
-/// segments have none), so they are treated as captured at query time:
-/// they are included only when the window reaches the present
-/// (`since_ms` absent or not after now, and `until_ms` absent or not
-/// before now), and a window ending in the past never sees them, even
-/// if they were in fact captured inside it. Their label filtering uses
-/// the stream's current label snapshot, which is empty until the first
-/// ship pass, so a selector can hide a never-shipped stream. A crash
-/// between a ship pass's segment sync and its state write can also
-/// surface that one batch twice (shipped and still past the persisted
-/// offset), the same bound the store already accepts for re-shipping.
-/// All of this becomes exact when the agent writer switches to
-/// versioned records (see [`crate::log_store`]).
+/// Unshipped records carrying a capture timestamp (fleetr-agent#63)
+/// are filtered by that timestamp exactly, so a window ending in the
+/// past sees one captured inside it and not one captured after it.
+/// shortcut: an untimed legacy/v1 unshipped record has no capture
+/// timestamp, so it is treated as captured at query time — included
+/// only when the window reaches the present (`since_ms` absent or not
+/// after now, and `until_ms` absent or not before now). Their label
+/// filtering uses the stream's current label snapshot, which is empty
+/// until the first ship pass, so a selector can hide a never-shipped
+/// stream. A crash between a ship pass's segment sync and its state
+/// write can also surface that one batch twice (shipped and still
+/// past the persisted offset), the same bound the store already
+/// accepts for re-shipping.
 pub fn read_pod_logs_query(log_dir: &Path, pod: &str, query: &LogQuery) -> Result<String, String> {
     read_pod_logs_query_at(log_dir, pod, query, crate::server::now_ms())
 }
@@ -513,12 +513,14 @@ fn read_pod_logs_query_at(
             .or_default()
             .extend(record.payload);
     }
-    let reaches_present = query.since_ms.is_none_or(|since| since <= now_ms)
-        && query.until_ms.is_none_or(|until| now_ms <= until);
-    if reaches_present {
-        for (container, payload) in store.unshipped(pod, &query.labels)? {
-            by_container.entry(container).or_default().extend(payload);
-        }
+    for (container, payload) in store.unshipped(
+        pod,
+        &query.labels,
+        query.since_ms.unwrap_or(0),
+        query.until_ms.unwrap_or(u64::MAX),
+        now_ms,
+    )? {
+        by_container.entry(container).or_default().extend(payload);
     }
     let mut out = Vec::new();
     for payload in by_container.into_values() {
@@ -618,8 +620,13 @@ mod tests {
         d
     }
 
-    /// Capture `output` as container `container` of Pod `pod` in real segments.
+    /// Capture `output` as container `container` of Pod `pod` in real
+    /// segments, stamped at 1_000 ms so window tests are deterministic.
     fn capture(root: &Path, pod: &str, container: &str, output: &[u8]) {
+        capture_at(root, pod, container, output, 1_000);
+    }
+
+    fn capture_at(root: &Path, pod: &str, container: &str, output: &[u8], captured_ms: u64) {
         let mut rt = FakeRuntime::default();
         let key = ContainerKey {
             pod: pod.into(),
@@ -634,7 +641,7 @@ mod tests {
         };
         rt.start(&key, &spec, true).unwrap();
         rt.emit(&key, output);
-        assert!(logs.pump(&mut rt).is_empty());
+        assert!(logs.pump_at(&mut rt, captured_ms).is_empty());
     }
 
     #[test]
@@ -742,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn query_includes_unshipped_records_only_when_window_reaches_present() {
+    fn query_unshipped_records_filter_by_capture_time() {
         let root = tmp("query-unshipped");
         capture(&root, "web-0", "main", b"shipped\n");
         let labels = std::collections::BTreeMap::from([(
@@ -752,7 +759,7 @@ mod tests {
         let report = LogStore::new(&root).ship(&labels, 1_000);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         // Captured after the ship pass: not in the store yet.
-        capture(&root, "web-0", "main", b"fresh\n");
+        capture_at(&root, "web-0", "main", b"fresh\n", 1_500);
         let at = |since, until, app| {
             read_pod_logs_query_at(&root, "web-0", &log_query(since, until, app), 2_000).unwrap()
         };
@@ -767,9 +774,17 @@ mod tests {
             "started img\nshipped\nstarted img\nfresh\n",
             "matching selector keeps the unshipped tail"
         );
-        // Window ending in the past: only shipped records, even though
-        // the unshipped ones may have been captured inside it.
-        assert_eq!(at(Some(0), Some(1_500), None), "started img\nshipped\n");
+        // Window ending in the past but covering the unshipped
+        // record's capture time: it is included, filtered by capture
+        // time exactly (fleetr#280), not hidden until shipped.
+        assert_eq!(
+            at(Some(0), Some(1_500), None),
+            "started img\nshipped\nstarted img\nfresh\n"
+        );
+        // Just before its capture time, and a window holding only the
+        // unshipped record: exact on both bounds.
+        assert_eq!(at(Some(0), Some(1_499), None), "started img\nshipped\n");
+        assert_eq!(at(Some(1_500), Some(1_500), None), "started img\nfresh\n");
         assert_eq!(at(None, Some(1_000), None), "started img\nshipped\n");
         // Window starting after now: neither half matches.
         assert_eq!(at(Some(2_001), None, None), "");
@@ -787,6 +802,24 @@ mod tests {
             read_pod_logs_query(&root, "web-0", &log_query(Some(0), None, None)).unwrap(),
             "started img\nshipped\nstarted img\nfresh\n"
         );
+    }
+
+    #[test]
+    fn query_untimed_unshipped_records_fall_back_to_query_time() {
+        let root = tmp("query-unshipped-untimed");
+        // A legacy/untimed source record: `append` stores no capture
+        // time, so the window rule treats it as captured at query time.
+        let dir = root.join("web-0").join("main");
+        let mut writer = fleetr_agent::SegmentWriter::open(&dir, LOG_CAPS).unwrap();
+        writer.append(b"untimed\n").unwrap();
+        drop(writer);
+        let at = |since, until| {
+            read_pod_logs_query_at(&root, "web-0", &log_query(since, until, None), 2_000).unwrap()
+        };
+        // Window reaching the present sees it; a past window does not.
+        assert_eq!(at(Some(0), Some(2_000)), "untimed\n");
+        assert_eq!(at(Some(0), Some(1_999)), "");
+        assert_eq!(at(Some(2_001), None), "");
     }
 
     #[test]

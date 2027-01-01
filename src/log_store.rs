@@ -46,12 +46,17 @@
 //!   offsets regressed) and ships it as a new generation appended after
 //!   the old one, never deduplicated against it.
 //!
-//! Timestamps are ship time, not capture time (the source segments carry
-//! no timestamps), and the stream is recorded as stdout because the
-//! source merges stdout/stderr. shortcut: both become exact when the
-//! agent writer switches to versioned records (fleetr-logs design,
-//! child issue 1); until then a record's `ts_ms` is within one tick of
-//! capture for a caught-up shipper.
+//! A stored record's `ts_ms` is the source record's capture time
+//! (`captured_ms`, fleetr-agent#63) when it carries one; untimed
+//! legacy/v1 records fall back to ship time. The stream maps
+//! stdout/stderr through exactly. shortcut: `fleetr_logs::Stream` has
+//! no merged variant, so a source record tagged `Merged` (what the
+//! agent pump records today, because the runtime drain merges
+//! stdout/stderr) and an untagged legacy record are both stored as
+//! stdout — that attribution is lossy, not a claim the bytes came from
+//! stdout. Adding a merged variant to the stored format is
+//! fleetr-project/fleetr-logs#5; until it lands, only records the
+//! writer explicitly tagged stderr read back as stderr.
 
 use fleetr_logs::{IndexEntry, Query, Record, SegmentSummary, SparseIndex, Stream};
 use serde::{Deserialize, Serialize};
@@ -254,25 +259,27 @@ impl LogStore {
             state.source_dir_id = dir_id;
         }
 
-        let mut records = fleetr_agent::logseg::read_from(&source_dir, state.next_source_seq)
-            .map_err(|e| format!("reading source segments failed: {e:?}"))?;
+        let mut records =
+            fleetr_agent::logseg::read_records_from(&source_dir, state.next_source_seq)
+                .map_err(|e| format!("reading source segments failed: {e:?}"))?;
         if records.is_empty() && state.next_source_seq > 0 {
             // Nothing at or after the cursor: either caught up, or the
             // Pod was recreated and its offsets restarted below the
             // cursor (the directory-identity check above usually catches
             // this first). Probe the record before the cursor.
-            let probe = fleetr_agent::logseg::read_from(&source_dir, state.next_source_seq - 1)
-                .map_err(|e| format!("reading source segments failed: {e:?}"))?;
+            let probe =
+                fleetr_agent::logseg::read_records_from(&source_dir, state.next_source_seq - 1)
+                    .map_err(|e| format!("reading source segments failed: {e:?}"))?;
             if probe.is_empty() {
                 state.generation += 1;
                 state.next_source_seq = 0;
                 state_dirty = true;
-                records = fleetr_agent::logseg::read_from(&source_dir, 0)
+                records = fleetr_agent::logseg::read_records_from(&source_dir, 0)
                     .map_err(|e| format!("reading source segments failed: {e:?}"))?;
             }
         }
-        if let Some((first, _)) = records.first() {
-            if *first > state.next_source_seq {
+        if let Some(first) = records.first().map(|r| r.offset) {
+            if first > state.next_source_seq {
                 eprintln!(
                     "fleetr agent: log store gap for {pod}/{container}: source \
                      offsets {}..{first} were dropped by source retention \
@@ -284,11 +291,11 @@ impl LogStore {
         // Backpressure bound, but always ship at least one record.
         let mut budget = self.caps.ship_bytes_per_tick;
         let mut take = 0;
-        for (_, payload) in &records {
-            if take > 0 && payload.len() > budget {
+        for record in &records {
+            if take > 0 && record.payload.len() > budget {
                 break;
             }
-            budget = budget.saturating_sub(payload.len());
+            budget = budget.saturating_sub(record.payload.len());
             take += 1;
         }
         let backlog = take < records.len();
@@ -304,12 +311,15 @@ impl LogStore {
                 .map(|e| e.base_seq + e.count)
                 .max()
                 .unwrap_or(0);
-            for (_, payload) in &records {
-                for chunk in payload.chunks(MAX_PAYLOAD) {
+            for source in &records {
+                // Capture time when the source record carries one;
+                // ship time only for untimed legacy/v1 records.
+                let ts_ms = source.captured_ms.unwrap_or(now_ms);
+                for chunk in source.payload.chunks(MAX_PAYLOAD) {
                     let record = Record {
                         seq: next_seq,
-                        ts_ms: now_ms,
-                        stream: Stream::Stdout,
+                        ts_ms,
+                        stream: stored_stream(source.stream),
                         pod: pod.to_string(),
                         container: container.to_string(),
                         payload: chunk.to_vec(),
@@ -328,8 +338,8 @@ impl LogStore {
                             base_seq: next_seq,
                             count: 0,
                             bytes: 0,
-                            min_ts_ms: now_ms,
-                            max_ts_ms: now_ms,
+                            min_ts_ms: ts_ms,
+                            max_ts_ms: ts_ms,
                             labels: state.labels.clone(),
                         });
                     }
@@ -345,14 +355,14 @@ impl LogStore {
                         .map_err(|e| format!("appending stored segment failed: {e}"))?;
                     active.count += 1;
                     active.bytes += framed.len() as u64;
-                    active.min_ts_ms = active.min_ts_ms.min(now_ms);
-                    active.max_ts_ms = active.max_ts_ms.max(now_ms);
+                    active.min_ts_ms = active.min_ts_ms.min(ts_ms);
+                    active.max_ts_ms = active.max_ts_ms.max(ts_ms);
                     next_seq += 1;
                     shipped += 1;
                 }
             }
-            if let Some((last, _)) = records.last() {
-                state.next_source_seq = last + 1;
+            if let Some(last) = records.last() {
+                state.next_source_seq = last.offset + 1;
             }
         }
         let pruned = self.prune(&dir, &mut entries, now_ms)?;
@@ -516,10 +526,21 @@ impl LogStore {
     /// stream never shipped has an empty snapshot, so a non-empty
     /// selector excludes it until the first ship pass records labels.
     /// Containers with nothing unshipped are omitted.
+    ///
+    /// Only records inside the inclusive `[from_ms, to_ms]` window are
+    /// returned: a record carrying a capture time is filtered by that
+    /// time exactly, so a window ending in the past still sees an
+    /// unshipped record captured inside it. An untimed legacy/v1
+    /// record has no capture time to filter by, so it keeps the old
+    /// rule — treated as captured at `now_ms`, included only when the
+    /// window reaches the present.
     pub fn unshipped(
         &self,
         pod: &str,
         labels: &BTreeMap<String, String>,
+        from_ms: u64,
+        to_ms: u64,
+        now_ms: u64,
     ) -> Result<Vec<(String, Vec<u8>)>, String> {
         let mut out = Vec::new();
         for container in subdirs(&self.log_dir.join(pod)) {
@@ -539,7 +560,7 @@ impl LogStore {
                 start = 0;
             }
             let read = |from: u64| {
-                fleetr_agent::logseg::read_from(&source_dir, from)
+                fleetr_agent::logseg::read_records_from(&source_dir, from)
                     .map_err(|e| format!("reading source segments failed: {e:?}"))
             };
             let mut records = read(start)?;
@@ -551,12 +572,17 @@ impl LogStore {
                     records = read(0)?;
                 }
             }
-            if records.is_empty() {
-                continue;
-            }
             let mut payload = Vec::new();
-            for (_, record) in records {
-                payload.extend(record);
+            for record in records {
+                // Timed records filter by capture time; untimed ones
+                // are treated as captured at query time.
+                let ts_ms = record.captured_ms.unwrap_or(now_ms);
+                if ts_ms >= from_ms && ts_ms <= to_ms {
+                    payload.extend(record.payload);
+                }
+            }
+            if payload.is_empty() {
+                continue;
             }
             out.push((container, payload));
         }
@@ -580,6 +606,19 @@ impl LogStore {
             out.extend(record.payload);
         }
         Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+    }
+}
+
+/// The stored stream for a source record's stream tag. Stdout and
+/// stderr map through exactly; `Merged` and untagged (legacy/v1)
+/// records are stored as stdout because `fleetr_logs::Stream` has no
+/// merged variant yet — lossy attribution, documented at module level.
+fn stored_stream(stream: Option<fleetr_agent::logseg::Stream>) -> Stream {
+    match stream {
+        Some(fleetr_agent::logseg::Stream::Stderr) => Stream::Stderr,
+        Some(fleetr_agent::logseg::Stream::Stdout)
+        | Some(fleetr_agent::logseg::Stream::Merged)
+        | None => Stream::Stdout,
     }
 }
 
@@ -697,6 +736,20 @@ mod tests {
         writer.append(payload).unwrap();
     }
 
+    /// Append one source record with a capture time and stream tag.
+    fn emit_at(
+        root: &Path,
+        pod: &str,
+        container: &str,
+        payload: &[u8],
+        captured_ms: u64,
+        stream: fleetr_agent::logseg::Stream,
+    ) {
+        let dir = root.join(pod).join(container);
+        let mut writer = SegmentWriter::open(&dir, SOURCE_CAPS).unwrap();
+        writer.append_at(payload, captured_ms, stream).unwrap();
+    }
+
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, BTreeMap<String, String>> {
         BTreeMap::from([(
             "web-0".to_string(),
@@ -749,6 +802,62 @@ mod tests {
             .unwrap();
         assert!(later.is_empty());
         assert_eq!(store.read_pod("gone-0").unwrap(), None);
+    }
+
+    #[test]
+    fn shipped_records_keep_capture_time_and_stream() {
+        use fleetr_agent::logseg::Stream as SourceStream;
+        let root = tmp("capture-time");
+        // Captured long before the ship pass at 10_000.
+        emit_at(&root, "web-0", "main", b"err\n", 100, SourceStream::Stderr);
+        emit_at(&root, "web-0", "main", b"out\n", 200, SourceStream::Stdout);
+        emit_at(
+            &root,
+            "web-0",
+            "main",
+            b"merged\n",
+            300,
+            SourceStream::Merged,
+        );
+        // Untimed legacy record: no capture time, no stream tag.
+        emit(&root, "web-0", "main", b"legacy\n");
+        let store = LogStore::new(&root);
+        let report = store.ship(&BTreeMap::new(), 10_000);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let records = store
+            .query(&Query {
+                pod: Some("web-0".into()),
+                ..Query::default()
+            })
+            .unwrap();
+        let got: Vec<(&[u8], u64, Stream)> = records
+            .iter()
+            .map(|r| (r.payload.as_slice(), r.ts_ms, r.stream))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                // Capture time, not ship time; stderr stays stderr.
+                (b"err\n".as_slice(), 100, Stream::Stderr),
+                (b"out\n".as_slice(), 200, Stream::Stdout),
+                // Merged has no stored variant yet: stored as stdout,
+                // the documented lossy mapping.
+                (b"merged\n".as_slice(), 300, Stream::Stdout),
+                // Untimed falls back to ship time and stdout.
+                (b"legacy\n".as_slice(), 10_000, Stream::Stdout),
+            ]
+        );
+        // A past window around one capture time returns only it, even
+        // though everything shipped at 10_000.
+        let window = store
+            .query(&Query {
+                pod: Some("web-0".into()),
+                from_ms: 150,
+                to_ms: 250,
+                ..Query::default()
+            })
+            .unwrap();
+        assert_eq!(payloads(window), vec![b"out\n".to_vec()]);
     }
 
     #[test]
