@@ -18,7 +18,7 @@ use fleetr_api::api::{Audit, Reader};
 use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, ReqId, Write};
 use fleetr_api::http::{Client, Server};
 use fleetr_api::policy::{DenialRecord, PolicySnapshot};
-use fleetr_api::types::{Node, NodeConditionsReport};
+use fleetr_api::types::{Node, NodeConditionsReport, Pod};
 use fleetr_pki::{Leaf, LeafResolver, Trust, Usage};
 use fleetr_raft::heal::{HealAction, HealConfig, HealthMonitor, MemberHealth, Observation};
 use fleetr_raft::{Index, Membership, NodeId, Role};
@@ -31,7 +31,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -422,6 +422,56 @@ impl HealDriver {
 
 type Disk = Member<FileWal, FileAudit>;
 
+/// Live Pod -> bound Node assignments for the log aggregator's
+/// assignment check (fleetr#298), shared between the [`Tracked`]
+/// host (which refreshes it from the same stored state the API
+/// server reads, on every tick/receive where the revision moved)
+/// and the aggregator listener (which reads it per batch). Only
+/// bound Pods are recorded; an absent or unbound Pod looks up as
+/// `None`. This is a refreshed view of live state, not a startup
+/// snapshot: a bind applied by a tick or a Raft receive is visible
+/// to the next shipped batch.
+#[derive(Default)]
+struct PodAssignments {
+    state: Mutex<(Option<u64>, BTreeMap<String, String>)>,
+}
+
+impl PodAssignments {
+    fn refresh(&self, store: &Store) {
+        let revision = store.current_revision();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == Some(revision) {
+            return;
+        }
+        // A failed list (corrupt stored Pod) keeps the previous
+        // assignments rather than clearing them: refusing a bound
+        // Pod's batch is recoverable by re-shipping, accepting a
+        // forged one is not. The revision stays unrecorded so the
+        // next publish retries.
+        let Ok((pods, _)) = Reader::new(store).list::<Pod>(None) else {
+            return;
+        };
+        state.1 = pods
+            .into_iter()
+            .filter_map(|pod| pod.spec.node_name.map(|node| (pod.metadata.name, node)))
+            .collect();
+        state.0 = Some(revision);
+    }
+
+    fn lookup(self: &Arc<Self>) -> crate::log_aggregator::AssignmentLookup {
+        let assignments = self.clone();
+        Arc::new(move |pod: &str| {
+            assignments
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .get(pod)
+                .cloned()
+        })
+    }
+}
+
 /// A [`Member`] that publishes whether it is the Raft leader, so the controller task can
 /// act only on the leader without reaching into the server.
 struct Tracked {
@@ -434,6 +484,9 @@ struct Tracked {
     stopped: Arc<AtomicBool>,
     /// Raft self-healing driver, when `NodeConfig::raft_heal` is on.
     heal: Option<HealDriver>,
+    /// Pod assignments for the log aggregator check (fleetr#298),
+    /// refreshed in `publish`.
+    assignments: Arc<PodAssignments>,
 }
 
 impl Tracked {
@@ -464,6 +517,7 @@ impl Tracked {
     fn publish(&self) {
         let lead = self.member.replica().node().role() == Role::Leader;
         self.leader.store(lead, Ordering::SeqCst);
+        self.assignments.refresh(self.member.store());
     }
 
     /// One self-healing step (fleetr#195): feed this tick's peer
@@ -882,6 +936,11 @@ pub async fn start_with(
     let replica = Replica::open_with_audit(raft_config(&cfg), wal, audit)?;
     // The boot time keeps request ids unique across restarts of this node.
     let member = Member::new(replica, now_ms());
+    // Seed the assignment view from the reopened store so the
+    // aggregator check is correct before the first tick, then let
+    // `Tracked::publish` keep it live (fleetr#298).
+    let assignments = Arc::new(PodAssignments::default());
+    assignments.refresh(member.store());
     let leader = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let (outbox_tx, outbox_rx) = mpsc::unbounded_channel();
@@ -892,6 +951,7 @@ pub async fn start_with(
             leader: leader.clone(),
             stopped: stopped.clone(),
             heal: cfg.raft_heal.then(|| HealDriver::new(cfg.heartbeat_ticks)),
+            assignments: assignments.clone(),
         },
         outbox_tx,
     );
@@ -1001,6 +1061,7 @@ pub async fn start_with(
             listener,
             tls.server.clone(),
             store,
+            assignments.lookup(),
         )));
     }
     Ok(Running {
@@ -1529,6 +1590,7 @@ mod tests {
                     leader: Arc::new(AtomicBool::new(false)),
                     stopped: Arc::new(AtomicBool::new(false)),
                     heal: None,
+                    assignments: Arc::new(PodAssignments::default()),
                 }
             })
             .collect();
@@ -1725,6 +1787,7 @@ mod tests {
             leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             heal: None,
+            assignments: Arc::new(PodAssignments::default()),
         };
         // A complete snapshot chunk whose payload is not a store
         // image: the replica's install fails, and the failure must
