@@ -312,6 +312,9 @@ impl Cluster {
             pod_cidr: agent::DEFAULT_POD_CIDR.into(),
             service_cidr: agent::DEFAULT_SERVICE_CIDR.into(),
             nat_egress: true,
+            // Loopback service CIDR: proxy binds succeed
+            // without a bridge (fleetr#287).
+            bridge_addresses: true,
         };
         tokio::spawn(agent::run(
             cfg,
