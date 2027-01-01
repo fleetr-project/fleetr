@@ -28,7 +28,12 @@
 //! verifies. Any failure (truncation, corruption, a name that is not
 //! a plain file name, a duplicate) removes the staging directory and
 //! leaves the destination untouched, so a partial or corrupt image
-//! is never visible where restore would look for it.
+//! is never visible where restore would look for it. The destination
+//! must be empty, so a stale image can never mix with the new one,
+//! and received files are owner-only (`0600` on Unix) because a
+//! checkpoint image is process memory. The sender likewise refuses
+//! an empty image and any entry that is not a regular file, so an
+//! incomplete image is never acknowledged as verified.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -98,14 +103,27 @@ pub fn send_image_dir<S: Read + Write>(stream: &mut S, dir: &Path) -> io::Result
     let mut names: Vec<String> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.metadata()?.is_file() {
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("checkpoint file name is not UTF-8".into()))?;
-            validate_name(&name)?;
-            names.push(name);
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("checkpoint file name is not UTF-8".into()))?;
+        // `DirEntry::metadata` does not follow symlinks, so a symlink
+        // (like a subdirectory or device) is not a regular file here.
+        // Skipping such an entry would acknowledge an incomplete
+        // image as verified and only fail at restore on the target.
+        if !entry.metadata()?.is_file() {
+            return Err(invalid(format!(
+                "checkpoint image entry {name} is not a regular file; \
+                 refusing to send an incomplete image"
+            )));
         }
+        validate_name(&name)?;
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(invalid(
+            "checkpoint image is empty; refusing to send it".into(),
+        ));
     }
     names.sort();
     if names.len() > MAX_FILES as usize {
@@ -172,6 +190,11 @@ fn receive_inner<S: Read + Write>(stream: &mut S, staging: &Path) -> io::Result<
     let mut count = [0u8; 4];
     stream.read_exact(&mut count)?;
     let count = u32::from_be_bytes(count);
+    if count == 0 {
+        return Err(invalid(
+            "checkpoint image is empty (zero files); refusing it".into(),
+        ));
+    }
     if count > MAX_FILES {
         return Err(invalid(format!(
             "checkpoint image claims {count} files, over the {MAX_FILES} limit"
@@ -207,7 +230,17 @@ fn receive_inner<S: Read + Write>(stream: &mut S, staging: &Path) -> io::Result<
         let mut expected = [0u8; 32];
         stream.read_exact(&mut expected)?;
 
-        let mut file = fs::File::create(staging.join(&name))?;
+        // Owner-only from creation: the staging dir is 0700, but the
+        // file mode is what survives the rename into the destination,
+        // and a checkpoint image is process memory.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(staging.join(&name))?;
         let mut hasher = Sha256::new();
         let mut remaining = len;
         let mut buf = vec![0u8; CHUNK];
@@ -230,22 +263,64 @@ fn receive_inner<S: Read + Write>(stream: &mut S, staging: &Path) -> io::Result<
     Ok(names)
 }
 
-/// Receive an image into `dst`, which must already exist (the caller
-/// owns creating it, e.g. `fleetr_runtime`'s `ImageDir::create`).
-/// Files are staged beside `dst` and moved in only after the whole
-/// image verifies; on failure `dst` is left exactly as it was.
+fn send_ack<S: Write>(stream: &mut S, result: &io::Result<TransferReport>) -> io::Result<()> {
+    match result {
+        Ok(_) => {
+            stream.write_all(b"K")?;
+            stream.flush()
+        }
+        Err(e) => {
+            // Best effort: tell the sender why, but the local error
+            // is the one that matters if the stream is already gone.
+            let msg = e.to_string();
+            let msg = &msg.as_bytes()[..msg.len().min(u16::MAX as usize)];
+            let _ = stream.write_all(b"E");
+            let _ = stream.write_all(&(msg.len() as u16).to_be_bytes());
+            let _ = stream.write_all(msg);
+            let _ = stream.flush();
+            Ok(())
+        }
+    }
+}
+
+/// Receive an image into `dst`, which must already exist and be empty
+/// (the caller owns creating it, e.g. `fleetr_runtime`'s
+/// `ImageDir::create`). A non-empty destination is refused before
+/// anything is read, so stale files from an earlier image can never
+/// mix into the received one. Files are staged beside `dst` and
+/// moved in only after the whole image verifies; on failure `dst`
+/// is left exactly as it was.
 pub fn receive_image_dir<S: Read + Write>(
     stream: &mut S,
     dst: &Path,
 ) -> io::Result<TransferReport> {
     if !dst.is_dir() {
-        return Err(io::Error::new(
+        let result = Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
                 "checkpoint destination {} is not a directory",
                 dst.display()
             ),
         ));
+        let _ = send_ack(stream, &result);
+        return result;
+    }
+    match fs::read_dir(dst).and_then(|mut entries| entries.next().transpose()) {
+        Ok(Some(_)) => {
+            let result = Err(invalid(format!(
+                "checkpoint destination {} is not empty; refusing to mix \
+                 a received image with existing files",
+                dst.display()
+            )));
+            let _ = send_ack(stream, &result);
+            return result;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let result = Err(e);
+            let _ = send_ack(stream, &result);
+            return result;
+        }
     }
     let staging = staging_path(dst);
     let _ = fs::remove_dir_all(&staging);
@@ -271,22 +346,7 @@ pub fn receive_image_dir<S: Read + Write>(
     });
     let _ = fs::remove_dir_all(&staging);
 
-    match &result {
-        Ok(_) => {
-            stream.write_all(b"K")?;
-            stream.flush()?;
-        }
-        Err(e) => {
-            // Best effort: tell the sender why, but the local error
-            // is the one that matters if the stream is already gone.
-            let msg = e.to_string();
-            let msg = &msg.as_bytes()[..msg.len().min(u16::MAX as usize)];
-            let _ = stream.write_all(b"E");
-            let _ = stream.write_all(&(msg.len() as u16).to_be_bytes());
-            let _ = stream.write_all(msg);
-            let _ = stream.flush();
-        }
-    }
+    send_ack(stream, &result)?;
     result
 }
 
@@ -381,7 +441,6 @@ mod tests {
         let root = temp_dir("corrupt");
         let dst = root.join("node-b-image");
         fs::create_dir_all(&dst).unwrap();
-        fs::write(dst.join("marker"), b"keep me").unwrap();
 
         let (addr, receiver) = spawn_receiver(dst.clone());
         let mut stream = TcpStream::connect(addr).expect("connect receiver");
@@ -407,7 +466,7 @@ mod tests {
             err.to_string().contains("SHA-256"),
             "error must name the verification failure: {err}"
         );
-        assert_eq!(fs::read(dst.join("marker")).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
         assert!(
             !dst.join("core.img").exists(),
             "no part of a corrupt image may reach the destination"
@@ -474,6 +533,123 @@ mod tests {
             .expect("receiver thread")
             .expect_err("truncated image must be rejected");
         assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        assert_no_staging_left(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn sender_rejects_non_regular_entries_and_empty_image() {
+        // Review probe (fleetr#286): a subdirectory and a symlink were
+        // silently skipped and the incomplete image acked as verified.
+        let root = temp_dir("sender-rejects");
+        let mut sink = io::Cursor::new(Vec::new());
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let err = send_image_dir(&mut sink, &empty).expect_err("empty image must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+
+        let with_subdir = root.join("with-subdir");
+        fs::create_dir_all(with_subdir.join("nested")).unwrap();
+        fs::write(with_subdir.join("core.img"), b"core").unwrap();
+        fs::write(with_subdir.join("nested").join("pages.img"), b"pages").unwrap();
+        let err = send_image_dir(&mut sink, &with_subdir)
+            .expect_err("subdirectory must not be silently skipped");
+        assert!(err.to_string().contains("nested"), "{err}");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let with_link = root.join("with-link");
+            fs::create_dir_all(&with_link).unwrap();
+            fs::write(with_link.join("core.img"), b"core").unwrap();
+            std::os::unix::fs::symlink("core.img", with_link.join("link.img")).unwrap();
+            let err = send_image_dir(&mut sink, &with_link)
+                .expect_err("symlink must not be silently skipped");
+            assert!(err.to_string().contains("link.img"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn receiver_rejects_zero_file_count() {
+        let root = temp_dir("zero-count");
+        let dst = root.join("node-b-image");
+        fs::create_dir_all(&dst).unwrap();
+        let (addr, receiver) = spawn_receiver(dst.clone());
+        let mut stream = TcpStream::connect(addr).expect("connect receiver");
+        stream.write_all(MAGIC).unwrap();
+        stream.write_all(&0u32.to_be_bytes()).unwrap();
+        stream.flush().unwrap();
+        let err = receiver
+            .join()
+            .expect("receiver thread")
+            .expect_err("zero-file image must be rejected, not acked");
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn received_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("owner-only");
+        let src = root.join("node-a-image");
+        let dst = root.join("node-b-image");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("core.img"), b"process memory").unwrap();
+        let (addr, receiver) = spawn_receiver(dst.clone());
+        let mut stream = TcpStream::connect(addr).expect("connect receiver");
+        send_image_dir(&mut stream, &src).expect("send image");
+        receiver.join().expect("receiver thread").expect("receive");
+        let mode = fs::metadata(dst.join("core.img"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "checkpoint file must not be group/world-readable"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_empty_destination_is_refused_and_left_untouched() {
+        // Review probe (fleetr#286): a stale file in the destination
+        // survived a successful receive and would mix into restore.
+        let root = temp_dir("non-empty-dst");
+        let src = root.join("node-a-image");
+        let dst = root.join("node-b-image");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("core.img"), b"new image").unwrap();
+        fs::write(dst.join("stale-old.img"), b"old image").unwrap();
+        let (addr, receiver) = spawn_receiver(dst.clone());
+        let mut stream = TcpStream::connect(addr).expect("connect receiver");
+        let send_err = send_image_dir(&mut stream, &src)
+            .expect_err("sender must learn the destination was refused");
+        // The refusal ack is best-effort: the receiver closes without
+        // draining image bytes the sender already wrote, so the
+        // sender may see a reset instead of the reason. Either way it
+        // must not report success.
+        assert!(
+            send_err.to_string().contains("not empty")
+                || send_err.kind() == io::ErrorKind::ConnectionReset
+                || send_err.kind() == io::ErrorKind::BrokenPipe,
+            "{send_err}"
+        );
+        let err = receiver
+            .join()
+            .expect("receiver thread")
+            .expect_err("non-empty destination must be refused");
+        assert!(err.to_string().contains("not empty"), "{err}");
+        assert_eq!(fs::read(dst.join("stale-old.img")).unwrap(), b"old image");
+        assert!(
+            !dst.join("core.img").exists(),
+            "no new file may be installed"
+        );
         assert_no_staging_left(&root);
         let _ = fs::remove_dir_all(&root);
     }
