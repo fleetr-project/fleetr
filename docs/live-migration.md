@@ -325,7 +325,12 @@ there is no cross-host downtime measurement to compare against the
 that run is `scripts/live-migration-two-host.sh` (receiver on host
 B, sender on host A, SHA-256 verified, plaintext TCP so trusted
 network or encrypted tunnel only — production wiring must use the
-agents' mTLS channel). The agent/ctl wiring that would let an
+agents' mTLS channel). The agent shell does own the migration
+executor's completed-step dedupe persistence (fleetr#291,
+`src/migration_agent.rs`): it restores
+`<log_dir>/.fleetr-store/migration-dedupe.snapshot` at startup and
+saves after every call that completes a step, so dedupe survives an
+agent restart. The agent/ctl wiring that would let an
 operator request a migration of a real Pod between real Nodes does
 not exist yet; until it does and the two-host harness has been run
 end to end, live migration is verified at the component level, not
