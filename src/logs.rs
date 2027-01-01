@@ -28,6 +28,15 @@
 //! member-certificate rule; only the leader dials it, for rollout
 //! analysis.
 //!
+//! When the server runs the cluster log aggregator (fleetr#293), the
+//! installed fetcher is [`AggregatorLogFetcher`] wrapping the agent
+//! fetcher: an agent answer stands as-is, but a failed fetch — or, for
+//! a historical query, an empty one, which is how a deleted Pod's
+//! fan-out hears from Nodes that never held it — falls back to the
+//! records agents shipped to the aggregator, so logs survive the loss
+//! of the Node that ran the Pod (fleetr#296). The API route already
+//! authorized the caller; the fallback adds no second door.
+//!
 //! shortcut: the fetch returns a whole capped snapshot (at most
 //! [`MAX_LOG_BYTES`], keeping the tail), optionally cut further by the
 //! request's `tail_bytes` limit (fleetr#261); `ctl logs -f` still polls
@@ -37,6 +46,7 @@
 
 use crate::agent::LOG_CAPS;
 use crate::indicators::{DeploymentIndicators, IndicatorTracker};
+use crate::log_aggregator::AggregatorStore;
 use crate::log_store::LogStore;
 use crate::metrics::MetricsCollector;
 use crate::peer::{peer_node_id, read_frame, MAX_FRAME};
@@ -290,6 +300,172 @@ impl LogFetcher for AgentLogFetcher {
             )
             .await
             .map_err(|_| format!("agent did not answer within {:?}", self.timeout))?
+        })
+    }
+}
+
+/// How long a served historical answer suppresses the same
+/// (Pod, query) arriving through a different Node. The deleted-Pod
+/// fan-out in fleetr-api asks every Node in turn and concatenates;
+/// without this, each Node that cannot answer would append the
+/// aggregator's copy again. The window slides on every suppressed
+/// call, so a fan-out over many dead Nodes (one fetch timeout each)
+/// stays suppressed; a repeat through the same Node always serves.
+const FANOUT_SUPPRESS: Duration = Duration::from_secs(30);
+
+/// The identity of one historical log request, for fan-out
+/// suppression: Pod, window, and label selector.
+type ServedKey = (String, Option<u64>, Option<u64>, Vec<(String, String)>);
+
+/// A [`LogFetcher`] that falls back to the cluster log aggregator
+/// (fleetr#296): the inner (agent) fetcher is asked first and its
+/// non-empty answer is returned unchanged — never merged with shipped
+/// records, which would duplicate them. Only when the agent fetch
+/// fails, or a historical query answers empty (a deleted Pod, or one
+/// whose Node store already reclaimed the records), are the shipped
+/// records in `store` served, honouring the query's window and label
+/// selector and the same tail cap as an agent answer. With nothing
+/// shipped, the agent's own error (or the empty answer) stands, so
+/// "unavailable" stays distinct from "served from the aggregator".
+///
+/// shortcut: the deleted-Pod fan-out reaches this fetcher once per
+/// Node with no marker tying the calls together, so exactly-once
+/// across the fan-out is approximated by [`FANOUT_SUPPRESS`]: two
+/// identical historical queries racing through different Nodes can
+/// see one of them suppressed to empty. Revisit when the fleetr-api
+/// log route can ask the aggregator once, outside the fan-out.
+pub struct AggregatorLogFetcher {
+    inner: Arc<dyn LogFetcher>,
+    store: Arc<AggregatorStore>,
+    /// Last non-empty historical answer per request: the Node it was
+    /// served through and when.
+    served: Mutex<std::collections::BTreeMap<ServedKey, (String, std::time::Instant)>>,
+}
+
+impl AggregatorLogFetcher {
+    pub fn new(inner: Arc<dyn LogFetcher>, store: Arc<AggregatorStore>) -> AggregatorLogFetcher {
+        AggregatorLogFetcher {
+            inner,
+            store,
+            served: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// The shipped records matching `query` for `pod`, concatenated
+    /// in (container, sequence) order and tail-capped like an agent
+    /// answer; `None` when the aggregator holds nothing matching.
+    fn aggregator_logs(&self, pod: &str, query: &LogQuery) -> Result<Option<String>, String> {
+        let records = self.store.query(&fleetr_logs::Query {
+            pod: Some(pod.to_string()),
+            labels: query.labels.clone(),
+            from_ms: query.since_ms.unwrap_or(0),
+            to_ms: query.until_ms.unwrap_or(u64::MAX),
+        })?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for record in records {
+            out.extend(record.payload);
+        }
+        Ok(Some(cap_tail(String::from_utf8_lossy(&out).into_owned())))
+    }
+
+    /// Whether this historical request was already served non-empty
+    /// through a different Node inside the suppression window (the
+    /// deleted-Pod fan-out reaching its next Node). A suppressed
+    /// call slides the window; a call through the serving Node, or
+    /// after the window, is not suppressed.
+    fn fanout_suppressed(&self, node: &str, pod: &str, query: &LogQuery) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let key: ServedKey = (
+            pod.to_string(),
+            query.since_ms,
+            query.until_ms,
+            query
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let mut served = self.served.lock().expect("served-log lock poisoned");
+        match served.get_mut(&key) {
+            Some((served_node, at)) if served_node != node && at.elapsed() < FANOUT_SUPPRESS => {
+                *at = std::time::Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remember a non-empty historical answer so the rest of a
+    /// deleted-Pod fan-out does not append a second copy. Stale
+    /// entries are pruned here, bounding the map by recent queries.
+    fn note_served(&self, node: &str, pod: &str, query: &LogQuery) {
+        if query.is_empty() {
+            return;
+        }
+        let key: ServedKey = (
+            pod.to_string(),
+            query.since_ms,
+            query.until_ms,
+            query
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let mut served = self.served.lock().expect("served-log lock poisoned");
+        served.retain(|_, (_, at)| at.elapsed() < FANOUT_SUPPRESS);
+        served.insert(key, (node.to_string(), std::time::Instant::now()));
+    }
+}
+
+impl LogFetcher for AggregatorLogFetcher {
+    fn fetch<'a>(
+        &'a self,
+        node: &'a str,
+        address: &'a str,
+        pod: &'a str,
+        query: &'a LogQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.fanout_suppressed(node, pod, query) {
+                return Ok(String::new());
+            }
+            match self.inner.fetch(node, address, pod, query).await {
+                Ok(logs) if !logs.is_empty() => {
+                    self.note_served(node, pod, query);
+                    Ok(logs)
+                }
+                // A live fetch answering empty is the agent's word
+                // that the Pod produced nothing; only a historical
+                // query falls back on empty.
+                Ok(logs) if query.is_empty() => Ok(logs),
+                Ok(_) => match self.aggregator_logs(pod, query) {
+                    Ok(Some(logs)) => {
+                        self.note_served(node, pod, query);
+                        Ok(logs)
+                    }
+                    Ok(None) => Ok(String::new()),
+                    Err(e) => Err(format!(
+                        "no Node held stored logs of Pod {pod}, and reading the \
+                         log aggregator failed: {e}"
+                    )),
+                },
+                Err(agent_error) => match self.aggregator_logs(pod, query) {
+                    Ok(Some(logs)) => {
+                        self.note_served(node, pod, query);
+                        Ok(logs)
+                    }
+                    Ok(None) => Err(agent_error),
+                    Err(e) => Err(format!(
+                        "{agent_error}; the log aggregator fallback also failed: {e}"
+                    )),
+                },
+            }
         })
     }
 }
@@ -1219,6 +1395,240 @@ mod tests {
         assert_eq!(
             AgentLogFetcher::new(fetcher.tls.clone()).timeout,
             FETCH_TIMEOUT
+        );
+    }
+
+    /// An inner fetcher answering per Node name, for the aggregator
+    /// fallback tests (fleetr#296): no TLS, the wrapper's decision is
+    /// what is under test.
+    struct FakeFetcher(std::collections::BTreeMap<String, Result<String, String>>);
+
+    impl LogFetcher for FakeFetcher {
+        fn fetch<'a>(
+            &'a self,
+            node: &'a str,
+            _address: &'a str,
+            _pod: &'a str,
+            _query: &'a LogQuery,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let answer = self
+                .0
+                .get(node)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("agent unreachable: no fake for {node}")));
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// Ship `payloads` (one record each, stamped 1_000 ms apart
+    /// starting at 1_000) for `web-0`/`main` into a fresh aggregator
+    /// store under `root`, labelled `app=web`.
+    fn shipped_store(root: &Path, payloads: &[&[u8]]) -> Arc<AggregatorStore> {
+        use fleetr_logs::ship::{ShipBatch, ShipMessage};
+        let store = Arc::new(AggregatorStore::new(
+            root,
+            crate::log_aggregator::DEFAULT_CAPS,
+        ));
+        let mut bytes = Vec::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            bytes.extend(
+                fleetr_logs::record::encode(&fleetr_logs::Record {
+                    seq: i as u64,
+                    ts_ms: 1_000 + i as u64,
+                    stream: fleetr_logs::Stream::Stdout,
+                    pod: "web-0".into(),
+                    container: "main".into(),
+                    payload: payload.to_vec(),
+                })
+                .unwrap(),
+            );
+        }
+        let labels = std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]);
+        let response = store
+            .receive(
+                &ShipMessage::Batch(ShipBatch {
+                    pod: "web-0".into(),
+                    container: "main".into(),
+                    base_seq: 0,
+                    count: payloads.len(),
+                    bytes,
+                }),
+                &labels,
+                2_000,
+            )
+            .unwrap();
+        assert!(
+            matches!(response, fleetr_logs::ship::Response::Ack { .. }),
+            "{response:?}"
+        );
+        store
+    }
+
+    fn fake_fetcher(
+        answers: &[(&str, Result<&str, &str>)],
+        store: Arc<AggregatorStore>,
+    ) -> AggregatorLogFetcher {
+        AggregatorLogFetcher::new(
+            Arc::new(FakeFetcher(
+                answers
+                    .iter()
+                    .map(|(node, answer)| {
+                        (
+                            node.to_string(),
+                            answer.map(str::to_string).map_err(str::to_string),
+                        )
+                    })
+                    .collect(),
+            )),
+            store,
+        )
+    }
+
+    /// Agent down: the shipped records answer, in order, cut by the
+    /// query window and label selector; a selector matching nothing
+    /// shipped keeps the agent's unavailable error.
+    #[tokio::test]
+    async fn aggregator_fallback_serves_shipped_records_when_agent_down() {
+        let root = tmp("agg-down");
+        let store = shipped_store(&root, &[b"one\n", b"two\n", b"three\n"]);
+        let fetcher = fake_fetcher(
+            &[("agent-a", Err("agent unreachable: connection refused"))],
+            store,
+        );
+        let query = LogQuery {
+            since_ms: Some(1_001),
+            until_ms: None,
+            labels: std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]),
+        };
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &query)
+                .await
+                .unwrap(),
+            "two\nthree\n",
+            "shipped records in order, window and labels honoured"
+        );
+        let wrong_label = LogQuery {
+            labels: std::collections::BTreeMap::from([("app".to_string(), "db".to_string())]),
+            ..query
+        };
+        let err = fetcher
+            .fetch("agent-a", "127.0.0.1:1", "web-0", &wrong_label)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "agent unreachable: connection refused");
+    }
+
+    /// Deleted Pod: a historical query hearing empty (or the
+    /// reclaimed error on a live fetch) is served from the
+    /// aggregator, and the rest of the fan-out through other Nodes
+    /// does not append a second copy.
+    #[tokio::test]
+    async fn aggregator_fallback_serves_deleted_pod_once_across_fanout() {
+        let root = tmp("agg-deleted");
+        let store = shipped_store(&root, &[b"gone but shipped\n"]);
+        let fetcher = fake_fetcher(
+            &[
+                ("agent-a", Ok("")),
+                ("agent-b", Err("agent unreachable: connection refused")),
+            ],
+            store,
+        );
+        let query = LogQuery {
+            since_ms: Some(0),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &query)
+                .await
+                .unwrap(),
+            "gone but shipped\n"
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-b", "127.0.0.1:2", "web-0", &query)
+                .await
+                .unwrap(),
+            "",
+            "fan-out does not duplicate the aggregator copy"
+        );
+        // A live fetch whose agent reports the Pod reclaimed falls
+        // back the same way.
+        let fetcher = fake_fetcher(
+            &[(
+                "agent-a",
+                Err("logs of Pod web-0 are no longer on this Node"),
+            )],
+            shipped_store(&tmp("agg-deleted-live"), &[b"gone but shipped\n"]),
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &LogQuery::default())
+                .await
+                .unwrap(),
+            "gone but shipped\n"
+        );
+    }
+
+    /// Agent up: its answer stands alone, never merged with (and
+    /// duplicating) the shipped copy; a live empty answer is also
+    /// the agent's word, not a fallback trigger.
+    #[tokio::test]
+    async fn aggregator_fallback_never_merges_an_agent_answer() {
+        let root = tmp("agg-up");
+        let store = shipped_store(&root, &[b"agent line\n"]);
+        let fetcher = fake_fetcher(&[("agent-a", Ok("agent line\n"))], store);
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &LogQuery::default())
+                .await
+                .unwrap(),
+            "agent line\n"
+        );
+        let fetcher = fake_fetcher(
+            &[("agent-a", Ok(""))],
+            shipped_store(&tmp("agg-up-empty"), &[b"old shipped\n"]),
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &LogQuery::default())
+                .await
+                .unwrap(),
+            "",
+            "live empty answer is not replaced by shipped records"
+        );
+    }
+
+    /// Nothing shipped: the agent's distinct unavailable error (or
+    /// the historical empty answer) is preserved, not masked.
+    #[tokio::test]
+    async fn aggregator_fallback_without_shipped_records_keeps_agent_error() {
+        let root = tmp("agg-none");
+        let store = Arc::new(AggregatorStore::new(
+            &root,
+            crate::log_aggregator::DEFAULT_CAPS,
+        ));
+        let fetcher = fake_fetcher(
+            &[("agent-a", Err("agent unreachable: connection refused"))],
+            store.clone(),
+        );
+        let err = fetcher
+            .fetch("agent-a", "127.0.0.1:1", "web-0", &LogQuery::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err, "agent unreachable: connection refused");
+        let fetcher = fake_fetcher(&[("agent-a", Ok(""))], store);
+        let query = LogQuery {
+            since_ms: Some(0),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &query)
+                .await
+                .unwrap(),
+            ""
         );
     }
 }
