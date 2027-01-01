@@ -119,12 +119,23 @@
 //! Probes run on bounded worker threads inside `fleetr-agent`
 //! (fleetr-agent#33): the tick dispatches due probes and collects results
 //! on a later tick, so a slow probe cannot delay lease renewal.
+//!
+//! Migration dedupe (fleetr#291): the loop owns an
+//! [`crate::migration_agent::AgentMigrationExecutor`], restored from
+//! `<log_dir>/.fleetr-store/migration-dedupe.snapshot` at startup --
+//! before any migration command could be handled -- and ticked every
+//! iteration, so a step completing on a tick persists its dedupe
+//! immediately and a failed save retries on the next tick. There is
+//! no migration command transport yet (docs/live-migration.md); when
+//! it lands it must deliver through that executor, not a bare
+//! `fleetr_agent::MigrationExecutor`, or dedupe restarts empty.
 
 use crate::dns::ClusterDns;
 use crate::indicators::IndicatorTracker;
 use crate::ingress::{IngressController, TlsCertSpec, TlsListener};
 use crate::log_store::{LogStore, STORE_DIR};
 use crate::metrics::{ContainerSample, MetricsCollector};
+use crate::migration_agent::AgentMigrationExecutor;
 use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
 use fleetr_agent::net::PodNetwork;
@@ -1563,6 +1574,12 @@ pub async fn run_until<R: ContainerRuntime>(
     state.metrics = std::sync::Arc::new(std::sync::Mutex::new(MetricsCollector::restore_from(
         crate::metrics::snapshot_path(&cfg.log_dir),
     )));
+    // Restore completed-step migration dedupe (fleetr#291) before
+    // the loop -- hence before any migration command handling -- so
+    // a re-delivered completed step dedupes after a restart instead
+    // of re-executing. A missing file is a fresh start; a corrupt
+    // one logs inside `open` and starts empty, never blocks.
+    let mut migration = AgentMigrationExecutor::open(&cfg.log_dir);
     // One indicator tracker for Ingress + Service proxy recording
     // and the log listener's snapshot fetch (fleetr#236, fleetr#245).
     let indicators = std::sync::Arc::new(IndicatorTracker::new());
@@ -1682,6 +1699,10 @@ pub async fn run_until<R: ContainerRuntime>(
                 dns.clear();
                 ingress.clear();
                 eprintln!("fleetr agent: stop signal; stopping containers");
+                // Final dedupe save retry (fleetr#291): completions
+                // already persisted as they happened, so this only
+                // lands a save that was failing.
+                migration.persist();
                 let stopped = shutdown(&mut rt, &mut state);
                 eprintln!("fleetr agent: stopped {stopped} container(s); exiting");
                 return;
@@ -1750,6 +1771,17 @@ pub async fn run_until<R: ContainerRuntime>(
         {
             eprintln!("fleetr agent: sync failed: {e:?}");
         }
+        // Tick the migration executor (fleetr#291): a drain deadline
+        // completing here persists its dedupe before this returns,
+        // and a previously failed dedupe save retries. No lease
+        // proof is claimed: `lease.fenced` says renewals stopped,
+        // not that a specific writer is provably stopped, and
+        // claiming proof from it could report `SourceFenced`
+        // falsely once commands flow. The outcome is dropped until
+        // a command transport exists to report events through; a
+        // completed step's event is re-reported on duplicate
+        // re-delivery, which the persisted dedupe makes safe.
+        let _ = migration.tick(now, fleetr_agent::LeaseProof::default());
     }
 }
 
