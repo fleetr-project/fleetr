@@ -330,10 +330,13 @@ type ServedKey = (String, Option<u64>, Option<u64>, Vec<(String, String)>);
 ///
 /// shortcut: the deleted-Pod fan-out reaches this fetcher once per
 /// Node with no marker tying the calls together, so exactly-once
-/// across the fan-out is approximated by [`FANOUT_SUPPRESS`]: two
-/// identical historical queries racing through different Nodes can
-/// see one of them suppressed to empty. Revisit when the fleetr-api
-/// log route can ask the aggregator once, outside the fan-out.
+/// across the fan-out is approximated by [`FANOUT_SUPPRESS`]: the
+/// aggregator fallback is served at most once per window, but a
+/// non-empty agent answer always stands, so distinct per-Node logs
+/// are never suppressed. Two identical historical queries racing
+/// through different Nodes can still see the fallback served to
+/// only one of them. Revisit when the fleetr-api log route can ask
+/// the aggregator once, outside the fan-out.
 pub struct AggregatorLogFetcher {
     inner: Arc<dyn LogFetcher>,
     store: Arc<AggregatorStore>,
@@ -432,9 +435,10 @@ impl LogFetcher for AggregatorLogFetcher {
         query: &'a LogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
-            if self.fanout_suppressed(node, pod, query) {
-                return Ok(String::new());
-            }
+            // The agent is always asked first: a non-empty answer
+            // stands even mid-fan-out, because another Node may hold
+            // distinct stored logs for the same Pod name. Suppression
+            // below only stops re-serving the aggregator fallback.
             match self.inner.fetch(node, address, pod, query).await {
                 Ok(logs) if !logs.is_empty() => {
                     self.note_served(node, pod, query);
@@ -444,6 +448,10 @@ impl LogFetcher for AggregatorLogFetcher {
                 // that the Pod produced nothing; only a historical
                 // query falls back on empty.
                 Ok(logs) if query.is_empty() => Ok(logs),
+                // Already served non-empty through another Node: this
+                // Node has nothing of its own, so neither append the
+                // aggregator copy again nor fail the fan-out.
+                Ok(_) if self.fanout_suppressed(node, pod, query) => Ok(String::new()),
                 Ok(_) => match self.aggregator_logs(pod, query) {
                     Ok(Some(logs)) => {
                         self.note_served(node, pod, query);
@@ -455,6 +463,7 @@ impl LogFetcher for AggregatorLogFetcher {
                          log aggregator failed: {e}"
                     )),
                 },
+                Err(_) if self.fanout_suppressed(node, pod, query) => Ok(String::new()),
                 Err(agent_error) => match self.aggregator_logs(pod, query) {
                     Ok(Some(logs)) => {
                         self.note_served(node, pod, query);
@@ -1629,6 +1638,80 @@ mod tests {
                 .await
                 .unwrap(),
             ""
+        );
+    }
+
+    /// Fan-out with distinct per-Node logs: both agents answer
+    /// non-empty for the same historical query (e.g. earlier
+    /// incarnations on different Nodes); neither answer is
+    /// suppressed by the other being served first.
+    #[tokio::test]
+    async fn aggregator_fallback_serves_distinct_agent_answers_across_fanout() {
+        let root = tmp("agg-distinct");
+        let store = shipped_store(&root, &[b"shipped\n"]);
+        let fetcher = fake_fetcher(&[("agent-a", Ok("A\n")), ("agent-b", Ok("B\n"))], store);
+        let query = LogQuery {
+            since_ms: Some(0),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &query)
+                .await
+                .unwrap(),
+            "A\n"
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-b", "127.0.0.1:2", "web-0", &query)
+                .await
+                .unwrap(),
+            "B\n",
+            "a later Node's distinct agent answer is not suppressed"
+        );
+    }
+
+    /// Agent-served then empty/erroring Node: the later Node does
+    /// not append the aggregator copy of what the first Node
+    /// already served, and its error does not fail the fan-out.
+    #[tokio::test]
+    async fn aggregator_fallback_agent_served_then_empty_node_adds_nothing() {
+        let root = tmp("agg-served-empty");
+        let store = shipped_store(&root, &[b"agent line\n"]);
+        let fetcher = fake_fetcher(
+            &[
+                ("agent-a", Ok("agent line\n")),
+                ("agent-b", Ok("")),
+                ("agent-c", Err("agent unreachable: connection refused")),
+            ],
+            store,
+        );
+        let query = LogQuery {
+            since_ms: Some(0),
+            ..LogQuery::default()
+        };
+        assert_eq!(
+            fetcher
+                .fetch("agent-a", "127.0.0.1:1", "web-0", &query)
+                .await
+                .unwrap(),
+            "agent line\n"
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-b", "127.0.0.1:2", "web-0", &query)
+                .await
+                .unwrap(),
+            "",
+            "empty Node does not append the aggregator copy"
+        );
+        assert_eq!(
+            fetcher
+                .fetch("agent-c", "127.0.0.1:3", "web-0", &query)
+                .await
+                .unwrap(),
+            "",
+            "erroring Node neither appends the copy nor fails the fan-out"
         );
     }
 }
