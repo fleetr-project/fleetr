@@ -9,6 +9,7 @@ finds a decision unworkable says so on its Issue instead of improvising.
 | fleetr-runtime#40 | CRIU checkpoint/restore PoC for a running Pod, single host |
 | fleetr-migrate#3 | Migration orchestration: pre-copy, cutover, rollback |
 | fleetr#149 | Live migration E2E between Nodes, state continuity |
+| fleetr#286 | Cross-host checkpoint transfer over a socket, rollback on transfer failure, two-host harness |
 
 This is stage 3 of `docs/PLAN.md` "Live migration (`fleetr-migrate`)".
 Stages 1 (volume pre-copy, app restarts) and 2 (stateless,
@@ -291,14 +292,36 @@ test; the 60 s assert is a CI sanity ceiling for a tiny workload,
 not a product bound — a bound for real workloads is still to be
 stated from measurements at representative memory/volume sizes).
 
-Honest limits of that E2E: both Nodes are simulated directories on
-one CI host, so there is no cross-host transfer, no Pod IP change,
-and the workload's open state file keeps its original path across
-the restore (the volume pre-copy is asserted as a snapshot). The
-agent/ctl wiring that would let an operator request a migration of
-a real Pod between real Nodes does not exist yet; until it does,
-live migration is verified at the component level, not as an
-operator feature. Manual verification on a real host remains
+fleetr#286 closes part of that gap. The checkpoint image now moves
+through `src/checkpoint_transfer.rs`: a framed stream protocol
+(per-file SHA-256, staging directory, verified acknowledgement, no
+partial image ever visible at the destination) that the E2E runs
+over a real TCP socket to a receiver writing only B's directory —
+no shared-filesystem copy. The Service endpoint record carries a
+new Pod IP from B's slice (`10.244.0.5` -> `10.244.1.5`), switched
+only after readiness, and a second gated E2E proves the failure
+path: a dead transfer receiver makes the orchestration discard the
+target and resume the source from its own checkpoint, endpoint
+unmoved, counter sequence consecutive. The transfer protocol's
+corruption, truncation, and path-traversal rejections are unit
+tests that run without CRIU.
+
+Honest limits that remain: both Nodes are still simulated
+directories on one CI host, so the socket is loopback, the Pod IP
+is a value in the endpoint record rather than a configured
+address, and the workload's open state file keeps its original
+path across the restore (the volume pre-copy is asserted as a
+snapshot). A genuinely two-host run has **not** been done yet, so
+there is no cross-host downtime measurement to compare against the
+167 ms same-host figure from fleetr#149. The runnable harness for
+that run is `scripts/live-migration-two-host.sh` (receiver on host
+B, sender on host A, SHA-256 verified, plaintext TCP so trusted
+network or encrypted tunnel only — production wiring must use the
+agents' mTLS channel). The agent/ctl wiring that would let an
+operator request a migration of a real Pod between real Nodes does
+not exist yet; until it does and the two-host harness has been run
+end to end, live migration is verified at the component level, not
+as an operator feature. Manual verification on a real host remains
 fleetr-runtime's `scripts/criu-poc.sh` for the checkpoint/restore
 half.
 

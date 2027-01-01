@@ -10,6 +10,7 @@
 //! - [`server`]: one replicated control-plane node.
 //! - [`agent`]: the node agent loop.
 //! - [`backup`]: offline backup/restore of a server data directory.
+//! - [`checkpoint_transfer`]: checkpoint-image transfer between hosts (fleetr#286).
 //! - [`logs`]: Pod log serving (agent listener, server fetcher).
 //! - [`log_store`]: the node-local log store and its shipper (fleetr#144).
 //! - [`metrics`]: agent-side Pod/Node metrics collection and the top query (fleetr#146, fleetr#147).
@@ -18,6 +19,7 @@
 
 pub mod agent;
 pub mod backup;
+pub mod checkpoint_transfer;
 pub mod controller;
 pub mod creds;
 pub mod ctl;

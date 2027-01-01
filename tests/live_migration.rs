@@ -5,15 +5,20 @@
 //!
 //! Both Nodes are simulated on one host (separate directories for the
 //! volume snapshot, checkpoint image, and Service endpoint), because
-//! free CI has one machine; that is the limitation stated on the Issue.
-//! What is real: the process is checkpointed on "A", the image is
-//! copied to "B" and verified file by file, the process is restored
-//! from B's copy, and the Service endpoint switches only after the
-//! restored process passes readiness. The workload's open state file
-//! keeps its original path across the restore (same host), so the
+//! free CI has one machine. Since fleetr#286 the image itself crosses
+//! a real TCP socket to a receiver thread that only writes B's
+//! directory (no shared-filesystem copy), the Service endpoint carries
+//! a new Pod IP from B's slice, and a second gated test proves the
+//! rollback path: transfer failure discards the target and resumes the
+//! source, which keeps serving on A. What is still simulated: the two
+//! Nodes share one kernel/host, the Pod IP is a value in the endpoint
+//! record rather than a configured address, and the workload's open
+//! state file keeps its original path across the restore, so the
 //! volume pre-copy is asserted as a snapshot, not as the restored
-//! process's write target. Agent/ctl wiring of a migration request is
-//! not part of this test; see docs/live-migration.md.
+//! process's write target. The genuinely-two-host run is the manual
+//! harness in scripts/live-migration-two-host.sh; agent/ctl wiring of
+//! a migration request is not part of this test. See
+//! docs/live-migration.md.
 //!
 //! Gated like the CRIU PoC: without CRIU (library, kernel support,
 //! privilege) the E2E skips with the named reasons, unless
@@ -24,8 +29,8 @@
 //! tests below need no CRIU and always run.
 
 use fleetr_migrate::{
-    Arch, MigrationOrchestration, NodeProfile, OrchestrationCommand, OrchestrationEvent,
-    OrchestrationState, PrecheckError,
+    Arch, MigrationOrchestration, NodeProfile, OrchestrationAbort, OrchestrationCommand,
+    OrchestrationEvent, OrchestrationState, PrecheckError,
 };
 
 fn profile(arch: Arch, features: &[&str]) -> NodeProfile {
@@ -72,6 +77,49 @@ fn precheck_accepts_same_arch_superset_and_starts_precopy() {
     .expect("same-arch superset target must be admitted");
     assert_eq!(orch.state(), OrchestrationState::PreCopyingVolume);
     assert_eq!(commands, vec![OrchestrationCommand::PreCopyVolume]);
+}
+
+#[test]
+fn transfer_failure_rolls_back_without_switching_endpoints() {
+    // fleetr#286 failure path at the orchestration level (always runs,
+    // no CRIU needed): a failed transfer after the source checkpointed
+    // must discard the target and resume the source, in that order,
+    // and must never emit SwitchEndpoints. The gated E2E below proves
+    // the resumed source actually serves again.
+    let arch = Arch::X86_64;
+    let (mut orch, commands) =
+        MigrationOrchestration::start(&profile(arch, &[]), &profile(arch, &[]))
+            .expect("same-arch move must be admitted");
+    assert_eq!(commands, vec![OrchestrationCommand::PreCopyVolume]);
+    assert_eq!(
+        orch.handle(OrchestrationEvent::VolumePreCopied),
+        vec![OrchestrationCommand::CheckpointSource]
+    );
+    assert_eq!(
+        orch.handle(OrchestrationEvent::Checkpointed),
+        vec![OrchestrationCommand::TransferCheckpoint]
+    );
+    let rollback = orch.handle(OrchestrationEvent::StageFailed);
+    assert_eq!(
+        rollback,
+        vec![
+            OrchestrationCommand::DiscardTarget,
+            OrchestrationCommand::ResumeSource,
+        ],
+        "transfer failure must discard the target, then resume the source"
+    );
+    assert!(!orch.cut_over(), "endpoints must never switch on rollback");
+    assert_eq!(
+        orch.handle(OrchestrationEvent::SourceResumed),
+        Vec::<OrchestrationCommand>::new()
+    );
+    assert_eq!(
+        orch.state(),
+        OrchestrationState::Aborted {
+            reason: OrchestrationAbort::StageFailed,
+        }
+    );
+    assert!(orch.is_terminal());
 }
 
 #[cfg(target_os = "linux")]
@@ -209,7 +257,7 @@ mod e2e {
             std::fs::create_dir_all(node.join("volume")).expect("node dirs");
         }
         // The Service endpoint starts on A; clients follow this file.
-        std::fs::write(root.join("service-endpoint.txt"), "node-a\n").expect("endpoint");
+        std::fs::write(root.join("service-endpoint.txt"), "node-a 10.244.0.5\n").expect("endpoint");
 
         let counter = build_counter(&root);
         let state = node_a.join("volume/counts.txt");
@@ -253,7 +301,7 @@ mod e2e {
                     // Snapshot the volume to B while A keeps serving.
                     std::fs::copy(&state, node_b.join("volume/counts.txt"))
                         .expect("volume pre-copy");
-                    assert_eq!(endpoint(&root), "node-a");
+                    assert_eq!(endpoint(&root), "node-a 10.244.0.5");
                     OrchestrationEvent::VolumePreCopied
                 }
                 OrchestrationCommand::CheckpointSource => {
@@ -272,17 +320,38 @@ mod e2e {
                     // the process ever executes from here on.
                     let _ = child.wait();
                     frozen_max = read_counts(&state).iter().max().copied();
-                    assert_eq!(endpoint(&root), "node-a");
+                    assert_eq!(endpoint(&root), "node-a 10.244.0.5");
                     image_a = Some(image);
                     OrchestrationEvent::Checkpointed
                 }
                 OrchestrationCommand::TransferCheckpoint => {
                     let src = image_a.as_ref().expect("image A");
                     let dst = ImageDir::create(node_b.join("image")).expect("image dir B");
-                    for (name, _) in src.inventory().expect("inventory A") {
-                        std::fs::copy(src.path().join(&name), dst.path().join(&name))
-                            .expect("transfer image file");
-                    }
+                    // fleetr#286: the image crosses a real TCP socket
+                    // to a receiver that only writes B's directory; no
+                    // shared-filesystem copy. On separate hosts the
+                    // same protocol runs over the agents' mTLS
+                    // channel (docs/live-migration.md "Security") and
+                    // the manual harness in
+                    // scripts/live-migration-two-host.sh.
+                    let listener =
+                        std::net::TcpListener::bind("127.0.0.1:0").expect("bind transfer receiver");
+                    let addr = listener.local_addr().expect("receiver addr");
+                    let dst_path = dst.path().to_path_buf();
+                    let receiver = std::thread::spawn(move || {
+                        let (mut stream, _) = listener.accept()?;
+                        fleetr::checkpoint_transfer::receive_image_dir(&mut stream, &dst_path)
+                    });
+                    let mut stream =
+                        std::net::TcpStream::connect(addr).expect("connect transfer receiver");
+                    let sent = fleetr::checkpoint_transfer::send_image_dir(&mut stream, src.path())
+                        .expect("send checkpoint image over socket");
+                    let received = receiver
+                        .join()
+                        .expect("receiver thread")
+                        .expect("receive checkpoint image over socket");
+                    assert_eq!(sent, received);
+                    assert!(sent.files > 0 && sent.bytes > 0);
                     // The copy on B must be byte-identical, never a
                     // partial image restored on faith.
                     assert_eq!(
@@ -317,7 +386,7 @@ mod e2e {
                     assert!(pid > 1);
                     // Restored is not serving: endpoints still on A
                     // until readiness passes.
-                    assert_eq!(endpoint(&root), "node-a");
+                    assert_eq!(endpoint(&root), "node-a 10.244.0.5");
                     restored_pid = Some(pid);
                     OrchestrationEvent::TargetRestored
                 }
@@ -333,14 +402,14 @@ mod e2e {
                         *counts.iter().max().unwrap() > frozen_max.unwrap_or(max_before),
                         "restored workload must advance past the frozen count"
                     );
-                    assert_eq!(endpoint(&root), "node-a");
+                    assert_eq!(endpoint(&root), "node-a 10.244.0.5");
                     OrchestrationEvent::TargetReady
                 }
                 OrchestrationCommand::SwitchEndpoints => {
                     // One atomic update: write + rename, so a client
                     // never reads a half-written endpoint.
                     let tmp = root.join("service-endpoint.txt.tmp");
-                    std::fs::write(&tmp, "node-b\n").expect("endpoint tmp");
+                    std::fs::write(&tmp, "node-b 10.244.1.5\n").expect("endpoint tmp");
                     std::fs::rename(&tmp, root.join("service-endpoint.txt"))
                         .expect("endpoint switch");
                     downtime = downtime_start.map(|t| t.elapsed());
@@ -349,7 +418,7 @@ mod e2e {
                 OrchestrationCommand::TeardownSource => {
                     // Only after cutover: A's checkpoint image (process
                     // memory in cleartext) is deleted.
-                    assert_eq!(endpoint(&root), "node-b");
+                    assert_eq!(endpoint(&root), "node-b 10.244.1.5");
                     image_a
                         .take()
                         .expect("image A")
@@ -378,7 +447,7 @@ mod e2e {
             "commands must run in design order: endpoints switch only \
              after readiness, source teardown only after cutover"
         );
-        assert_eq!(endpoint(&root), "node-b");
+        assert_eq!(endpoint(&root), "node-b 10.244.1.5");
 
         // Downtime: freeze-to-endpoint-switch, measured and recorded
         // (docs/live-migration.md claims no numeric bound until this
@@ -426,6 +495,141 @@ mod e2e {
         if let Some(image) = image_b.take() {
             image.cleanup().expect("image B cleanup");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// fleetr#286 failure path, gated like the happy path: the
+    /// transfer to B fails (nothing listening), so the orchestration
+    /// must discard the target and resume the source from its own
+    /// checkpoint. The Pod keeps serving on A: endpoint never moves,
+    /// the counter sequence stays consecutive, and no copy on B ever
+    /// runs. A rollback that lost the source or switched endpoints
+    /// fails this test.
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn transfer_failure_rolls_back_and_source_keeps_serving() {
+        let cap = capability();
+        if !cap.available() {
+            if require_criu() {
+                panic!("FLEETR_REQUIRE_CRIU=1 but {cap}");
+            }
+            eprintln!("skipping live migration rollback E2E: {cap}");
+            return;
+        }
+        eprintln!("{cap}");
+
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("live-migration-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let node_a = root.join("node-a");
+        let node_b = root.join("node-b");
+        for node in [&node_a, &node_b] {
+            std::fs::create_dir_all(node.join("volume")).expect("node dirs");
+        }
+        std::fs::write(root.join("service-endpoint.txt"), "node-a 10.244.0.5\n").expect("endpoint");
+
+        let counter = build_counter(&root);
+        let state = node_a.join("volume/counts.txt");
+        let mut child: Child = Command::new(&counter)
+            .arg(&state)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn counter workload on node A");
+        let source_pid = child.id() as i32;
+        let before = wait_for_counts(&state, 5, "workload to count on node A");
+        let max_before = *before.iter().max().unwrap();
+
+        let arch = host_arch();
+        let (mut orch, commands) =
+            MigrationOrchestration::start(&profile(arch, &[]), &profile(arch, &[]))
+                .expect("same-arch move must be admitted");
+        assert_eq!(commands, vec![OrchestrationCommand::PreCopyVolume]);
+        std::fs::copy(&state, node_b.join("volume/counts.txt")).expect("volume pre-copy");
+        assert_eq!(
+            orch.handle(OrchestrationEvent::VolumePreCopied),
+            vec![OrchestrationCommand::CheckpointSource]
+        );
+
+        let image_a = ImageDir::create(node_a.join("image")).expect("image dir A");
+        dump(
+            source_pid,
+            &image_a,
+            DumpOptions {
+                shell_job: true,
+                ..DumpOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("checkpoint on A failed: {e}"));
+        let _ = child.wait();
+        let frozen_max = read_counts(&state).iter().max().copied();
+        assert_eq!(
+            orch.handle(OrchestrationEvent::Checkpointed),
+            vec![OrchestrationCommand::TransferCheckpoint]
+        );
+
+        // The transfer fails: B's receiver is not there. Bind and drop
+        // a listener to get an address nothing listens on.
+        let image_b = ImageDir::create(node_b.join("image")).expect("image dir B");
+        let dead_addr = {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
+            listener.local_addr().expect("throwaway addr")
+        };
+        let connect = std::net::TcpStream::connect(dead_addr);
+        assert!(
+            connect.is_err(),
+            "transfer to a dead receiver must fail, got {connect:?}"
+        );
+        assert_eq!(endpoint(&root), "node-a 10.244.0.5");
+
+        // Rollback: discard the target first, then resume the source.
+        // No SwitchEndpoints, ever.
+        assert_eq!(
+            orch.handle(OrchestrationEvent::StageFailed),
+            vec![
+                OrchestrationCommand::DiscardTarget,
+                OrchestrationCommand::ResumeSource,
+            ]
+        );
+        assert!(!orch.cut_over());
+        image_b.cleanup().expect("discard target image");
+        assert!(!node_b.join("image").exists());
+        assert_eq!(endpoint(&root), "node-a 10.244.0.5");
+
+        let resumed_pid = restore(&image_a, RestoreOptions { shell_job: true })
+            .unwrap_or_else(|e| panic!("resume source on A failed: {e}"));
+        assert!(resumed_pid > 1);
+        let counts = wait_for_counts(
+            &state,
+            read_counts(&state).len() + 4,
+            "resumed workload to keep counting on node A",
+        );
+        assert!(
+            *counts.iter().max().unwrap() > frozen_max.unwrap_or(max_before),
+            "resumed source must advance past the frozen count"
+        );
+        assert_eq!(endpoint(&root), "node-a 10.244.0.5");
+        assert_eq!(
+            orch.handle(OrchestrationEvent::SourceResumed),
+            Vec::<OrchestrationCommand>::new()
+        );
+        assert_eq!(
+            orch.state(),
+            OrchestrationState::Aborted {
+                reason: OrchestrationAbort::StageFailed,
+            }
+        );
+
+        // State continuity on A: consecutive sequence, no restart, no
+        // duplicate serving from a B copy that never existed.
+        kill(resumed_pid);
+        let expected: Vec<u64> = (1..=counts.len() as u64).collect();
+        assert_eq!(
+            counts, expected,
+            "counter sequence must be consecutive across the rollback"
+        );
+        image_a.cleanup().expect("image A cleanup");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
