@@ -129,6 +129,30 @@
 //! no migration command transport yet (docs/live-migration.md); when
 //! it lands it must deliver through that executor, not a bare
 //! `fleetr_agent::MigrationExecutor`, or dedupe restarts empty.
+//!
+//! Pod certificates (fleetr#310): every unfenced tick the
+//! [`PodCertManager`] feeds the Pods assigned to this Node to
+//! `fleetr_agent::cert::PodCertPlanner`, generates a fresh keypair
+//! and CSR on this Node (`fleetr_pki::generate_pod_csr`; the private
+//! key never leaves it) for each Pod the planner returns, posts the
+//! CSR to `POST /v1/Pod/{name}/csr` over the agent's authenticated
+//! API client, and delivers the signed leaf plus key as mode-0400
+//! files under `<log_dir>/.fleetr-certs/<pod>/` (see
+//! [`POD_CERT_DIR`]). Renewal, failure backoff and in-flight
+//! tracking are the planner's; a failed request or delivery leaves
+//! any previously delivered pair untouched and backs off. When a
+//! Pod leaves the assigned set its pair is removed; the first tick
+//! after a restart also sweeps pairs left by a previous process for
+//! Pods no longer assigned. Mounting the directory into the Pod's
+//! containers (the tmpfs delivery docs/pod-mtls.md describes) is
+//! separate runtime wiring, so until then the files live in the
+//! agent's state area, owner-only, and are deleted with the Pod's
+//! assignment.
+//!
+//! Hypothesis: renewing at one third of validity with the planner
+//! backoff rides out an API outage shorter than that third. Verify
+//! by fault injection against a real server (kill the CSR endpoint
+//! for a third of a short-lived leaf's validity); not yet measured.
 
 use crate::dns::ClusterDns;
 use crate::indicators::IndicatorTracker;
@@ -138,6 +162,8 @@ use crate::metrics::{ContainerSample, MetricsCollector};
 use crate::migration_agent::AgentMigrationExecutor;
 use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
+use fleetr_agent::cert::{LeafValidity, PodCertInput, PodCertPlanner, PodKey};
+use fleetr_agent::cert_files::{remove_pod_leaf, write_pod_leaf};
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
     apply, plan_with_backoff, BackoffConfig, Caps, ConditionConfig, ConditionPublisher,
@@ -146,7 +172,7 @@ use fleetr_agent::{
     RunningContainer, RuntimeError,
 };
 use fleetr_api::api::Error as ApiError;
-use fleetr_api::http::{At, Client, ClientError};
+use fleetr_api::http::{At, Client, ClientError, PodCsrResponse};
 use fleetr_api::types::{
     Deployment, Ingress, Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase,
     PodSpec, PodStatus, Resources, Service,
@@ -243,6 +269,15 @@ pub const LOG_CAPS: Caps = Caps {
     total_bytes: 10 << 20,
 };
 
+/// Directory under `AgentConfig::log_dir` holding delivered Pod
+/// leaf pairs (`<log_dir>/.fleetr-certs/<pod>/tls.crt|tls.key`,
+/// fleetr#310). It lives in the agent's state area next to the log
+/// store because that is the one per-agent directory the agent
+/// already owns; the dot prefix keeps it out of the per-Pod log
+/// namespace, and log reclaim keeps it explicitly. The runtime
+/// mount into the Pod (tmpfs, docs/pod-mtls.md) is later wiring.
+pub const POD_CERT_DIR: &str = ".fleetr-certs";
+
 /// The agent's in-memory sync state: restart bookkeeping and probe results. Lost on an
 /// agent restart, after which every probe starts again (a Pod is not ready until its
 /// probe passes).
@@ -276,6 +311,8 @@ pub struct SyncState {
     /// Network/API failures (lease, publish, list) never note.
     pending_disk_error_ms: Option<u64>,
     terminal: BTreeMap<String, (PodSpec, PodPhase)>,
+    /// Pod leaf request/renewal/delivery state (fleetr#310).
+    pub pod_certs: PodCertManager,
 }
 
 impl SyncState {
@@ -284,6 +321,7 @@ impl SyncState {
         probes: ProbeConfig,
         logs: PodLogs,
         store: LogStore,
+        cert_base: PathBuf,
     ) -> Self {
         SyncState {
             restarts: RestartTracker::new(backoff),
@@ -294,6 +332,7 @@ impl SyncState {
             capacity: Resources::default(),
             pending_disk_error_ms: None,
             terminal: BTreeMap::new(),
+            pod_certs: PodCertManager::new(cert_base),
         }
     }
 
@@ -319,6 +358,254 @@ fn note_pending_disk_error(
     if let Some(at_ms) = state.pending_disk_error_ms.take() {
         conditions.sampler_mut().note_disk_error(at_ms);
     }
+}
+
+/// Pod leaf lifecycle in the agent shell (fleetr#310): the planner
+/// decides when, this type does the I/O. Validity is tracked from
+/// each successful response (`notAfterMs`, with the tick time as
+/// the issue time); a Pod with no delivered leaf has no validity
+/// and is requested immediately. State is in-memory only: after a
+/// restart every assigned Pod is re-requested and its pair
+/// overwritten, which is safe because the old key is replaced, not
+/// reused.
+#[derive(Debug)]
+pub struct PodCertManager {
+    planner: PodCertPlanner,
+    /// Base directory of the per-Pod pairs (`<base>/<pod>/`).
+    base: PathBuf,
+    validity: BTreeMap<PodKey, LeafValidity>,
+    /// Incarnations whose pair is delivered on disk, so departure
+    /// removes exactly those (and a failed removal retries).
+    delivered: BTreeSet<PodKey>,
+    /// The first tick sweeps pairs a previous agent process left
+    /// for Pods no longer assigned, whose keys would otherwise
+    /// outlive their Pod on disk.
+    swept: bool,
+}
+
+impl PodCertManager {
+    pub fn new(base: PathBuf) -> Self {
+        PodCertManager {
+            planner: PodCertPlanner::default(),
+            base,
+            validity: BTreeMap::new(),
+            delivered: BTreeSet::new(),
+            swept: false,
+        }
+    }
+
+    /// One tick: remove pairs of departed Pods, then request a
+    /// fresh leaf for every Pod the planner returns. `request` is
+    /// the transport seam: given the Pod name, its create revision
+    /// and the CSR as PEM, it returns the signed leaf. Only the
+    /// CSR crosses it; the generated private key stays here and is
+    /// delivered to disk, never logged.
+    pub async fn tick<F, Fut>(&mut self, node: &str, pods: &[Pod], now_ms: u64, request: F)
+    where
+        F: Fn(String, u64, String) -> Fut,
+        Fut: std::future::Future<Output = Result<PodCsrResponse, ClientError>>,
+    {
+        // Assigned incarnations, deduplicated by key; the first
+        // occurrence of a key decides its create revision.
+        let mut assigned: BTreeMap<PodKey, u64> = BTreeMap::new();
+        for pod in pods
+            .iter()
+            .filter(|p| p.spec.node_name.as_deref() == Some(node))
+        {
+            assigned
+                .entry(PodKey {
+                    pod: pod.metadata.name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                })
+                .or_insert(pod.metadata.create_revision);
+        }
+        self.remove_departed(&assigned);
+        let inputs: Vec<PodCertInput> = assigned
+            .keys()
+            .map(|key| PodCertInput {
+                key: key.clone(),
+                leaf: self.validity.get(key).copied(),
+            })
+            .collect();
+        for key in self.planner.plan(now_ms, &inputs) {
+            let create_revision = assigned[&key];
+            match self
+                .request_one(&key, create_revision, now_ms, &request)
+                .await
+            {
+                Ok(validity) => {
+                    self.planner.record_success(&key);
+                    self.validity.insert(key.clone(), validity);
+                    // A same-name predecessor whose removal failed
+                    // earlier is resolved by this delivery: the
+                    // files on disk are this incarnation's now, so
+                    // its tracking must not remove them later.
+                    self.delivered
+                        .retain(|k| k.pod != key.pod || k.uid == key.uid);
+                    self.delivered.insert(key);
+                }
+                Err((class, detail)) => {
+                    // Backoff applies to every failure class, and
+                    // the previously delivered pair (if any) is
+                    // untouched: nothing was written before the
+                    // signed leaf was in hand and validated.
+                    self.planner.record_failure(&key, now_ms);
+                    eprintln!(
+                        "fleetr agent: Pod cert request for {:?} failed ({class}): {detail}",
+                        key.pod
+                    );
+                }
+            }
+        }
+    }
+
+    /// Generate a CSR, post it through `request`, validate the
+    /// answer, and deliver the pair. The error is a failure class
+    /// plus a detail line; neither ever carries key material.
+    async fn request_one<F, Fut>(
+        &self,
+        key: &PodKey,
+        create_revision: u64,
+        now_ms: u64,
+        request: &F,
+    ) -> Result<LeafValidity, (&'static str, String)>
+    where
+        F: Fn(String, u64, String) -> Fut,
+        Fut: std::future::Future<Output = Result<PodCsrResponse, ClientError>>,
+    {
+        let csr =
+            fleetr_pki::generate_pod_csr().map_err(|e| ("csr-generation", format!("{e:?}")))?;
+        let response = request(key.pod.clone(), create_revision, csr_pem(&csr.csr_der))
+            .await
+            .map_err(|e| (client_error_class(&e), format!("{e:?}")))?;
+        // The answer must be the leaf that was asked for: a
+        // mismatched identity, an empty certificate, or an expiry
+        // already past is a broken response, not a delivery, and
+        // must not clobber a working pair.
+        let want_identity = format!("pod.{}.r{create_revision}", key.pod);
+        if response.identity != want_identity
+            || response.cert_pem.trim().is_empty()
+            || response.not_after_ms <= now_ms
+        {
+            return Err((
+                "invalid-response",
+                format!(
+                    "identity {:?} (want {want_identity:?}), notAfterMs {} at {now_ms}",
+                    response.identity, response.not_after_ms
+                ),
+            ));
+        }
+        write_pod_leaf(
+            &self.base,
+            &key.pod,
+            response.cert_pem.as_bytes(),
+            csr.key_pem.as_bytes(),
+        )
+        .map_err(|e| ("delivery", e.to_string()))?;
+        Ok(LeafValidity {
+            issued_at_ms: now_ms,
+            expires_at_ms: response.not_after_ms,
+        })
+    }
+
+    /// Remove the pair of every delivered incarnation that left
+    /// the assigned set, before any new request this tick (so a
+    /// same-name recreation's fresh pair is never the one
+    /// removed), and drop its tracked validity. A failed removal
+    /// keeps the tracking entry so the next tick retries; a later
+    /// same-name delivery resolves it (see `tick`).
+    fn remove_departed(&mut self, assigned: &BTreeMap<PodKey, u64>) {
+        if !self.swept {
+            self.swept = true;
+            self.sweep_stale(assigned);
+        }
+        let departed: Vec<PodKey> = self
+            .delivered
+            .iter()
+            .filter(|k| !assigned.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in departed {
+            match remove_pod_leaf(&self.base, &key.pod) {
+                Ok(()) => {
+                    self.delivered.remove(&key);
+                    self.validity.remove(&key);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "fleetr agent: removing Pod cert pair for {:?} failed: {e}",
+                        key.pod
+                    );
+                }
+            }
+        }
+        self.validity.retain(|k, _| assigned.contains_key(k));
+    }
+
+    /// First tick only: remove pairs under the base directory
+    /// whose Pod is not assigned. This process delivered none of
+    /// them, so they are a previous process's residue; an assigned
+    /// Pod's pair is left for its re-request to overwrite.
+    fn sweep_stale(&mut self, assigned: &BTreeMap<PodKey, u64>) {
+        let assigned_names: BTreeSet<&str> = assigned.keys().map(|k| k.pod.as_str()).collect();
+        let Ok(entries) = std::fs::read_dir(&self.base) else {
+            return; // nothing delivered yet, by anyone
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if assigned_names.contains(name.as_str()) {
+                continue;
+            }
+            if let Err(e) = remove_pod_leaf(&self.base, &name) {
+                eprintln!("fleetr agent: sweeping stale Pod cert pair for {name:?} failed: {e}");
+            }
+        }
+    }
+}
+
+/// The failure class logged for a CSR request error, so an
+/// operator can tell a denial from an outage at a glance.
+fn client_error_class(e: &ClientError) -> &'static str {
+    match e {
+        ClientError::Api(_) => "api",
+        ClientError::BadRequest(_) => "bad-request",
+        ClientError::Transport(_) => "transport",
+        ClientError::Timeout(_) => "timeout",
+        ClientError::Unavailable(_) => "unavailable",
+        ClientError::Forbidden(_) => "denied",
+        ClientError::TooManyRequests(_) => "rate-limited",
+    }
+}
+
+/// PEM-encode a DER CSR as the one `CERTIFICATE REQUEST` block
+/// the endpoint takes. Hand-rolled base64: no base64 crate is a
+/// direct dependency, and this is the only encoding the agent
+/// needs.
+fn csr_pem(der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::new();
+    for chunk in der.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                body.push(ALPHABET[(n >> shift) as usize & 63] as char);
+            } else {
+                body.push('=');
+            }
+        }
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE REQUEST-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE REQUEST-----\n");
+    pem
 }
 
 /// One decision pass over the Pods listed from the API, without any API I/O.
@@ -524,6 +811,9 @@ fn reclaim_logs<R: ContainerRuntime>(
     keep.extend(backlog.iter().cloned());
     // The log store lives inside the log dir; it is not a Pod directory.
     keep.insert(STORE_DIR.to_string());
+    // Neither is the Pod cert base (fleetr#310); reclaiming it
+    // would delete delivered leaf keys under running Pods.
+    keep.insert(POD_CERT_DIR.to_string());
     for (pod, e) in state.logs.reclaim_except(&keep) {
         eprintln!("fleetr agent: log reclaim for {pod:?} failed: {e:?}");
         if log_error_is_disk_failure(&e) {
@@ -1180,6 +1470,31 @@ pub async fn sync_once<R: ContainerRuntime>(
             Err(e) => return Err(e),
         }
     }
+    // Pod certificates (fleetr#310): request/renew/deliver leaves
+    // for the Pods assigned to this Node, over the same
+    // authenticated client. Failures back off inside the manager
+    // and never fail the tick. Fenced ticks returned above, so a
+    // partitioned agent neither requests nor removes pairs.
+    state
+        .pod_certs
+        .tick(
+            &servers_cfg.node,
+            &pods,
+            now_ms,
+            |pod, revision, csr_pem| {
+                let servers = &servers;
+                async move {
+                    servers
+                        .try_each(|c| {
+                            let pod = pod.clone();
+                            let csr_pem = csr_pem.clone();
+                            async move { c.pod_csr(&pod, revision, &csr_pem).await }
+                        })
+                        .await
+                }
+            },
+        )
+        .await;
     // Service proxy: only once the bridge is ensured (cluster IPs are
     // /32s on it; until then listeners stay absent and dials fail with
     // no route, docs/networking.md). A Service list failure leaves the
@@ -1568,6 +1883,7 @@ pub async fn run_until<R: ContainerRuntime>(
         ProbeConfig::default(),
         PodLogs::new(cfg.log_dir.clone(), LOG_CAPS),
         LogStore::new(cfg.log_dir.clone()),
+        cfg.log_dir.join(POD_CERT_DIR),
     );
     state.capacity = cfg.capacity;
     // Restore the metrics snapshot from the log directory's store
@@ -1989,7 +2305,8 @@ mod tests {
                 ..ProbeConfig::default()
             },
             PodLogs::new(root.clone(), caps),
-            LogStore::new(root),
+            LogStore::new(root.clone()),
+            root.join(POD_CERT_DIR),
         )
     }
 
@@ -2616,7 +2933,8 @@ mod tests {
                 ..ProbeConfig::default()
             },
             PodLogs::new(root.clone(), LOG_CAPS),
-            LogStore::new(root),
+            LogStore::new(root.clone()),
+            root.join(POD_CERT_DIR),
         );
         let r = Script::new(VecDeque::new(), false);
         let mut now = 0;
@@ -2702,7 +3020,8 @@ mod tests {
                 ..ProbeConfig::default()
             },
             PodLogs::new(root.clone(), LOG_CAPS),
-            LogStore::new(root),
+            LogStore::new(root.clone()),
+            root.join(POD_CERT_DIR),
         );
         let r = Script::new(VecDeque::new(), true);
         // (tick time, starts expected after that tick). The first start is at 0 and
@@ -4388,6 +4707,244 @@ mod tests {
             dns_listen_addr(&cfg, &network),
             None,
             "fake runtime attempts no gateway bind"
+        );
+    }
+
+    /// A fake CSR endpoint: signs with a real CA (so the delivered
+    /// key must match the certificate) but reports a scripted
+    /// `notAfterMs`, and can be told to fail or to answer with the
+    /// wrong identity. Records every call.
+    struct FakeCsr {
+        ca: fleetr_pki::Ca,
+        calls: std::sync::Mutex<Vec<(String, u64)>>,
+        fail: std::sync::Mutex<bool>,
+        wrong_identity: std::sync::Mutex<bool>,
+        not_after_ms: std::sync::Mutex<u64>,
+    }
+
+    impl FakeCsr {
+        fn new(not_after_ms: u64) -> Arc<Self> {
+            Arc::new(FakeCsr {
+                ca: fleetr_pki::Ca::generate(
+                    "fleetr-ca",
+                    std::time::SystemTime::now(),
+                    Duration::from_secs(86_400),
+                )
+                .unwrap(),
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail: std::sync::Mutex::new(false),
+                wrong_identity: std::sync::Mutex::new(false),
+                not_after_ms: std::sync::Mutex::new(not_after_ms),
+            })
+        }
+
+        fn transport(
+            self: &Arc<Self>,
+        ) -> impl Fn(String, u64, String) -> std::future::Ready<Result<PodCsrResponse, ClientError>>
+        {
+            let me = self.clone();
+            move |pod, revision, csr_pem| std::future::ready(me.handle(pod, revision, &csr_pem))
+        }
+
+        fn handle(
+            &self,
+            pod: String,
+            revision: u64,
+            csr_pem: &str,
+        ) -> Result<PodCsrResponse, ClientError> {
+            use rustls_pki_types::pem::PemObject;
+            self.calls.lock().unwrap().push((pod.clone(), revision));
+            if *self.fail.lock().unwrap() {
+                return Err(ClientError::Forbidden("scripted denial".into()));
+            }
+            // The CSR must arrive as the one PEM block the real
+            // endpoint takes, and must not carry the private key.
+            assert!(!csr_pem.contains("PRIVATE KEY"), "{csr_pem}");
+            let der =
+                rustls_pki_types::CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes())
+                    .unwrap();
+            let identity = fleetr_pki::PodIdentity::new(&pod, revision).unwrap();
+            let leaf = self
+                .ca
+                .sign_pod_csr(
+                    &der,
+                    &identity,
+                    std::time::SystemTime::now(),
+                    Duration::from_secs(3600),
+                )
+                .unwrap();
+            Ok(PodCsrResponse {
+                identity: if *self.wrong_identity.lock().unwrap() {
+                    "pod.other.r1".into()
+                } else {
+                    identity.to_string()
+                },
+                serial: format!("{:032x}", leaf.serial),
+                cert_pem: leaf.to_pem(),
+                not_after_ms: *self.not_after_ms.lock().unwrap(),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    fn cert_pod(name: &str, node: Option<&str>, revision: u64) -> Pod {
+        let mut p = pod(name, node);
+        p.metadata.uid = format!("Pod/{name}@{revision}");
+        p.metadata.create_revision = revision;
+        p
+    }
+
+    fn delivered_pair(base: &std::path::Path, pod: &str) -> (String, String) {
+        let dir = base.join(pod);
+        (
+            std::fs::read_to_string(dir.join("tls.crt")).unwrap(),
+            std::fs::read_to_string(dir.join("tls.key")).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn first_request_delivers_a_matching_owner_only_pair() {
+        let base = log_root("cert-first").join(POD_CERT_DIR);
+        let mut mgr = PodCertManager::new(base.clone());
+        let fake = FakeCsr::new(1_000_000 + 3_600_000);
+        let pods = vec![
+            cert_pod("web", Some(NODE), 7),
+            // Assigned elsewhere: never requested here.
+            cert_pod("elsewhere", Some("n2"), 3),
+        ];
+        mgr.tick(NODE, &pods, 1_000_000, fake.transport()).await;
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            [("web".to_string(), 7)],
+            "one request, with the Pod's create revision"
+        );
+        let (cert, key) = delivered_pair(&base, "web");
+        // The key matches the certificate and the identity is the
+        // authorized Pod incarnation (Leaf::from_pem refuses a
+        // mismatched pair).
+        let leaf = fleetr_pki::Leaf::from_pem(&format!("{cert}{key}")).unwrap();
+        assert_eq!(leaf.identity, "pod.web.r7");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["tls.crt", "tls.key"] {
+                let mode = std::fs::metadata(base.join("web").join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o400, "{name} mode");
+            }
+        }
+        // Healthy leaf: the next tick requests nothing.
+        mgr.tick(NODE, &pods, 1_001_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn renewal_failure_backs_off_and_keeps_the_old_pair() {
+        let base = log_root("cert-renew").join(POD_CERT_DIR);
+        let mut mgr = PodCertManager::new(base.clone());
+        // 300 s validity from t=0: renewal due at t=200 s.
+        let fake = FakeCsr::new(300_000);
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        mgr.tick(NODE, &pods, 0, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1);
+        let old_pair = delivered_pair(&base, "web");
+        mgr.tick(NODE, &pods, 199_999, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1, "not due one ms before the boundary");
+        *fake.fail.lock().unwrap() = true;
+        mgr.tick(NODE, &pods, 200_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 2, "renewal attempted at the boundary");
+        assert_eq!(
+            delivered_pair(&base, "web"),
+            old_pair,
+            "a failed renewal must not clobber the delivered pair"
+        );
+        // Backoff (10 s base): no immediate re-request. If
+        // record_failure were skipped the key would stay in flight
+        // for the 300 s in-flight timeout instead, and the retry
+        // below would not happen either.
+        mgr.tick(NODE, &pods, 201_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 2);
+        *fake.fail.lock().unwrap() = false;
+        *fake.not_after_ms.lock().unwrap() = 210_000 + 300_000;
+        mgr.tick(NODE, &pods, 210_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 3, "retry once backoff elapsed");
+        let new_pair = delivered_pair(&base, "web");
+        assert_ne!(new_pair, old_pair, "renewal delivered a fresh pair");
+        let leaf = fleetr_pki::Leaf::from_pem(&format!("{}{}", new_pair.0, new_pair.1)).unwrap();
+        assert_eq!(leaf.identity, "pod.web.r7");
+    }
+
+    #[tokio::test]
+    async fn unassignment_removes_the_pair_and_first_tick_sweeps_stale() {
+        let base = log_root("cert-remove").join(POD_CERT_DIR);
+        // A previous agent process left a pair for a Pod that is
+        // no longer assigned; its key must not outlive the Pod.
+        write_pod_leaf(&base, "ghost", b"cert", b"key").unwrap();
+        let mut mgr = PodCertManager::new(base.clone());
+        let fake = FakeCsr::new(3_600_000);
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        mgr.tick(NODE, &pods, 0, fake.transport()).await;
+        assert!(
+            !base.join("ghost").join("tls.key").exists(),
+            "stale pair swept on the first tick"
+        );
+        assert!(base.join("web").join("tls.key").exists());
+        // The Pod leaves the assigned set: pair removed, validity
+        // dropped, no request made for it.
+        mgr.tick(NODE, &[], 1_000, fake.transport()).await;
+        assert!(!base.join("web").join("tls.crt").exists());
+        assert!(!base.join("web").join("tls.key").exists());
+        assert_eq!(fake.call_count(), 1);
+        // Reassignment under a new incarnation requests afresh.
+        let pods = vec![cert_pod("web", Some(NODE), 9)];
+        mgr.tick(NODE, &pods, 2_000, fake.transport()).await;
+        assert_eq!(
+            fake.calls.lock().unwrap().last().cloned(),
+            Some(("web".to_string(), 9))
+        );
+        let (cert, key) = delivered_pair(&base, "web");
+        let leaf = fleetr_pki::Leaf::from_pem(&format!("{cert}{key}")).unwrap();
+        assert_eq!(leaf.identity, "pod.web.r9");
+    }
+
+    #[tokio::test]
+    async fn invalid_response_is_not_delivered_and_backs_off() {
+        let base = log_root("cert-invalid").join(POD_CERT_DIR);
+        let mut mgr = PodCertManager::new(base.clone());
+        let fake = FakeCsr::new(3_600_000);
+        *fake.wrong_identity.lock().unwrap() = true;
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        mgr.tick(NODE, &pods, 0, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1);
+        assert!(
+            !base.join("web").join("tls.key").exists(),
+            "a leaf for another identity is never delivered"
+        );
+        mgr.tick(NODE, &pods, 1_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1, "backoff after invalid response");
+        *fake.wrong_identity.lock().unwrap() = false;
+        mgr.tick(NODE, &pods, 10_000, fake.transport()).await;
+        assert_eq!(fake.call_count(), 2);
+        assert!(base.join("web").join("tls.key").exists());
+    }
+
+    #[test]
+    fn csr_pem_is_one_block_with_padded_base64() {
+        assert_eq!(
+            csr_pem(&[0xfb, 0xff]),
+            "-----BEGIN CERTIFICATE REQUEST-----\n+/8=\n\
+             -----END CERTIFICATE REQUEST-----\n"
+        );
+        assert_eq!(
+            csr_pem(b"hello"),
+            "-----BEGIN CERTIFICATE REQUEST-----\naGVsbG8=\n\
+             -----END CERTIFICATE REQUEST-----\n"
         );
     }
 }
