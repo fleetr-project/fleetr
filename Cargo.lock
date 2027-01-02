@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "fleetr-agent"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#b6f27a98fa4df6cb762b6ff870cf7072906b160a"
+source = "git+https://github.com/fleetr-project/fleetr-agent?branch=main#59ff2030dbb5d88752c1d6a1775e4ed55f2f500a"
 dependencies = [
  "fleetr-api",
  "libc",
@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#f7acd221f459e0ec78164016946128284c90db52"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#fa3d0eba1cdbb79b5de32912af122fe372ace3b5"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1209,7 +1209,7 @@ source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#15113
 [[package]]
 name = "fleetr-pki"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#0ef14235553a3f007a45b922a510f54c9ddbc16c"
+source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#6509610276711d6da78a97e082f2a81b8af81856"
 dependencies = [
  "pem",
  "pkcs8",
@@ -1221,7 +1221,7 @@ dependencies = [
 [[package]]
 name = "fleetr-raft"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#af1ddb34631f32df8709a9146fd2c69d863d9a14"
+source = "git+https://github.com/fleetr-project/fleetr-raft?branch=main#a2dcf29f2297233022ab855658c34a32cb5c49b7"
 
 [[package]]
 name = "fleetr-runtime"
