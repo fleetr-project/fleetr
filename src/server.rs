@@ -1,9 +1,10 @@
 //! One replicated control-plane node: Raft over mutual TLS, the store on disk, the API,
 //! and (while it is the Raft leader) the controllers and the scheduler.
 //!
-//! Layout of `data_dir`: `raft.wal` (the Raft log, hard state and snapshots) and
-//! `audit.log` (archived audit records). Starting on an existing directory resumes the
-//! node; the replica re-applies its committed log as it learns the commit index.
+//! Layout of `data_dir`: `raft.wal` (the Raft log, hard state and snapshots),
+//! `audit.log` (archived audit records) and, when this server issues Pod leaves,
+//! `pod-csr-registry.json` (the issued-serial registry, see [`crate::pod_csr`]).
+//! Starting on an existing directory resumes the node; the replica re-applies its committed log as it learns the commit index.
 //!
 //! Authorization is RBAC against the stored `Role`/`Binding` objects, enforced from
 //! startup (docs/rbac.md): the leader seeds the default policy into a fresh store, and
@@ -92,6 +93,15 @@ pub struct NodeConfig {
     /// them under `<data_dir>/log-aggregator`. `None` (the default)
     /// runs no aggregator; agents ship only to configured endpoints.
     pub log_aggregator: Option<LogAggregatorConfig>,
+    /// Credentials directory that may hold the cluster CA (`ca.pem`)
+    /// for Pod leaf issuance (fleetr#306). When it holds `ca.pem`,
+    /// the server installs the Pod CSR issuer built from that CA and
+    /// persists its serial registry in `data_dir`; without `ca.pem`
+    /// (or with `None` here) no issuer is installed and the CSR route
+    /// answers `Unavailable`. `fleetr server` passes its `--creds`
+    /// directory, so placing `ca.pem` there is what enables issuance
+    /// on that server; keep it off servers that should not sign.
+    pub pod_csr_creds: Option<PathBuf>,
 }
 
 /// Where and how much the log aggregator on this server stores.
@@ -118,6 +128,7 @@ impl NodeConfig {
             raft_heal: false,
             evacuate: false,
             log_aggregator: None,
+            pod_csr_creds: None,
         }
     }
 }
@@ -138,6 +149,11 @@ pub struct Tls {
     /// The CA trust both configs verify peers against; also verifies this
     /// process's own leaf before it is presented.
     trust: Trust,
+    /// The CA certificate `trust` was built from, kept so the Pod CSR
+    /// issuer's CA can be checked against it at startup (fleetr#306):
+    /// leaves signed by a different CA would not chain to the trust
+    /// every peer verifies against.
+    ca: CertificateDer<'static>,
 }
 
 /// Check that `leaf` chains to `trust` in every direction its usage is
@@ -174,7 +190,13 @@ impl Tls {
             client: Arc::new(trust.client_config(&resolver)?),
             leaf: resolver,
             trust,
+            ca: ca.clone(),
         })
+    }
+
+    /// The CA certificate this process trusts (see the `ca` field).
+    pub fn ca_cert(&self) -> &CertificateDer<'static> {
+        &self.ca
     }
 
     /// Present `leaf` from the next handshake on, in both directions.
@@ -809,6 +831,9 @@ pub struct Running {
     leader: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     server: Arc<Server>,
+    /// Installed Pod CSR issuer and its registry persistence, when
+    /// the CA was available at startup (fleetr#306).
+    pod_csr: Option<Arc<crate::pod_csr::PodCsrHost>>,
     request_metrics: Arc<Mutex<RequestMetricsIngester>>,
     tick: Duration,
     tasks: Vec<JoinHandle<()>>,
@@ -824,6 +849,19 @@ impl Running {
     /// `Server::request_metrics` into it on the collection cadence.
     pub fn request_metrics_ingester(&self) -> Arc<Mutex<RequestMetricsIngester>> {
         self.request_metrics.clone()
+    }
+
+    /// The Pod CSR issuer installed on this node's API server, when
+    /// the CA was available at startup (fleetr#306); `None` means
+    /// the CSR route answers `Unavailable` on this member.
+    pub fn pod_csr_issuer(&self) -> Option<Arc<fleetr_api::pod_csr::PodCsrIssuer>> {
+        self.pod_csr.as_ref().map(|host| host.issuer())
+    }
+
+    /// Serials the installed issuer recorded for one Pod incarnation
+    /// (empty when no issuer is installed): what revocation revokes.
+    pub fn pod_csr_issued_serials(&self, identity: &fleetr_pki::PodIdentity) -> Vec<u128> {
+        self.server.pod_csr_issued_serials(identity)
     }
 
     /// Run until a task ends (they only end on a fatal listener error).
@@ -863,6 +901,15 @@ impl Running {
     /// task (the drop). Dropping without this is the crash path and
     /// loses the last coalescing window's denials.
     pub async fn shutdown(self) {
+        // Persist the Pod CSR registry before stopping, so a graceful
+        // shutdown does not leave the last interval's serials only in
+        // memory (fleetr#306). Dropping without shutdown is the crash
+        // path and keeps the bounded crash window.
+        if let Some(host) = &self.pod_csr {
+            if let Err(e) = host.persist_now(SystemTime::now()) {
+                eprintln!("fleetr server: persisting the Pod CSR registry on shutdown failed: {e}");
+            }
+        }
         self.flush_denial_audit();
         tokio::time::sleep(self.denial_flush_grace()).await;
     }
@@ -921,6 +968,56 @@ pub async fn start_on(
     start_with(cfg, tls, api, Wire::Tcp(peer)).await
 }
 
+/// Build the Pod CSR issuer host for this node, when the CA is
+/// available (fleetr#306, see [`crate::pod_csr`]): `pod_csr_creds`
+/// unset, or a credentials directory without `ca.pem`, means no
+/// issuer. A present but unusable `ca.pem` — unreadable, encrypted
+/// without the configured passphrase, or a different CA than the
+/// server's TLS trusts — is a startup error, never a silent
+/// downgrade to not issuing.
+fn pod_csr_host(
+    cfg: &NodeConfig,
+    tls: &Tls,
+) -> io::Result<Option<Arc<crate::pod_csr::PodCsrHost>>> {
+    let Some(creds_dir) = &cfg.pod_csr_creds else {
+        return Ok(None);
+    };
+    match std::fs::metadata(creds_dir.join("ca.pem")) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot stat {}: {e}", creds_dir.join("ca.pem").display()),
+            ))
+        }
+    }
+    let passphrase = crate::creds::ca_passphrase()?;
+    let ca = crate::creds::read_ca_key_with(creds_dir, passphrase.as_deref()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot load the CA for Pod leaf issuance from {}: {e}",
+                creds_dir.join("ca.pem").display()
+            ),
+        )
+    })?;
+    if ca.cert() != tls.ca_cert() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the CA in {} is not the CA this server's TLS trusts;                  refusing to issue Pod leaves that would not chain to it",
+                creds_dir.join("ca.pem").display()
+            ),
+        ));
+    }
+    Ok(Some(Arc::new(crate::pod_csr::PodCsrHost::new(
+        ca,
+        &cfg.data_dir,
+        SystemTime::now(),
+    )?)))
+}
+
 /// The Raft configuration a node runs with.
 pub fn raft_config(cfg: &NodeConfig) -> fleetr_raft::Config {
     fleetr_raft::Config {
@@ -940,6 +1037,11 @@ pub async fn start_with(
     wire: Wire,
 ) -> io::Result<Running> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    // Pod leaf issuance (fleetr#306): when the credentials directory
+    // holds the cluster CA, build the issuer and restore its serial
+    // registry before touching the WAL, so a corrupt registry or an
+    // unusable CA fails startup without side effects on Raft state.
+    let pod_csr = pod_csr_host(&cfg, &tls)?;
     let wal = FileWal::open(cfg.data_dir.join("raft.wal"))?;
     let audit = FileAudit::open(cfg.data_dir.join("audit.log"))?;
     let replica = Replica::open_with_audit(raft_config(&cfg), wal, audit)?;
@@ -974,6 +1076,14 @@ pub async fn start_with(
     // operator deleted — stays `admin`-only until `admin` writes policy;
     // startup never reseeds it.
     server.set_rbac_from_store(RbacMode::Enforce);
+    if let Some(host) = &pod_csr {
+        server.set_pod_csr_issuer(host.issuer());
+        eprintln!(
+            "fleetr server {}: Pod CSR issuer installed, registry {}",
+            cfg.id,
+            cfg.data_dir.join(crate::pod_csr::REGISTRY_FILE).display()
+        );
+    }
     // Pod logs: the API route dials the bound Node's agent through this
     // fetcher. With the cluster log aggregator configured, the same
     // store the shipping listener below writes is the fetcher's
@@ -1042,6 +1152,7 @@ pub async fn start_with(
     tasks.push(tokio::spawn({
         let (s, tick, stopped) = (server.clone(), cfg.tick, stopped.clone());
         let request_metrics = request_metrics.clone();
+        let pod_csr = pod_csr.clone();
         async move {
             let mut every = tokio::time::interval(tick);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1060,6 +1171,11 @@ pub async fn start_with(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .ingest_if_due(now, &snapshot);
+                }
+                // Persist the Pod CSR registry when it changed
+                // (fleetr#306), on the host's bounded cadence.
+                if let Some(host) = &pod_csr {
+                    host.persist(SystemTime::now());
                 }
                 if let Err(e) = s.tick() {
                     if stopped.load(Ordering::SeqCst) {
@@ -1103,6 +1219,7 @@ pub async fn start_with(
         leader,
         stopped,
         server,
+        pod_csr,
         request_metrics,
         tick: cfg.tick,
         tasks,
@@ -1285,6 +1402,126 @@ mod tests {
             tls.swap_leaf(&service).is_err(),
             "Service leaf refused by swap_leaf"
         );
+    }
+
+    #[tokio::test]
+    async fn pod_csr_issuer_installed_from_ca_and_registry_survives_restart() {
+        // fleetr#306 acceptance: with ca.pem in the credentials
+        // directory the server installs the Pod CSR issuer, issuance
+        // through it records the serial, the registry reaches disk
+        // on the persist cadence, and a restart (drop = crash) still
+        // knows the serial. Without ca.pem no issuer is installed; a
+        // corrupt registry and a foreign CA both fail startup.
+        use fleetr_api::types::{ObjectMeta, PodSpec};
+        let base =
+            std::env::temp_dir().join(format!("fleetr-server-pod-csr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let creds_dir = base.join("creds");
+        crate::creds::init(
+            &creds_dir,
+            &["node-1".to_string()],
+            Duration::from_secs(86_400),
+        )
+        .unwrap();
+        let tls = || {
+            Tls::new(
+                &crate::creds::read_ca(&creds_dir).unwrap(),
+                &crate::creds::read_leaf(&creds_dir, "node-1").unwrap(),
+            )
+            .unwrap()
+        };
+        let config = |data_dir: PathBuf| {
+            let peers = BTreeMap::from([(1, SocketAddr::from(([127, 0, 0, 1], 0)))]);
+            let mut cfg = NodeConfig::new(1, data_dir, peers);
+            cfg.tick = Duration::from_millis(10);
+            cfg.pod_csr_creds = Some(creds_dir.clone());
+            cfg
+        };
+        let start = |cfg: NodeConfig| async move {
+            let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            start_on(cfg, tls(), api, peer).await
+        };
+
+        let data_dir = base.join("n1");
+        let running = start(config(data_dir.clone())).await.unwrap();
+        let issuer = running
+            .pod_csr_issuer()
+            .expect("ca.pem in the creds dir installs the issuer");
+        let pod = Pod {
+            metadata: ObjectMeta {
+                name: "web-0".into(),
+                create_revision: 42,
+                ..Default::default()
+            },
+            spec: PodSpec {
+                node_name: Some("agent-a".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let csr = fleetr_pki::generate_pod_csr().unwrap();
+        let leaf = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&pod),
+                42,
+                &csr.csr_der,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let identity = fleetr_pki::PodIdentity::new("web-0", 42).unwrap();
+        assert_eq!(running.pod_csr_issued_serials(&identity), vec![leaf.serial]);
+        // The serial reaches the persisted registry on the persist
+        // cadence, without a graceful shutdown.
+        let registry = data_dir.join(crate::pod_csr::REGISTRY_FILE);
+        let mut persisted = false;
+        for _ in 0..500 {
+            if std::fs::read_to_string(&registry)
+                .map(|text| text.contains(&leaf.serial.to_string()))
+                .unwrap_or(false)
+            {
+                persisted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(persisted, "registry snapshot never persisted the serial");
+        drop(running); // crash: tasks abort, only disk survives
+
+        let running = start(config(data_dir.clone())).await.unwrap();
+        assert_eq!(
+            running.pod_csr_issued_serials(&identity),
+            vec![leaf.serial],
+            "restart restored the registry"
+        );
+        drop(running);
+
+        // A corrupt registry fails startup instead of starting empty.
+        std::fs::write(&registry, b"{\"format\":1,\"records\":[}").unwrap();
+        let err = start(config(data_dir.clone())).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // A ca.pem for a different CA than the TLS trust fails too.
+        let foreign = base.join("foreign-creds");
+        crate::creds::init(
+            &foreign,
+            &["node-1".to_string()],
+            Duration::from_secs(86_400),
+        )
+        .unwrap();
+        std::fs::copy(foreign.join("ca.pem"), creds_dir.join("ca.pem")).unwrap();
+        let err = start(config(base.join("n2"))).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // Without ca.pem the server runs with no issuer installed.
+        std::fs::remove_file(creds_dir.join("ca.pem")).unwrap();
+        let running = start(config(base.join("n3"))).await.unwrap();
+        assert!(running.pod_csr_issuer().is_none());
+        assert!(running.pod_csr_issued_serials(&identity).is_empty());
+        drop(running);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn membership(voters: &[u64], learners: &[u64]) -> Membership {
@@ -1902,6 +2139,7 @@ mod tests {
             leader: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             server: Server::new(fleetr_api::api::Api::new()),
+            pod_csr: None,
             request_metrics: Arc::new(Mutex::new(RequestMetricsIngester::new("node-1"))),
             tick: Duration::from_millis(50),
             tasks: vec![task],

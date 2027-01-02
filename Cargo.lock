@@ -1149,7 +1149,7 @@ dependencies = [
 [[package]]
 name = "fleetr-api"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#6007efe1d11fca175d0eaa0c3d8ef0e515635ed5"
+source = "git+https://github.com/fleetr-project/fleetr-api?branch=main#8680059f83625296734a70b6a9a0ebfcf1acb533"
 dependencies = [
  "bytes",
  "fleetr-pki",
@@ -1159,6 +1159,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "pem",
  "rustls",
  "serde",
  "serde_json",
@@ -1208,7 +1209,7 @@ source = "git+https://github.com/fleetr-project/fleetr-migrate?branch=main#15113
 [[package]]
 name = "fleetr-pki"
 version = "0.0.0"
-source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#5537567ab1f9ffbb5471d3edd7839c66b8811cd9"
+source = "git+https://github.com/fleetr-project/fleetr-pki?branch=main#0ef14235553a3f007a45b922a510f54c9ddbc16c"
 dependencies = [
  "pem",
  "pkcs8",

@@ -2,6 +2,7 @@
 //!
 //! - [`creds`]: credential files for the built-in CA and leaf certificates.
 //! - [`peer`]: Raft/API envelope transport between servers over mutual TLS.
+//! - [`pod_csr`]: Pod leaf issuer installation and serial-registry persistence (fleetr#306).
 //! - [`controller`]: the leader-only controller and scheduler loop.
 //! - [`dev`]: `fleetr dev`, three nodes in one process.
 //! - [`dns`]: the agent-local cluster DNS server for Service names.
@@ -38,6 +39,7 @@ pub mod migration_agent;
 #[cfg(target_os = "linux")]
 pub mod oci_runtime;
 pub mod peer;
+pub mod pod_csr;
 pub mod proxy;
 pub mod request_metrics;
 pub mod server;
