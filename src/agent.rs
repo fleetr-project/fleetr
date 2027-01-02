@@ -149,10 +149,30 @@
 //! agent's state area, owner-only, and are deleted with the Pod's
 //! assignment.
 //!
+//! Service certificates (fleetr#312) mirror that wiring: every
+//! unfenced tick the [`ServiceCertManager`] derives the (Service,
+//! endpoint Pod incarnation) obligations from the Service status
+//! endpoints naming Pods assigned to this Node, feeds them to
+//! `fleetr_agent::cert::ServiceCertPlanner`, and for each key the
+//! planner returns generates a fresh keypair and CSR on this Node
+//! (`fleetr_pki::generate_service_csr`; the private key never
+//! leaves it), posts the CSR to `POST /v1/Service/{name}/csr`
+//! naming the endpoint Pod and its create revision, and delivers
+//! the signed leaf plus key as mode-0400 files under
+//! `<log_dir>/.fleetr-certs/<pod>/services/<service>/`. A failed
+//! request or delivery leaves any previously delivered pair
+//! untouched and backs off; when an obligation leaves the assigned
+//! set (endpoint removed, Service deleted, Pod unassigned) its
+//! pair is removed, and the first tick after a restart sweeps
+//! stale pairs like Pod leaves. Mounting the directory into the
+//! endpoint Pod's containers is the same later runtime wiring as
+//! for Pod leaves.
+//!
 //! Hypothesis: renewing at one third of validity with the planner
-//! backoff rides out an API outage shorter than that third. Verify
-//! by fault injection against a real server (kill the CSR endpoint
-//! for a third of a short-lived leaf's validity); not yet measured.
+//! backoff rides out an API outage shorter than that third, for
+//! Pod and Service leaves alike. Verify by fault injection
+//! against a real server (kill the CSR endpoint for a third of a
+//! short-lived leaf's validity); not yet measured.
 
 use crate::dns::ClusterDns;
 use crate::indicators::IndicatorTracker;
@@ -162,8 +182,13 @@ use crate::metrics::{ContainerSample, MetricsCollector};
 use crate::migration_agent::AgentMigrationExecutor;
 use crate::proxy::{ActivityTracker, ServiceProxy};
 use crate::server::Tls;
-use fleetr_agent::cert::{LeafValidity, PodCertInput, PodCertPlanner, PodKey};
-use fleetr_agent::cert_files::{remove_pod_leaf, write_pod_leaf};
+use fleetr_agent::cert::{
+    LeafValidity, PodCertInput, PodCertPlanner, PodKey, ServiceCertInput, ServiceCertPlanner,
+    ServiceKey,
+};
+use fleetr_agent::cert_files::{
+    remove_pod_leaf, remove_service_leaf, write_pod_leaf, write_service_leaf, SERVICES_DIR_NAME,
+};
 use fleetr_agent::net::PodNetwork;
 use fleetr_agent::{
     apply, plan_with_backoff, BackoffConfig, Caps, ConditionConfig, ConditionPublisher,
@@ -172,7 +197,7 @@ use fleetr_agent::{
     RunningContainer, RuntimeError,
 };
 use fleetr_api::api::Error as ApiError;
-use fleetr_api::http::{At, Client, ClientError, PodCsrResponse};
+use fleetr_api::http::{At, Client, ClientError, PodCsrResponse, ServiceCsrResponse};
 use fleetr_api::types::{
     Deployment, Ingress, Lease, LeaseSpec, Node, NodeSpec, NodeStatus, ObjectMeta, Pod, PodPhase,
     PodSpec, PodStatus, Resources, Service,
@@ -313,6 +338,9 @@ pub struct SyncState {
     terminal: BTreeMap<String, (PodSpec, PodPhase)>,
     /// Pod leaf request/renewal/delivery state (fleetr#310).
     pub pod_certs: PodCertManager,
+    /// Service leaf request/renewal/delivery state (fleetr#312),
+    /// sharing the Pod leaves' cert base directory.
+    pub service_certs: ServiceCertManager,
 }
 
 impl SyncState {
@@ -332,7 +360,8 @@ impl SyncState {
             capacity: Resources::default(),
             pending_disk_error_ms: None,
             terminal: BTreeMap::new(),
-            pod_certs: PodCertManager::new(cert_base),
+            pod_certs: PodCertManager::new(cert_base.clone()),
+            service_certs: ServiceCertManager::new(cert_base),
         }
     }
 
@@ -558,6 +587,263 @@ impl PodCertManager {
             }
             if let Err(e) = remove_pod_leaf(&self.base, &name) {
                 eprintln!("fleetr agent: sweeping stale Pod cert pair for {name:?} failed: {e}");
+            }
+        }
+    }
+}
+
+/// Service leaf lifecycle in the agent shell (fleetr#312), the
+/// Service counterpart of [`PodCertManager`]: the planner decides
+/// when, this type does the I/O. Obligations are the (Service,
+/// endpoint Pod incarnation) pairs whose Pod is assigned to this
+/// Node; validity is tracked from each successful response
+/// (`notAfterMs`, with the tick time as the issue time), and an
+/// obligation with no delivered leaf has no validity and is
+/// requested immediately. State is in-memory only: after a
+/// restart every obligation is re-requested and its pair
+/// overwritten, which is safe because the old key is replaced,
+/// not reused.
+#[derive(Debug)]
+pub struct ServiceCertManager {
+    planner: ServiceCertPlanner,
+    /// Base directory of the per-Pod pairs, shared with
+    /// [`PodCertManager`]; a Service pair lives at
+    /// `<base>/<pod>/services/<service>/`.
+    base: PathBuf,
+    validity: BTreeMap<ServiceKey, LeafValidity>,
+    /// Obligations whose pair is delivered on disk, so departure
+    /// removes exactly those (and a failed removal retries).
+    delivered: BTreeSet<ServiceKey>,
+    /// The first tick sweeps pairs a previous agent process left
+    /// for obligations no longer assigned, whose keys would
+    /// otherwise outlive their endpoint on disk.
+    swept: bool,
+}
+
+impl ServiceCertManager {
+    pub fn new(base: PathBuf) -> Self {
+        ServiceCertManager {
+            planner: ServiceCertPlanner::default(),
+            base,
+            validity: BTreeMap::new(),
+            delivered: BTreeSet::new(),
+            swept: false,
+        }
+    }
+
+    /// One tick: remove pairs of departed obligations, then
+    /// request a fresh leaf for every obligation the planner
+    /// returns. Obligations derive from the Service status
+    /// endpoints naming Pods assigned to `node`; the endpoint
+    /// Pod's incarnation (uid, create revision) comes from the
+    /// Pod object itself. `request` is the transport seam: given
+    /// the Service name, the endpoint Pod name, its create
+    /// revision and the CSR as PEM, it returns the signed leaf.
+    /// Only the CSR crosses it; the generated private key stays
+    /// here and is delivered to disk, never logged.
+    pub async fn tick<F, Fut>(
+        &mut self,
+        node: &str,
+        pods: &[Pod],
+        services: &[Service],
+        now_ms: u64,
+        request: F,
+    ) where
+        F: Fn(String, String, u64, String) -> Fut,
+        Fut: std::future::Future<Output = Result<ServiceCsrResponse, ClientError>>,
+    {
+        // Assigned Pod incarnations by name; the first occurrence
+        // of a name decides its incarnation.
+        let mut assigned: BTreeMap<&str, &Pod> = BTreeMap::new();
+        for pod in pods
+            .iter()
+            .filter(|p| p.spec.node_name.as_deref() == Some(node))
+        {
+            assigned.entry(pod.metadata.name.as_str()).or_insert(pod);
+        }
+        // Obligations, deduplicated by key; the first occurrence
+        // of a key decides its create revision.
+        let mut obligations: BTreeMap<ServiceKey, u64> = BTreeMap::new();
+        for service in services {
+            for endpoint in &service.status.endpoints {
+                if let Some(pod) = assigned.get(endpoint.pod.as_str()) {
+                    obligations
+                        .entry(ServiceKey {
+                            service: service.metadata.name.clone(),
+                            pod: PodKey {
+                                pod: pod.metadata.name.clone(),
+                                uid: pod.metadata.uid.clone(),
+                            },
+                        })
+                        .or_insert(pod.metadata.create_revision);
+                }
+            }
+        }
+        self.remove_departed(&obligations);
+        let inputs: Vec<ServiceCertInput> = obligations
+            .keys()
+            .map(|key| ServiceCertInput {
+                key: key.clone(),
+                leaf: self.validity.get(key).copied(),
+            })
+            .collect();
+        for key in self.planner.plan(now_ms, &inputs) {
+            let create_revision = obligations[&key];
+            match self
+                .request_one(&key, create_revision, now_ms, &request)
+                .await
+            {
+                Ok(validity) => {
+                    self.planner.record_success(&key);
+                    self.validity.insert(key.clone(), validity);
+                    // A same-name predecessor incarnation whose
+                    // removal failed earlier is resolved by this
+                    // delivery: the files on disk are this
+                    // incarnation's now, so its tracking must not
+                    // remove them later.
+                    self.delivered.retain(|k| {
+                        k.service != key.service
+                            || k.pod.pod != key.pod.pod
+                            || k.pod.uid == key.pod.uid
+                    });
+                    self.delivered.insert(key);
+                }
+                Err((class, detail)) => {
+                    // Backoff applies to every failure class, and
+                    // the previously delivered pair (if any) is
+                    // untouched: nothing was written before the
+                    // signed leaf was in hand and validated.
+                    self.planner.record_failure(&key, now_ms);
+                    eprintln!(
+                        "fleetr agent: Service cert request for {:?} via Pod {:?} \
+                         failed ({class}): {detail}",
+                        key.service, key.pod.pod
+                    );
+                }
+            }
+        }
+    }
+
+    /// Generate a CSR, post it through `request`, validate the
+    /// answer, and deliver the pair. The error is a failure class
+    /// plus a detail line; neither ever carries key material.
+    async fn request_one<F, Fut>(
+        &self,
+        key: &ServiceKey,
+        create_revision: u64,
+        now_ms: u64,
+        request: &F,
+    ) -> Result<LeafValidity, (&'static str, String)>
+    where
+        F: Fn(String, String, u64, String) -> Fut,
+        Fut: std::future::Future<Output = Result<ServiceCsrResponse, ClientError>>,
+    {
+        let csr =
+            fleetr_pki::generate_service_csr().map_err(|e| ("csr-generation", format!("{e:?}")))?;
+        let response = request(
+            key.service.clone(),
+            key.pod.pod.clone(),
+            create_revision,
+            csr_pem(&csr.csr_der),
+        )
+        .await
+        .map_err(|e| (client_error_class(&e), format!("{e:?}")))?;
+        // The answer must be the leaf that was asked for: a
+        // mismatched identity, an empty certificate, or an expiry
+        // already past is a broken response, not a delivery, and
+        // must not clobber a working pair.
+        let want_identity = format!("svc.{}", key.service);
+        if response.identity != want_identity
+            || response.cert_pem.trim().is_empty()
+            || response.not_after_ms <= now_ms
+        {
+            return Err((
+                "invalid-response",
+                format!(
+                    "identity {:?} (want {want_identity:?}), notAfterMs {} at {now_ms}",
+                    response.identity, response.not_after_ms
+                ),
+            ));
+        }
+        write_service_leaf(
+            &self.base,
+            &key.pod.pod,
+            &key.service,
+            response.cert_pem.as_bytes(),
+            csr.key_pem.as_bytes(),
+        )
+        .map_err(|e| ("delivery", e.to_string()))?;
+        Ok(LeafValidity {
+            issued_at_ms: now_ms,
+            expires_at_ms: response.not_after_ms,
+        })
+    }
+
+    /// Remove the pair of every delivered obligation that left
+    /// the assigned set, before any new request this tick (so a
+    /// same-name recreation's fresh pair is never the one
+    /// removed), and drop its tracked validity. A failed removal
+    /// keeps the tracking entry so the next tick retries; a later
+    /// same-name delivery resolves it (see `tick`).
+    fn remove_departed(&mut self, obligations: &BTreeMap<ServiceKey, u64>) {
+        if !self.swept {
+            self.swept = true;
+            self.sweep_stale(obligations);
+        }
+        let departed: Vec<ServiceKey> = self
+            .delivered
+            .iter()
+            .filter(|k| !obligations.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in departed {
+            match remove_service_leaf(&self.base, &key.pod.pod, &key.service) {
+                Ok(()) => {
+                    self.delivered.remove(&key);
+                    self.validity.remove(&key);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "fleetr agent: removing Service cert pair for {:?} via Pod {:?} \
+                         failed: {e}",
+                        key.service, key.pod.pod
+                    );
+                }
+            }
+        }
+        self.validity.retain(|k, _| obligations.contains_key(k));
+    }
+
+    /// First tick only: remove Service pairs under the base
+    /// directory whose (Pod, Service) is not an obligation. This
+    /// process delivered none of them, so they are a previous
+    /// process's residue; an obligation's pair is left for its
+    /// re-request to overwrite.
+    fn sweep_stale(&mut self, obligations: &BTreeMap<ServiceKey, u64>) {
+        let live: BTreeSet<(&str, &str)> = obligations
+            .keys()
+            .map(|k| (k.pod.pod.as_str(), k.service.as_str()))
+            .collect();
+        let Ok(pod_entries) = std::fs::read_dir(&self.base) else {
+            return; // nothing delivered yet, by anyone
+        };
+        for pod_entry in pod_entries.flatten() {
+            let pod = pod_entry.file_name().to_string_lossy().into_owned();
+            let services_dir = pod_entry.path().join(SERVICES_DIR_NAME);
+            let Ok(service_entries) = std::fs::read_dir(&services_dir) else {
+                continue;
+            };
+            for service_entry in service_entries.flatten() {
+                let service = service_entry.file_name().to_string_lossy().into_owned();
+                if live.contains(&(pod.as_str(), service.as_str())) {
+                    continue;
+                }
+                if let Err(e) = remove_service_leaf(&self.base, &pod, &service) {
+                    eprintln!(
+                        "fleetr agent: sweeping stale Service cert pair for {service:?} \
+                         via Pod {pod:?} failed: {e}"
+                    );
+                }
             }
         }
     }
@@ -1495,6 +1781,53 @@ pub async fn sync_once<R: ContainerRuntime>(
             },
         )
         .await;
+    // Service certificates (fleetr#312): request/renew/deliver
+    // leaves for the Services this Node's Pods are endpoints for,
+    // from the Service list this tick already needs for the proxy
+    // below. The list runs on every unfenced tick so obligations
+    // are tracked even before the bridge is ensured; a list
+    // failure keeps the old behavior when the proxy needs the
+    // list (report the tick error, listeners stay), and otherwise
+    // only skips this tick's Service cert pass. Fenced ticks
+    // returned above, so a partitioned agent neither requests nor
+    // removes pairs.
+    let services = match servers
+        .try_each(|c| async move { c.list::<Service>(At::Latest).await })
+        .await
+    {
+        Ok((services, _)) => {
+            state
+                .service_certs
+                .tick(
+                    &servers_cfg.node,
+                    &pods,
+                    &services,
+                    now_ms,
+                    |service, pod, revision, csr_pem| {
+                        let servers = &servers;
+                        async move {
+                            servers
+                                .try_each(|c| {
+                                    let service = service.clone();
+                                    let pod = pod.clone();
+                                    let csr_pem = csr_pem.clone();
+                                    async move {
+                                        c.service_csr(&service, &pod, revision, &csr_pem).await
+                                    }
+                                })
+                                .await
+                        }
+                    },
+                )
+                .await;
+            Some(services)
+        }
+        Err(e) if network_ready => return Err(e),
+        Err(e) => {
+            eprintln!("fleetr agent: listing Services for cert delivery failed: {e:?}");
+            None
+        }
+    };
     // Service proxy: only once the bridge is ensured (cluster IPs are
     // /32s on it; until then listeners stay absent and dials fail with
     // no route, docs/networking.md). A Service list failure leaves the
@@ -1509,9 +1842,10 @@ pub async fn sync_once<R: ContainerRuntime>(
         if let Err(e) = sync_nat_egress(servers_cfg, rt) {
             eprintln!("fleetr agent: {e}");
         }
-        let (services, _) = servers
-            .try_each(|c| async move { c.list::<Service>(At::Latest).await })
-            .await?;
+        // Listed above for Service cert delivery; a list failure
+        // with the bridge ensured already returned as the tick
+        // error, so the list is present here.
+        let services = services.expect("Service list present when network_ready");
         // Deployments feed the wake-up hold predicate (asleep or
         // waking backends, fleetr#142); an Agent identity may list
         // them (docs/rbac.md agent row). A list failure leaves the
@@ -4932,6 +5266,325 @@ mod tests {
         mgr.tick(NODE, &pods, 10_000, fake.transport()).await;
         assert_eq!(fake.call_count(), 2);
         assert!(base.join("web").join("tls.key").exists());
+    }
+
+    /// A fake Service CSR endpoint, the Service counterpart of
+    /// [`FakeCsr`]: signs with a real CA (so the delivered key
+    /// must match the certificate) but reports a scripted
+    /// `notAfterMs`, and can be told to fail or to answer with
+    /// the wrong identity. Records every call.
+    struct FakeServiceCsr {
+        ca: fleetr_pki::Ca,
+        calls: std::sync::Mutex<Vec<(String, String, u64)>>,
+        fail: std::sync::Mutex<bool>,
+        wrong_identity: std::sync::Mutex<bool>,
+        not_after_ms: std::sync::Mutex<u64>,
+    }
+
+    impl FakeServiceCsr {
+        fn new(not_after_ms: u64) -> Arc<Self> {
+            Arc::new(FakeServiceCsr {
+                ca: fleetr_pki::Ca::generate(
+                    "fleetr-ca",
+                    std::time::SystemTime::now(),
+                    Duration::from_secs(86_400),
+                )
+                .unwrap(),
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail: std::sync::Mutex::new(false),
+                wrong_identity: std::sync::Mutex::new(false),
+                not_after_ms: std::sync::Mutex::new(not_after_ms),
+            })
+        }
+
+        fn transport(
+            self: &Arc<Self>,
+        ) -> impl Fn(
+            String,
+            String,
+            u64,
+            String,
+        ) -> std::future::Ready<Result<ServiceCsrResponse, ClientError>> {
+            let me = self.clone();
+            move |service, pod, revision, csr_pem| {
+                std::future::ready(me.handle(service, pod, revision, &csr_pem))
+            }
+        }
+
+        fn handle(
+            &self,
+            service: String,
+            pod: String,
+            revision: u64,
+            csr_pem: &str,
+        ) -> Result<ServiceCsrResponse, ClientError> {
+            use rustls_pki_types::pem::PemObject;
+            self.calls
+                .lock()
+                .unwrap()
+                .push((service.clone(), pod, revision));
+            if *self.fail.lock().unwrap() {
+                return Err(ClientError::Forbidden("scripted denial".into()));
+            }
+            // The CSR must arrive as the one PEM block the real
+            // endpoint takes, and must not carry the private key.
+            assert!(!csr_pem.contains("PRIVATE KEY"), "{csr_pem}");
+            let der =
+                rustls_pki_types::CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes())
+                    .unwrap();
+            let identity = fleetr_pki::ServiceIdentity::new(&service).unwrap();
+            let leaf = self
+                .ca
+                .sign_service_csr(
+                    &der,
+                    &identity,
+                    std::time::SystemTime::now(),
+                    Duration::from_secs(3600),
+                )
+                .unwrap();
+            Ok(ServiceCsrResponse {
+                identity: if *self.wrong_identity.lock().unwrap() {
+                    "svc.other".into()
+                } else {
+                    identity.to_string()
+                },
+                serial: format!("{:032x}", leaf.serial),
+                cert_pem: leaf.to_pem(),
+                not_after_ms: *self.not_after_ms.lock().unwrap(),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    /// A Service whose status endpoints name `endpoint_pods`.
+    fn cert_service(name: &str, endpoint_pods: &[&str]) -> Service {
+        let mut svc = Service {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        svc.status.endpoints = endpoint_pods
+            .iter()
+            .map(|pod| fleetr_api::types::Endpoint {
+                pod: (*pod).into(),
+                ip: "10.244.0.2".into(),
+                node: Some(NODE.into()),
+            })
+            .collect();
+        svc
+    }
+
+    fn delivered_service_pair(
+        base: &std::path::Path,
+        pod: &str,
+        service: &str,
+    ) -> (String, String) {
+        let dir = base.join(pod).join("services").join(service);
+        (
+            std::fs::read_to_string(dir.join("tls.crt")).unwrap(),
+            std::fs::read_to_string(dir.join("tls.key")).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn service_first_request_delivers_a_matching_owner_only_pair() {
+        let base = log_root("svc-cert-first").join(POD_CERT_DIR);
+        let mut mgr = ServiceCertManager::new(base.clone());
+        let fake = FakeServiceCsr::new(1_000_000 + 3_600_000);
+        let pods = vec![
+            cert_pod("web", Some(NODE), 7),
+            // Endpoint of the Service but assigned elsewhere:
+            // never requested here.
+            cert_pod("elsewhere", Some("n2"), 3),
+            // Assigned here but no Service's endpoint: no leaf.
+            cert_pod("lonely", Some(NODE), 5),
+        ];
+        let services = vec![cert_service("api", &["web", "elsewhere"])];
+        mgr.tick(NODE, &pods, &services, 1_000_000, fake.transport())
+            .await;
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            [("api".to_string(), "web".to_string(), 7)],
+            "one request, naming the endpoint Pod and its create revision"
+        );
+        let (cert, key) = delivered_service_pair(&base, "web", "api");
+        // The key matches the certificate and the identity is the
+        // authorized Service (Leaf::from_pem refuses a mismatched
+        // pair). If delivery were skipped this read would fail.
+        let leaf = fleetr_pki::Leaf::from_pem(&format!("{cert}{key}")).unwrap();
+        assert_eq!(leaf.identity, "svc.api");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["tls.crt", "tls.key"] {
+                let mode =
+                    std::fs::metadata(base.join("web").join("services").join("api").join(name))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                assert_eq!(mode, 0o400, "{name} mode");
+            }
+        }
+        // Healthy leaf: the next tick requests nothing.
+        mgr.tick(NODE, &pods, &services, 1_001_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn service_renewal_failure_backs_off_and_keeps_the_old_pair() {
+        let base = log_root("svc-cert-renew").join(POD_CERT_DIR);
+        let mut mgr = ServiceCertManager::new(base.clone());
+        // 300 s validity from t=0: renewal due at t=200 s.
+        let fake = FakeServiceCsr::new(300_000);
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        let services = vec![cert_service("api", &["web"])];
+        mgr.tick(NODE, &pods, &services, 0, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1);
+        let old_pair = delivered_service_pair(&base, "web", "api");
+        mgr.tick(NODE, &pods, &services, 199_999, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 1, "not due one ms before the boundary");
+        *fake.fail.lock().unwrap() = true;
+        mgr.tick(NODE, &pods, &services, 200_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 2, "renewal attempted at the boundary");
+        assert_eq!(
+            delivered_service_pair(&base, "web", "api"),
+            old_pair,
+            "a failed renewal must not clobber the delivered pair"
+        );
+        // Backoff (10 s base): no immediate re-request. If
+        // record_failure were skipped the key would stay in flight
+        // for the 300 s in-flight timeout instead, and the retry
+        // below would not happen either.
+        mgr.tick(NODE, &pods, &services, 201_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 2);
+        *fake.fail.lock().unwrap() = false;
+        *fake.not_after_ms.lock().unwrap() = 210_000 + 300_000;
+        mgr.tick(NODE, &pods, &services, 210_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 3, "retry once backoff elapsed");
+        let new_pair = delivered_service_pair(&base, "web", "api");
+        assert_ne!(new_pair, old_pair, "renewal delivered a fresh pair");
+        let leaf = fleetr_pki::Leaf::from_pem(&format!("{}{}", new_pair.0, new_pair.1)).unwrap();
+        assert_eq!(leaf.identity, "svc.api");
+    }
+
+    #[tokio::test]
+    async fn service_endpoint_departure_removes_the_pair_and_first_tick_sweeps_stale() {
+        let base = log_root("svc-cert-remove").join(POD_CERT_DIR);
+        // A previous agent process left pairs for a Pod that is no
+        // longer assigned and for a Service the assigned Pod no
+        // longer endpoints; their keys must not outlive them.
+        write_service_leaf(&base, "ghost", "api", b"cert", b"key").unwrap();
+        write_service_leaf(&base, "web", "stale", b"cert", b"key").unwrap();
+        let mut mgr = ServiceCertManager::new(base.clone());
+        let fake = FakeServiceCsr::new(3_600_000);
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        let services = vec![cert_service("api", &["web"])];
+        mgr.tick(NODE, &pods, &services, 0, fake.transport()).await;
+        assert!(
+            !base
+                .join("ghost")
+                .join("services")
+                .join("api")
+                .join("tls.key")
+                .exists(),
+            "stale pair of an unassigned Pod swept on the first tick"
+        );
+        assert!(
+            !base
+                .join("web")
+                .join("services")
+                .join("stale")
+                .join("tls.key")
+                .exists(),
+            "stale pair of a departed obligation swept on the first tick"
+        );
+        assert!(base
+            .join("web")
+            .join("services")
+            .join("api")
+            .join("tls.key")
+            .exists());
+        // The endpoint leaves the Service status: pair removed,
+        // validity dropped, no request made for it.
+        let services = vec![cert_service("api", &[])];
+        mgr.tick(NODE, &pods, &services, 1_000, fake.transport())
+            .await;
+        assert!(!base
+            .join("web")
+            .join("services")
+            .join("api")
+            .join("tls.crt")
+            .exists());
+        assert!(!base
+            .join("web")
+            .join("services")
+            .join("api")
+            .join("tls.key")
+            .exists());
+        assert_eq!(fake.call_count(), 1);
+        // The endpoint returns under a new Pod incarnation:
+        // requested afresh with the new create revision.
+        let pods = vec![cert_pod("web", Some(NODE), 9)];
+        let services = vec![cert_service("api", &["web"])];
+        mgr.tick(NODE, &pods, &services, 2_000, fake.transport())
+            .await;
+        assert_eq!(
+            fake.calls.lock().unwrap().last().cloned(),
+            Some(("api".to_string(), "web".to_string(), 9))
+        );
+        // The Service is deleted: its pair is removed too.
+        mgr.tick(NODE, &pods, &[], 3_000, fake.transport()).await;
+        assert!(!base
+            .join("web")
+            .join("services")
+            .join("api")
+            .join("tls.key")
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn service_invalid_response_is_not_delivered_and_backs_off() {
+        let base = log_root("svc-cert-invalid").join(POD_CERT_DIR);
+        let mut mgr = ServiceCertManager::new(base.clone());
+        let fake = FakeServiceCsr::new(3_600_000);
+        *fake.wrong_identity.lock().unwrap() = true;
+        let pods = vec![cert_pod("web", Some(NODE), 7)];
+        let services = vec![cert_service("api", &["web"])];
+        mgr.tick(NODE, &pods, &services, 0, fake.transport()).await;
+        assert_eq!(fake.call_count(), 1);
+        assert!(
+            !base
+                .join("web")
+                .join("services")
+                .join("api")
+                .join("tls.key")
+                .exists(),
+            "a leaf for another identity is never delivered"
+        );
+        mgr.tick(NODE, &pods, &services, 1_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 1, "backoff after invalid response");
+        *fake.wrong_identity.lock().unwrap() = false;
+        mgr.tick(NODE, &pods, &services, 10_000, fake.transport())
+            .await;
+        assert_eq!(fake.call_count(), 2);
+        assert!(base
+            .join("web")
+            .join("services")
+            .join("api")
+            .join("tls.key")
+            .exists());
     }
 
     #[test]
