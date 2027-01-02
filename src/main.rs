@@ -505,11 +505,12 @@ async fn main() {
             let report =
                 backup::backup(&data_dir, &out).unwrap_or_else(|e| fail(format!("backup: {e}")));
             println!(
-                "backup of {} written to {} (raft.wal {} bytes, audit.log {} bytes, fleetr {})",
+                "backup of {} written to {} (raft.wal {} bytes, audit.log {} bytes{}, fleetr {})",
                 data_dir.display(),
                 out.display(),
                 report.file_bytes[0],
                 report.file_bytes[1],
+                backup::registry_summary(&report),
                 report.fleetr_version
             );
         }
@@ -520,11 +521,12 @@ async fn main() {
             let report =
                 backup::restore(&dir, &data_dir).unwrap_or_else(|e| fail(format!("restore: {e}")));
             println!(
-                "restored {} into {} (raft.wal {} bytes, audit.log {} bytes, backup written by fleetr {})",
+                "restored {} into {} (raft.wal {} bytes, audit.log {} bytes{}, backup written by fleetr {})",
                 dir.display(),
                 data_dir.display(),
                 report.file_bytes[0],
                 report.file_bytes[1],
+                backup::registry_summary(&report),
                 report.fleetr_version
             );
         }
