@@ -17,6 +17,9 @@
 //! PKCS#8 form ([`Ca::to_pem_encrypted`]) and `pki issue` needs the same
 //! passphrase to load it. Either way keep `ca.pem` on a trusted host only,
 //! and do not copy it to nodes that only need their own leaf and `ca.der`.
+//! On a server, `ca.pem` in its credentials directory is also what enables
+//! Pod leaf issuance there (fleetr#306, see [`crate::pod_csr`]): a server
+//! that should not sign Pod leaves must not hold it.
 
 use fleetr_pki::{Ca, Leaf, Usage};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};

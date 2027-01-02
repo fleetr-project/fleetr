@@ -633,6 +633,10 @@ pub async fn start(cfg: DevConfig) -> io::Result<Dev> {
         node.retention_revisions = cfg.retention_revisions;
         node.pod_network = cfg.pod_network;
         node.service_network = cfg.service_network;
+        // The dev directory holds the CA it generated, so every dev
+        // node installs the Pod CSR issuer (fleetr#306), each with
+        // its own registry in its data directory.
+        node.pod_csr_creds = Some(cfg.dir.clone());
         let tls = leaf_tls(&cfg.dir, &node_identity(id))?;
         templates.insert(id, (node.clone(), tls.clone(), voters[&id]));
         let r = router.clone();

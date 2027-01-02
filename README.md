@@ -106,7 +106,11 @@ only while they are the leader. `pki init` stores the CA as `pki/ca.pem` (mode 0
 passphrase-encrypted when `FLEETR_CA_PASSPHRASE` or `FLEETR_CA_PASSPHRASE_FILE` is set,
 plaintext otherwise: keep it on a trusted host only), so `fleetr pki issue --dir pki
 --identity agent-b --usage peer` (with the same passphrase configured, if any) can add
-or renew a certificate later without re-running `pki init`.
+or renew a certificate later without re-running `pki init`. A server whose
+`--creds` directory holds `ca.pem` also issues Pod leaves to authorized agents
+(the issued-serial registry persists as `pod-csr-registry.json` in its
+`--data-dir`); remove `ca.pem` from a server's credentials to disable issuance
+there — it only needs `ca.der` and its own leaf to run.
 History and the Raft log are compacted on a bounded retention window:
 `--retention-revisions N` (default 10000, set the same value on every server; also
 accepted by `fleetr dev`) keeps roughly the newest N revisions of MVCC history

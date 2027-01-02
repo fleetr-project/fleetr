@@ -85,6 +85,10 @@ fn convert(e: ClientError) -> Error {
         ClientError::Transport(m) => Error::Manifest(format!("cannot reach a server: {m}")),
         ClientError::Timeout(d) => Error::Manifest(format!("request timed out after {d:?}")),
         ClientError::Unavailable(m) => Error::Manifest(format!("cluster unavailable: {m}")),
+        // A 429 (fleetr-api#155: the Pod incarnation already holds the
+        // maximum unexpired leaves) is the server's answer, not a
+        // transport failure, so `fails_over` stays false for it.
+        ClientError::TooManyRequests(m) => Error::Manifest(format!("too many requests: {m}")),
         ClientError::Forbidden(m) => Error::Manifest(match denial_hint(&m) {
             Some(hint) => format!("permission denied: {m}\n{hint}"),
             None => format!("permission denied: {m}"),
