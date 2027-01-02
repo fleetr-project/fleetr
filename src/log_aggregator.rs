@@ -50,7 +50,14 @@
 //! backlog of deleted Pods and those logs are exactly what the
 //! aggregator fallback (fleetr#296) exists to serve; a forged
 //! stream for a nonexistent Pod name therefore cannot be told apart
-//! from a deleted Pod's backlog.
+//! from a deleted Pod's backlog. It can be bounded, though
+//! (fleetr#316): one shipping identity may create at most
+//! [`MAX_ABSENT_POD_STREAMS_PER_IDENTITY`] new absent-Pod streams
+//! per [`ABSENT_POD_STREAM_WINDOW_MS`] window. Past the cap a new
+//! absent-Pod stream is refused with an explicit error the shipper
+//! surfaces and retries next pass (never a silent drop), while
+//! Pods bound to the shipper and absent-Pod streams already
+//! established in the store keep flowing.
 //!
 //! Shipping side: [`ship_once`] drives one bounded pass from the
 //! node-local store ([`crate::log_store`]) to the configured
@@ -75,7 +82,7 @@ use fleetr_logs::{
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -153,6 +160,24 @@ impl AggregatorStore {
 
     fn stream_dir(&self, pod: &str, container: &str) -> PathBuf {
         self.root.join(pod).join(container)
+    }
+
+    /// Whether this stream is already established: loaded in memory
+    /// (only a previously admitted receive loads it) or committed on
+    /// disk by an earlier process. Established streams are exempt
+    /// from the absent-Pod creation cap (fleetr#316).
+    fn has_stream(&self, pod: &str, container: &str) -> bool {
+        if validate_name("Pod", pod).is_err() || validate_name("container", container).is_err() {
+            return false;
+        }
+        self.streams
+            .lock()
+            .expect("aggregator lock poisoned")
+            .contains_key(&(pod.to_string(), container.to_string()))
+            || self
+                .stream_dir(pod, container)
+                .join("aggregator.json")
+                .exists()
     }
 
     /// Receive one shipped message with the stream's current Pod
@@ -740,16 +765,95 @@ fn peer_identity(cert_der: &[u8]) -> Option<String> {
 pub type AssignmentLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The assignment check (fleetr#298): `Err` when `pod` exists bound
-/// to a Node other than the shipping identity. Bound to the
-/// shipper, absent, and unbound Pods all pass (see module docs for
-/// the absent-Pod residual).
-fn check_assignment(shipper: &str, pod: &str, assignment: &AssignmentLookup) -> Result<(), String> {
+/// to a Node other than the shipping identity. `Ok(true)` when bound
+/// to the shipper (exempt from the absent-Pod cap), `Ok(false)` when
+/// absent or unbound (see module docs for the absent-Pod residual).
+fn check_assignment(
+    shipper: &str,
+    pod: &str,
+    assignment: &AssignmentLookup,
+) -> Result<bool, String> {
     match assignment(pod) {
         Some(node) if node != shipper => Err(format!(
             "Pod {pod} is assigned to Node {node}, not to shipping identity {shipper}; \
              batch refused"
         )),
-        _ => Ok(()),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Cap on new absent-Pod streams one shipping identity may create
+/// per window (fleetr#316). 64 is the order of the existing
+/// per-object caps (fleetr-api `MAX_CONTAINERS` / `MAX_MAP_ENTRIES`):
+/// shipping is continuous while a Pod is bound, so the absent-Pod
+/// tail a Node legitimately creates in one window is the Pods
+/// deleted in that window whose backlog had not yet shipped, and a
+/// refusal is a retryable error, so a legitimate excess drains in
+/// the next window instead of being lost. Hypothesis: a Node
+/// deleting more than 64 Pods per window with unshipped backlog is
+/// rare enough that the delay is acceptable; verify against a real
+/// churn workload before raising it.
+pub const MAX_ABSENT_POD_STREAMS_PER_IDENTITY: usize = 64;
+
+/// Fixed window for [`MAX_ABSENT_POD_STREAMS_PER_IDENTITY`], per
+/// identity, starting at its first new absent-Pod stream.
+pub const ABSENT_POD_STREAM_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// Per-identity budget of new absent-Pod streams created in the
+/// current window. Admission reserves the stream in the budget
+/// before it is stored, so concurrent connections of one identity
+/// cannot race past the cap; a refused or failed receive may spend
+/// budget without creating a stream, which only tightens the bound.
+#[derive(Default)]
+struct AbsentStreamBudget {
+    /// identity -> (window start ms, streams created in the window)
+    windows: BTreeMap<String, (u64, BTreeSet<(String, String)>)>,
+}
+
+impl AbsentStreamBudget {
+    /// Admit one absent-Pod stream for `identity` at `now_ms`.
+    /// `established` streams (already in the store) always pass and
+    /// spend no budget; a stream already admitted in this window
+    /// passes again. Past the cap, `Err` names the bound so the
+    /// shipper's error report says why and that retrying later
+    /// (next window) can succeed.
+    fn admit(
+        &mut self,
+        identity: &str,
+        pod: &str,
+        container: &str,
+        established: bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if established {
+            return Ok(());
+        }
+        // Drop expired windows so the map stays bounded by the
+        // identities active in one window.
+        self.windows
+            .retain(|_, (start, _)| now_ms.saturating_sub(*start) < ABSENT_POD_STREAM_WINDOW_MS);
+        let entry = self
+            .windows
+            .entry(identity.to_string())
+            .or_insert_with(|| (now_ms, BTreeSet::new()));
+        if now_ms.saturating_sub(entry.0) >= ABSENT_POD_STREAM_WINDOW_MS {
+            *entry = (now_ms, BTreeSet::new());
+        }
+        let key = (pod.to_string(), container.to_string());
+        if entry.1.contains(&key) {
+            return Ok(());
+        }
+        if entry.1.len() >= MAX_ABSENT_POD_STREAMS_PER_IDENTITY {
+            return Err(format!(
+                "shipping identity {identity} already created \
+                 {MAX_ABSENT_POD_STREAMS_PER_IDENTITY} absent-Pod streams in the current \
+                 window; new absent-Pod stream {pod}/{container} refused, retry after \
+                 the window"
+            ));
+        }
+        entry.1.insert(key);
+        Ok(())
     }
 }
 
@@ -765,12 +869,18 @@ pub async fn serve(
     assignment: AssignmentLookup,
 ) {
     let acceptor = TlsAcceptor::from(tls);
+    let absent_budget = Arc::new(Mutex::new(AbsentStreamBudget::default()));
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
-        let (acceptor, store, assignment) = (acceptor.clone(), store.clone(), assignment.clone());
+        let (acceptor, store, assignment, absent_budget) = (
+            acceptor.clone(),
+            store.clone(),
+            assignment.clone(),
+            absent_budget.clone(),
+        );
         tokio::spawn(async move {
             let Ok(Ok(mut stream)) = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await
             else {
@@ -801,11 +911,32 @@ pub async fn serve(
                 };
                 let wire = match decode_request(&body) {
                     Ok((message, labels)) => {
-                        let pod = match &message {
-                            ShipMessage::Batch(b) => &b.pod,
-                            ShipMessage::Dropped(d) => &d.pod,
+                        let (pod, container) = match &message {
+                            ShipMessage::Batch(b) => (&b.pod, &b.container),
+                            ShipMessage::Dropped(d) => (&d.pod, &d.container),
                         };
-                        match check_assignment(&shipper, pod, &assignment) {
+                        // Assignment first (fleetr#298); then, only for
+                        // a Pod absent from the store or unbound, the
+                        // creation cap (fleetr#316). A Pod bound to
+                        // the shipper is exempt and spends no budget.
+                        let admitted =
+                            check_assignment(&shipper, pod, &assignment).and_then(|bound| {
+                                if bound {
+                                    return Ok(());
+                                }
+                                let established = store.has_stream(pod, container);
+                                absent_budget
+                                    .lock()
+                                    .expect("absent-stream budget lock poisoned")
+                                    .admit(
+                                        &shipper,
+                                        pod,
+                                        container,
+                                        established,
+                                        crate::server::now_ms(),
+                                    )
+                            });
+                        match admitted {
                             Ok(()) => {
                                 match store.receive(&message, &labels, crate::server::now_ms()) {
                                     Ok(response) => encode_response(&response),
@@ -1455,6 +1586,132 @@ mod tests {
             stored_payloads(&store).len(),
             2,
             "nothing extra stored by the refused connection"
+        );
+    }
+
+    #[test]
+    fn absent_stream_budget_caps_new_streams_per_identity_per_window() {
+        let mut budget = AbsentStreamBudget::default();
+        let t0 = 1_000_000;
+        for i in 0..MAX_ABSENT_POD_STREAMS_PER_IDENTITY {
+            budget
+                .admit("agent-a", &format!("gone-{i}"), "main", false, t0)
+                .unwrap();
+        }
+        // One past the cap: refused, naming the bound.
+        let err = budget
+            .admit("agent-a", "gone-over", "main", false, t0)
+            .unwrap_err();
+        assert!(err.contains("absent-Pod streams"), "unexpected: {err}");
+        // A stream admitted in this window passes again, and an
+        // established stream passes without spending budget.
+        budget
+            .admit("agent-a", "gone-0", "main", false, t0)
+            .unwrap();
+        budget.admit("agent-a", "old-0", "main", true, t0).unwrap();
+        // Another identity's budget is unaffected.
+        budget
+            .admit("agent-b", "gone-over", "main", false, t0)
+            .unwrap();
+        // The next window admits new streams again.
+        budget
+            .admit(
+                "agent-a",
+                "gone-over",
+                "main",
+                false,
+                t0 + ABSENT_POD_STREAM_WINDOW_MS,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn absent_pod_stream_cap_refuses_forged_streams_but_not_bound_or_other_identity() {
+        use std::time::SystemTime;
+        // mine-0 is bound to the shipper agent-a; every gone-* Pod is
+        // absent from the store.
+        let assignment: AssignmentLookup = Arc::new(|pod| match pod {
+            "mine-0" => Some("agent-a".to_string()),
+            _ => None,
+        });
+        let agg_root = tmp("absent-cap-agg");
+        let now = SystemTime::now();
+        let validity = Duration::from_secs(3600);
+        let ca = fleetr_pki::Ca::generate("fleetr-ca", now, validity).unwrap();
+        let server_leaf = ca.issue("node-1", now, validity).unwrap();
+        let server_tls = Arc::new(fleetr_pki::server_config(ca.cert(), &server_leaf).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(AggregatorStore::new(&agg_root, DEFAULT_CAPS));
+        tokio::spawn(serve(listener, server_tls, store.clone(), assignment));
+
+        async fn ship(
+            stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+            message: ShipMessage,
+        ) -> Result<Response, String> {
+            let body = encode_request(&message, &BTreeMap::new());
+            stream.write_all(&frame(&body)).await.unwrap();
+            stream.flush().await.unwrap();
+            let answer = read_frame(stream).await.unwrap().unwrap();
+            let wire: WireResponse = serde_json::from_slice(&answer).unwrap();
+            decode_response(wire)
+        }
+
+        let agent_leaf = ca.issue("agent-a", now, validity).unwrap();
+        let agent_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &agent_leaf).unwrap());
+        let mut stream = dial(addr, "node-1", &agent_tls).await.unwrap();
+        // Fill the absent-Pod budget with distinct forged streams.
+        for i in 0..MAX_ABSENT_POD_STREAMS_PER_IDENTITY {
+            let pod = format!("gone-{i}");
+            let accepted = ship(&mut stream, batch_for(&pod, 0, &[b"x\n"], 1_000)).await;
+            assert!(
+                matches!(accepted, Ok(Response::Ack { stored: 1, .. })),
+                "absent stream {i} within the cap must land: {accepted:?}"
+            );
+        }
+        // The next new absent-Pod stream is refused explicitly and
+        // stores nothing.
+        let refused = ship(
+            &mut stream,
+            batch_for("gone-over", 0, &[b"forged\n"], 1_000),
+        )
+        .await;
+        let err = refused.unwrap_err();
+        assert!(err.contains("absent-Pod streams"), "unexpected: {err}");
+        assert!(
+            stored_payloads_for(&store, "gone-over").is_empty(),
+            "a refused stream must store nothing"
+        );
+        // An established absent-Pod stream still flows.
+        let established = ship(&mut stream, batch_for("gone-0", 1, &[b"more\n"], 1_001)).await;
+        assert!(
+            matches!(established, Ok(Response::Ack { stored: 1, .. })),
+            "established absent stream must land: {established:?}"
+        );
+        // A Pod bound to the shipper is exempt past the cap.
+        let bound = ship(&mut stream, batch_for("mine-0", 0, &[b"mine\n"], 1_000)).await;
+        assert!(
+            matches!(bound, Ok(Response::Ack { stored: 1, .. })),
+            "bound Pod batch must land past the cap: {bound:?}"
+        );
+        assert_eq!(
+            stored_payloads_for(&store, "mine-0"),
+            vec![b"mine\n".to_vec()]
+        );
+
+        // Another identity's budget is unaffected: agent-b may still
+        // create the stream agent-a was refused.
+        let other_leaf = ca.issue("agent-b", now, validity).unwrap();
+        let other_tls = Arc::new(fleetr_pki::client_config(ca.cert(), &other_leaf).unwrap());
+        let mut other = dial(addr, "node-1", &other_tls).await.unwrap();
+        let accepted = ship(
+            &mut other,
+            batch_for("gone-over", 0, &[b"backlog\n"], 1_000),
+        )
+        .await;
+        assert!(
+            matches!(accepted, Ok(Response::Ack { stored: 1, .. })),
+            "other identity must not share the budget: {accepted:?}"
         );
     }
 }
