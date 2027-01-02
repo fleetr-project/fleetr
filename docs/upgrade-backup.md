@@ -7,14 +7,21 @@ directory.
 
 ## What a backup is
 
-A server's durable state is exactly two files in its `--data-dir`:
+A server's durable state is two files in its `--data-dir`:
 
 - `raft.wal` — the Raft hard state, snapshot and log. The store state
   (every resource) and the live audit history are derived from it.
 - `audit.log` — audit records archived out of the MVCC history by
   compaction, so `ctl audit` still answers for compacted revisions.
 
-`fleetr backup --data-dir <dir> --out <backup-dir>` copies both files
+A signing server (one whose credentials directory holds `ca.pem`) also
+holds `pod-csr-registry.json` and `service-csr-registry.json`, the
+issued-leaf serial registries revocation looks serials up in. When
+present they are part of the backup too, so a restore onto a fresh
+data directory keeps the serials that member issued; a backup written
+before they were carried (format 1) still restores, just without them.
+
+`fleetr backup --data-dir <dir> --out <backup-dir>` copies the files
 into a new directory, validates the copies by opening them the way a
 server would (WAL, audit segment and snapshot image decode), and writes
 `manifest.json` last. The manifest records the backup format version,

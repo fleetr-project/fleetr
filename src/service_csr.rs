@@ -36,11 +36,12 @@
 //! how long such a leaf can stay presentable while unrevoked.
 //!
 //! shortcut: the registry is per-member and is not replicated
-//! between members, and the offline backup format (fleetr#153) does
-//! not carry it, so a restore onto a fresh data directory also
-//! loses it. Both are bounded by the one-hour leaf validity above;
-//! replicating or backing up the registry is a later child if
-//! revocation ever needs to outlive that bound.
+//! between members, so a member that never signed a leaf cannot
+//! revoke it. The offline backup format (fleetr#153) does carry the
+//! snapshot (fleetr#314), so a restore onto a fresh data directory
+//! keeps the serials that member issued. The per-member bound is the
+//! one-hour leaf validity above; replicating the registry is a later
+//! child if revocation ever needs to outlive that bound.
 
 use fleetr_api::service_csr::{IssuedServiceLeafSnapshot, ServiceCsrIssuer};
 use fleetr_pki::{Ca, PodIdentity, ServiceIdentity};
