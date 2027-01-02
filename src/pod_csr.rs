@@ -6,7 +6,7 @@
 //!
 //! A server has the CA available when its credentials directory holds
 //! `ca.pem` (certificate plus signing key, see [`crate::creds`]):
-//! [`crate::server::NodeConfig::pod_csr_creds`] names that directory,
+//! [`crate::server::NodeConfig::csr_creds`] names that directory,
 //! `fleetr server` passes its `--creds` directory and `fleetr dev`
 //! its own directory (which always holds the CA it generated). A
 //! credentials directory without `ca.pem` — the recommended layout

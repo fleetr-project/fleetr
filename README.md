@@ -107,8 +107,9 @@ passphrase-encrypted when `FLEETR_CA_PASSPHRASE` or `FLEETR_CA_PASSPHRASE_FILE` 
 plaintext otherwise: keep it on a trusted host only), so `fleetr pki issue --dir pki
 --identity agent-b --usage peer` (with the same passphrase configured, if any) can add
 or renew a certificate later without re-running `pki init`. A server whose
-`--creds` directory holds `ca.pem` also issues Pod leaves to authorized agents
-(the issued-serial registry persists as `pod-csr-registry.json` in its
+`--creds` directory holds `ca.pem` also issues Pod and Service leaves to
+authorized agents (the issued-serial registries persist as
+`pod-csr-registry.json` and `service-csr-registry.json` in its
 `--data-dir`); remove `ca.pem` from a server's credentials to disable issuance
 there — it only needs `ca.der` and its own leaf to run.
 History and the Raft log are compacted on a bounded retention window:

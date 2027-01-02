@@ -122,8 +122,9 @@ struct ServerArgs {
     data_dir: PathBuf,
     /// Directory made by `fleetr pki init`; must hold ca.der and node-<id>.leaf.
     /// If it also holds ca.pem (the CA signing key), this server issues Pod
-    /// leaves for authorized agents and persists the issued-serial registry
-    /// in --data-dir (fleetr#306); without ca.pem it does not issue.
+    /// and Service leaves for authorized agents and persists the
+    /// issued-serial registries in --data-dir (fleetr#306, fleetr#308);
+    /// without ca.pem it does not issue.
     #[arg(long)]
     creds: PathBuf,
     #[arg(long, default_value = "127.0.0.1:7000")]
@@ -585,10 +586,11 @@ async fn main() {
             cfg.service_network = service_network;
             cfg.raft_heal = a.raft_heal;
             cfg.evacuate = a.evacuate;
-            // Pod leaf issuance is enabled by ca.pem being present in
-            // the credentials directory (fleetr#306); see the --creds
-            // help and crate::pod_csr.
-            cfg.pod_csr_creds = Some(a.creds.clone());
+            // Pod and Service leaf issuance is enabled by ca.pem
+            // being present in the credentials directory (fleetr#306,
+            // fleetr#308); see the --creds help and crate::pod_csr /
+            // crate::service_csr.
+            cfg.csr_creds = Some(a.creds.clone());
             cfg.log_aggregator = a
                 .log_aggregator_addr
                 .map(|addr| server::LogAggregatorConfig {
