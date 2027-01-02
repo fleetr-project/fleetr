@@ -480,11 +480,17 @@ async fn sustained_writes_compact_history_to_the_retention_window() {
         // revision exactly.
         api.list::<Deployment>(At::Revision(compacted)).await.ok()?;
         let (_, now) = api.list::<Deployment>(At::Latest).await.ok()?;
-        Some((compacted, now))
+        // Bounded: the retained span is the window plus at most the slack
+        // and the writes that landed while the compaction proposal
+        // replicated. `compacted` and `now` come from separate requests and
+        // lease renewals keep writing between them, so one probe under load
+        // can observe a span past the bound even though compaction works
+        // (fleetr#304); keep re-probing until a probe observes the span
+        // within bound. Compaction that never advances (or slack that is
+        // effectively unbounded) never satisfies this and times out above.
+        (now - compacted <= 5 + 1 + 2).then_some((compacted, now))
     })
     .await;
-    // Bounded: the retained span is the window plus at most the slack and the
-    // writes that landed while the compaction proposal replicated.
     assert!(
         now - compacted <= 5 + 1 + 2,
         "retained span {}..={now} exceeds the retention bound",
